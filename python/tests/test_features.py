@@ -2,6 +2,7 @@ import json
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import polars as pl
 import pytest
@@ -159,20 +160,22 @@ def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_p
     before = features.read_bytes()
     assert any(c.startswith("l3_") for c in pl.read_parquet_schema(features))
     assert any(c.startswith("ideas_") for c in pl.read_parquet_schema(features))
+    labels = tmp_path / f"labels/bar=event/market=stock/date={DAY}/part-0.parquet"
     if legacy_labels:
-        labels = tmp_path / f"labels/bar=event/market=stock/date={DAY}/part-0.parquet"
         labels.parent.mkdir(parents=True)
-        pl.read_parquet(features, columns=["symbol", "ts_ns"]).with_columns(
-            pl.lit(0, dtype=pl.Int16).alias("y_dir_100ms")
-        ).write_parquet(labels)
+        old_labels = pl.read_parquet(features, columns=["symbol", "ts_ns"]).reverse().with_columns(
+            pl.Series("y_dir_100ms", [-1, 1], dtype=pl.Int16)
+        )
+        old_labels.write_parquet(labels)
     notebook = REPO / "python/notebooks/examples/ml_forts_event.ipynb"
     cell = next(c for c in json.loads(notebook.read_text(encoding="utf-8"))["cells"]
                 if c["id"] == "event-5")
     namespace = {
         "pl": pl, "ml": ml, "load": load, "subprocess": subprocess, "display": lambda _: None,
+        "Path": Path,
         "ROOT": tmp_path, "MARKET": "stock", "DAYS": [DAY], "QR_BINARY": binary,
         "WINDOWS": ["10ms", "100ms", "1s", "10s"], "HORIZON": ["100ms", "1s"],
-        "SYMBOLS": ["MVID"], "CALENDAR": calendar, "SECTION_MAP": config / "instruments-map.toml",
+        "SYMBOLS": ["MVID", "MOEX"], "CALENDAR": calendar, "SECTION_MAP": config / "instruments-map.toml",
         "LABEL_PROFILE": config / "features-forts-targets.toml", "INSTRUMENT_SPEC": None,
     }
     exec(compile("".join(cell["source"]), str(notebook), "exec"), namespace)  # noqa: S102
@@ -180,6 +183,9 @@ def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_p
     assert {"y_mid_asof_ticks_100ms", "y_mid_asof_ticks_1000ms"}.issubset(
         namespace["labeled"].columns
     )
+    if legacy_labels:
+        saved = pl.read_parquet(labels).select(old_labels.columns)
+        assert saved.sort("symbol", "ts_ns").equals(old_labels.sort("symbol", "ts_ns"))
 
 
 def test_native_labels_load_and_join_by_packet(tmp_path):
