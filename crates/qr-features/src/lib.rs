@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, ensure};
+pub use families::ideas::{DepthMode, IdeasClockSpec, IdeasContextSpec, IdeasDepthSpec, IdeasSpec};
 pub use families::l3::L3Spec;
 use families::{
     FeatureEngine,
     book::{ofi, write_depth},
+    ideas::{Ideas, Print as IdeasPrint},
     l3::{L3, L3Plan},
 };
 use qr_calendar::{Calendar, InstrumentsMap, Phase, Section};
@@ -160,6 +162,8 @@ struct Trade {
     volume: i64,
     price: Option<i64>,
     rows: Vec<(u64, char, bool)>,
+    last_index: u64,
+    first_priced: Option<(i64, i64)>,
 }
 pub fn trade_aggressor(rows: &[(u64, char, bool)]) -> Option<char> {
     if rows.len() != 2
@@ -180,6 +184,7 @@ pub fn trade_aggressor(rows: &[(u64, char, bool)]) -> Option<char> {
 struct Accumulator {
     book: Book,
     l3: Option<L3>,
+    ideas: Option<Ideas>,
     interval: i64,
     large_lots: i64,
     packet_ts: Option<i64>,
@@ -203,17 +208,18 @@ impl Accumulator {
     #[cfg(test)]
     fn new(symbol: &str, interval: i64, large_lots: i64) -> Result<Self> {
         ensure!(interval > 0, "bar must be positive");
-        Self::create(symbol, interval, large_lots, None)
+        Self::create(symbol, interval, large_lots, None, None)
     }
     #[cfg(test)]
     fn new_event(symbol: &str, large_lots: i64) -> Result<Self> {
-        Self::create(symbol, 0, large_lots, None)
+        Self::create(symbol, 0, large_lots, None, None)
     }
     fn create(
         symbol: &str,
         interval: i64,
         large_lots: i64,
         l3: Option<&Arc<L3Plan>>,
+        ideas: Option<Ideas>,
     ) -> Result<Self> {
         Ok(Self {
             book: Book::new(Options {
@@ -222,6 +228,7 @@ impl Accumulator {
                 reference_ts_ns: None,
             })?,
             l3: l3.map(L3::new),
+            ideas,
             interval,
             large_lots,
             packet_ts: None,
@@ -289,6 +296,9 @@ impl Accumulator {
                     self.last_aq = None;
                     if let Some(l3) = &mut self.l3 {
                         l3.reset();
+                    }
+                    if let Some(ideas) = &mut self.ideas {
+                        ideas.reset();
                     }
                 }
             }
@@ -387,7 +397,18 @@ impl Accumulator {
                         volume: event.volume,
                         price: event.trade_price.filter(|p| *p > 0),
                         rows: Vec::new(),
+                        last_index: 0,
+                        first_priced: None,
                     });
+                    if self.ideas.as_ref().is_some_and(Ideas::uses_prints) {
+                        trade.last_index = self.packet_events;
+                        if trade.first_priced.is_none() {
+                            trade.first_priced = event
+                                .trade_price
+                                .filter(|&p| p > 0)
+                                .map(|price| (price, event.volume));
+                        }
+                    }
                     if trade.rows.len() < 16 {
                         trade.rows.push((event.order_id, event.side, resting));
                     }
@@ -400,8 +421,10 @@ impl Accumulator {
         if let (Some(l3), Some(mutation)) = (&mut self.l3, applied.mutation) {
             l3.observe(event.ts_ns, event.side, mutation);
         }
-        let bq = self.book.best_bid().map(|q| q.qty);
-        let aq = self.book.best_ask().map(|q| q.qty);
+        let bid = self.book.best_bid();
+        let ask = self.book.best_ask();
+        let bq = bid.map(|q| q.qty);
+        let aq = ask.map(|q| q.qty);
         if let (Some(o), Some(n)) = (self.last_bq, bq) {
             if n < o {
                 add(&mut self.row.bid_depl, o - n)?;
@@ -418,15 +441,17 @@ impl Accumulator {
         }
         self.last_bq = bq;
         self.last_aq = aq;
-        if let Some(mid) = self
-            .book
-            .best_bid()
-            .zip(self.book.best_ask())
+        let mid_sum = bid
+            .zip(ask)
             .filter(|(b, a)| b.price < a.price)
-            .map(|(b, a)| (b.price + a.price) as f64 / (2.0 * PRICE_SCALE as f64))
-        {
+            .map(|(b, a)| i128::from(b.price) + i128::from(a.price));
+        if let Some(sum) = mid_sum {
+            let mid = sum as f64 / (2.0 * PRICE_SCALE as f64);
             self.row.mid_hi = Some(self.row.mid_hi.map_or(mid, |h| h.max(mid)));
             self.row.mid_lo = Some(self.row.mid_lo.map_or(mid, |l| l.min(mid)));
+        }
+        if let Some(ideas) = &mut self.ideas {
+            ideas.raw(event, mid_sum);
         }
         self.last_event_ts = Some(event.ts_ns);
         Ok(completed)
@@ -448,16 +473,11 @@ impl Accumulator {
             } else {
                 self.priced = false;
             }
+            let aggressor = trade_aggressor(&trade.rows);
             let side = if trade.rows.len() == 1 {
                 self.rules.single_row += 1;
                 None
-            } else if trade.rows.len() > 2
-                || trade.rows[0].0 == trade.rows[1].0
-                || !matches!(
-                    (trade.rows[0].1, trade.rows[1].1),
-                    ('B', 'S') | ('S', 'B')
-                )
-            {
+            } else if aggressor.is_none() {
                 self.rules.malformed += 1;
                 Some(trade.rows[0].1)
             } else {
@@ -471,6 +491,16 @@ impl Accumulator {
                 // first row is the taker leg
                 Some(trade.rows[0].1)
             };
+            if let Some(ideas) = &mut self.ideas
+                && trade.last_index != 0
+            {
+                ideas.print(IdeasPrint {
+                    index: trade.last_index,
+                    qty: trade.volume,
+                    priced: trade.first_priced,
+                    side: aggressor,
+                });
+            }
             add(
                 match side {
                     Some('B') => &mut self.row.buy_aggr_volume,
@@ -490,6 +520,9 @@ impl Accumulator {
         }
         add(&mut self.row.ofi, ofi(&self.previous, &depth, 1)?)?;
         add(&mut self.row.ofi_l5, ofi(&self.previous, &depth, 5)?)?;
+        if let Some(ideas) = &mut self.ideas {
+            ideas.close_packet(&mut self.row, &self.book, &depth);
+        }
         self.row.bid_px = depth.bids.first().map(|q| q.price);
         self.row.bid_qty = depth.bids.first().map(|q| q.qty);
         self.row.ask_px = depth.asks.first().map(|q| q.price);
@@ -668,6 +701,7 @@ pub struct FeatureSpec {
     pub tick: f64,
     pub session_policy: FeatureSessionPolicy,
     pub l3: Option<L3Spec>,
+    pub ideas: Option<IdeasSpec>,
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -702,8 +736,9 @@ pub fn run_event_spec(config: &Config, spec: &FeatureSpec, threads: usize) -> Re
             || !spec.bands.is_empty()
             || !spec.evbands.is_empty()
             || !spec.labels.is_empty()
-            || spec.l3.is_some(),
-        "at least one window, band, label or L3 profile required"
+            || spec.l3.is_some()
+            || spec.ideas.is_some(),
+        "at least one window, band, label, L3 or ideas profile required"
     );
     run_inner(config, spec, threads)
 }
@@ -842,6 +877,10 @@ fn write_serial(
                 plan.interval,
                 config.large_order_lots,
                 plan.l3.as_ref(),
+                plan.ideas
+                    .as_ref()
+                    .map(|plan| Ideas::new(plan, config.spec_map.tick(name)))
+                    .transpose()?,
             )?);
         }
         let phase = phases.phase(name, event.ts_ns)?;

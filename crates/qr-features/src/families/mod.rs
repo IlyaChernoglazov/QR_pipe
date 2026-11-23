@@ -1,6 +1,9 @@
 mod band;
 pub(crate) mod book;
 mod event;
+pub(crate) mod ideas;
+mod ideas_clocks;
+mod ideas_depth;
 pub(crate) mod l3;
 
 pub(crate) use band::BandPlan;

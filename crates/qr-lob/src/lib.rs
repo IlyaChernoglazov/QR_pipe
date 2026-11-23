@@ -303,6 +303,30 @@ impl Book {
             asks: self.asks.iter().take(n).map(|(&p, l)| l.quote(p)).collect(),
         }
     }
+    /// Occupied quotes within a fixed-point price distance of each side's touch.
+    pub fn depth_within(&self, distance: i64) -> Depth {
+        Depth {
+            bids: self
+                .bids
+                .last_key_value()
+                .map_or_else(Vec::new, |(&best, _)| {
+                    self.bids
+                        .range(best.saturating_sub(distance)..)
+                        .rev()
+                        .map(|(&price, level)| level.quote(price))
+                        .collect()
+                }),
+            asks: self
+                .asks
+                .first_key_value()
+                .map_or_else(Vec::new, |(&best, _)| {
+                    self.asks
+                        .range(..=best.saturating_add(distance))
+                        .map(|(&price, level)| level.quote(price))
+                        .collect()
+                }),
+        }
+    }
     pub fn queue_position(&self, id: u64) -> Option<QueuePosition> {
         let order = self.orders.get(&id)?;
         if order.price == 0 {

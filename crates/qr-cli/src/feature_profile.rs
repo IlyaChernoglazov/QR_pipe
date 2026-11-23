@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use qr_features::{FeatureSessionPolicy, FeatureSpec, L3Spec};
+use qr_features::{FeatureSessionPolicy, FeatureSpec, IdeasSpec, L3Spec};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -27,6 +27,8 @@ pub(crate) struct FeatureOptions {
     session_policy: Option<FeatureSessionPolicy>,
     #[arg(skip)]
     l3: Option<Box<L3Spec>>,
+    #[arg(skip)]
+    ideas: Option<Box<IdeasSpec>>,
 }
 
 pub(crate) struct Resolved {
@@ -70,6 +72,10 @@ impl FeatureOptions {
             file.l3.is_none() || bar == "event",
             "L3 features require event mode"
         );
+        ensure!(
+            file.ideas.is_none() || bar == "event",
+            "ideas features require event mode"
+        );
         Ok(Resolved {
             bar,
             large_lots: self.large_lots.or(file.large_lots).unwrap_or(50),
@@ -88,6 +94,7 @@ impl FeatureOptions {
                 tick: self.tick.or(file.tick).unwrap_or(1.0),
                 session_policy,
                 l3: file.l3.map(|spec| *spec),
+                ideas: file.ideas.map(|spec| *spec),
             },
         })
     }
@@ -98,6 +105,19 @@ mod tests {
     use crate::{Cli, Command};
     use clap::Parser;
     use qr_features::FeatureSessionPolicy;
+
+    #[test]
+    fn ideas_example_enables_projections_alongside_l3() {
+        let source = include_str!("../../../config/features-forts-ideas.toml");
+        let result = super::FeatureOptions::default()
+            .merge(toml::from_str(source).unwrap(), true, true)
+            .unwrap();
+        assert!(result.spec.l3.is_some());
+        let ideas = result.spec.ideas.unwrap();
+        assert_eq!(ideas.depth.unwrap().depths, [1, 4, 8]);
+        assert_eq!(ideas.clocks.unwrap().activity_ema_half_lives, [64]);
+        assert!(ideas.context.is_some());
+    }
 
     #[test]
     fn forts_l3_example_is_opt_in_and_event_only() {
