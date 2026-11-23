@@ -265,7 +265,9 @@ impl Labels {
         } else {
             (self.pkts.iter().map(|p| p.ts).collect(), Vec::new())
         };
-        self.resolve_mid_asof(symbol, &mut cols)?;
+        if self.mid_asof {
+            self.resolve_mid_asof(symbol, &mut cols)?;
+        }
         writer.write_symbol(symbol, &ts, cols)?;
         if self.mid_asof {
             writer.flush()?;
@@ -274,16 +276,20 @@ impl Labels {
         Ok(())
     }
     fn resolve_mid_asof(&self, symbol: &str, cols: &mut Vec<(String, ArrayRef)>) -> Result<()> {
-        let tick = self.specs.tick(symbol);
-        let tick_scale = 2.0 * qr_core::PRICE_SCALE as f64 * tick;
+        let scaled_tick = self.specs.tick(symbol) * qr_core::PRICE_SCALE as f64;
+        let tick_units = scaled_tick.round();
+        ensure!(
+            scaled_tick.is_finite()
+                && tick_units >= 1.0
+                && tick_units < i64::MAX as f64
+                && (scaled_tick - tick_units).abs() <= 1e-6,
+            "MidAsOf tick for {symbol} must be positive and representable in fixed-point price units"
+        );
+        let twice_tick = 2 * i128::from(tick_units as i64);
         for kind in self.kinds.iter() {
             let LabelKind::MidAsOf { ns, dead_zone } = *kind else {
                 continue;
             };
-            ensure!(
-                tick_scale.is_finite() && tick_scale > 0.0,
-                "invalid MidAsOf tick for {symbol}"
-            );
             let mut asof = 0;
             let mut coverage = 0;
             let diffs: Vec<_> = self
@@ -313,8 +319,7 @@ impl Labels {
                     let twice_diff = i128::from(future.bp) + i128::from(future.ap)
                         - i128::from(p.bp)
                         - i128::from(p.ap);
-                    let diff = twice_diff as f64 / tick_scale;
-                    diff.is_finite().then_some(diff)
+                    Some(twice_diff as f64 / twice_tick as f64)
                 })
                 .collect();
             let mut names = kind.columns().into_iter().map(|(name, _)| name);
@@ -717,6 +722,41 @@ impl LabelWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mid_asof_dead_zone_includes_exact_half_tick() {
+        let spec = MidAsOfSpec {
+            asof_horizons: vec!["1ms".into()],
+            direction_dead_zone_ticks: Some(0.5),
+        };
+        let mut labels = Labels::from_plan(
+            spec.compile().unwrap().into(),
+            Arc::new(SpecMap::uniform(0.0003)),
+            true,
+        );
+        for (i, bp) in [100_000, 130_000, 100_000, 130_001, 100_000]
+            .into_iter()
+            .enumerate()
+        {
+            labels.pkts.push(Pkt {
+                ts: i as i64 * 1_000_000,
+                segment_end: Some(10_000_000),
+                bp,
+                ap: 200_000,
+                mid: (bp + 200_000) as f64 / 200_000_000.0,
+                ..Pkt::default()
+            });
+        }
+        let mut cols = Vec::new();
+        labels.resolve_mid_asof("X", &mut cols).unwrap();
+        let ticks = cols[0].1.as_any().downcast_ref::<Float64Array>().unwrap();
+        let dirs = cols[1].1.as_any().downcast_ref::<Int16Array>().unwrap();
+        assert_eq!(
+            dirs.iter().collect::<Vec<_>>(),
+            [Some(0), Some(0), Some(1), Some(-1), None]
+        );
+        assert_eq!((ticks.value(0), ticks.value(1)), (0.5, -0.5));
+    }
 
     fn sparse_lift() {
         // range-max sparse table over [10,11,12,9,13,8]
