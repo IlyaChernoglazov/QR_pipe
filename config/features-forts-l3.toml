@@ -1,0 +1,9 @@
+bar = "event"
+session_policy = "reset_at_clearing"
+windows = ["10ms", "100ms", "1s", "10s"]
+
+[l3]
+queue_depths = [1, 2, 5]
+flow_windows = ["10ms", "100ms", "1s", "10s"]
+packet_ema_half_lives = [64, 256]
+fleeting_threshold = "10ms"

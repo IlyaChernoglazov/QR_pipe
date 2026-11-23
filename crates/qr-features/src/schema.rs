@@ -1,6 +1,6 @@
 use crate::{
     FeatureSessionPolicy, FeatureSpec,
-    families::{BandPlan, WindowPlan},
+    families::{BandPlan, WindowPlan, l3::L3Plan},
     labels,
 };
 use anyhow::{Result, ensure};
@@ -14,6 +14,7 @@ pub(crate) struct FeaturePlan {
     pub(crate) extra_columns: usize,
     pub(crate) windows: Option<WindowPlan>,
     pub(crate) bands: Option<[BandPlan; 2]>,
+    pub(crate) l3: Option<Arc<L3Plan>>,
     pub(crate) labels: Arc<[labels::LabelKind]>,
     pub(crate) label_schema: Option<Arc<Schema>>,
 }
@@ -29,6 +30,15 @@ impl FeaturePlan {
         } else {
             (None, None)
         };
+        ensure!(
+            interval == 0 || spec.l3.is_none(),
+            "L3 features require event mode"
+        );
+        let l3 = spec
+            .l3
+            .as_ref()
+            .map(|spec| L3Plan::compile(spec, &mut names).map(Arc::new))
+            .transpose()?;
         let mut seen = HashSet::new();
         for name in &names {
             ensure!(seen.insert(name), "duplicate feature column: {name}");
@@ -42,6 +52,7 @@ impl FeaturePlan {
             extra_columns: names.len(),
             windows,
             bands,
+            l3,
             labels: labels.into(),
             label_schema,
         })

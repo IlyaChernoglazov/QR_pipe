@@ -51,6 +51,53 @@ cost is O(number of windows) amortized per packet, memory depends on activity
 inside those windows, not on the whole day or full symbol universe.
 The underlying book/trade deduplication retain the existing per-symbol behavior.
 
+## Opt-in FORTS L3 features
+
+```sh
+qr features --store <store> --market futures --date 2025-01-09 \
+  --calendar <calendar.json> --profile config/features-forts-l3.toml
+```
+
+The profile's `[l3]` section adds only `l3_*` columns. It is supported in
+event mode; omitting the section leaves the existing schema unchanged.
+
+- **Queue composition:** `queue_depths` are positive, one-based occupied
+  price ranks on each side. Rank 1 (touch) is always included. Each rank
+  reports count, mean remaining size, order-size HHI
+  (`sum(remaining²) / sum(remaining)²`), head age and remaining-size-weighted
+  age at packet close. Missing ranks are null. Ages are in nanoseconds.
+- **Applied flow:** for each resting side and bucket, columns report added,
+  cancelled, filled, replaced-out and replaced-in quantities in lots. The
+  price is compared to that side's touch **before the mutation**: equal is
+  `touch`, better or creating a missing touch is `improving`, and worse is
+  `away`. Market orders have a separate `market` bucket. A replacement is
+  removal and insertion, not an observed cancellation and a fresh add.
+  Market expiry at packet end is not a cancel or fill.
+- **Fill provenance:** visible fills are summed across priced buckets;
+  market fills are in `l3_{bid,ask}_market_fill_qty`. Excess is the part of a
+  fill not matched to known remaining size, not necessarily hidden
+  liquidity. Excess uses the book side when known, otherwise the reported
+  side or `unknown_side`. These are order-leg metrics, not trade volumes:
+  applied legs on different orders are accounted for separately, and a
+  repeated trade ID does not turn an unapplied leg into a book change.
+  The existing print deduplication and trade volume are unchanged.
+- **Imbalance and lifetime:** cancel/fill is cancelled lots divided by
+  applied fill lots for the same side and bucket. L3 OFI is bid minus ask
+  net visible flow (add + replace-in − cancel − fill − replace-out),
+  decomposed by bucket and mutation kind. It excludes market and excess
+  quantities and is not rank-change OFI. Mean cancel lifetime and fleeting
+  share use only observed cancellations of known orders by book side. A
+  lifetime at or below `fleeting_threshold` is fleeting. Ratios and lifetime
+  means are null when their denominator is zero.
+- **Clocks:** quantities and derived metrics are emitted per packet, over
+  each `flow_windows` interval `(ts - width, ts]` (suffix such as `_10ms`),
+  and as EMA means using `packet_ema_half_lives` (suffix `_ema_64`, etc.).
+  EMA counts closed packets, including zero-flow packets, and first emits
+  after more than one half-life of observations. Smoothed ratios use
+  smoothed numerator and denominator, not a mean of packet ratios. The
+  window and EMA reset on clearing with the example profile; resting
+  orders and their ages survive.
+
 ## Event-mode parallelism and profiling
 
 `qr features ... --bar event --threads 8` selects the worker count; the default

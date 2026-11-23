@@ -1,6 +1,7 @@
 mod band;
 pub(crate) mod book;
 mod event;
+pub(crate) mod l3;
 
 pub(crate) use band::BandPlan;
 pub(crate) use event::WindowPlan;

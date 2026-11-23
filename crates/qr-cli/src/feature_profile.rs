@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use qr_features::{FeatureSessionPolicy, FeatureSpec};
+use qr_features::{FeatureSessionPolicy, FeatureSpec, L3Spec};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -25,6 +25,8 @@ pub(crate) struct FeatureOptions {
     threads: Option<usize>,
     #[arg(skip)]
     session_policy: Option<FeatureSessionPolicy>,
+    #[arg(skip)]
+    l3: Option<Box<L3Spec>>,
 }
 
 pub(crate) struct Resolved {
@@ -64,6 +66,10 @@ impl FeatureOptions {
             session_policy != FeatureSessionPolicy::ResetAtClearing || bar == "event",
             "reset_at_clearing requires event mode"
         );
+        ensure!(
+            file.l3.is_none() || bar == "event",
+            "L3 features require event mode"
+        );
         Ok(Resolved {
             bar,
             large_lots: self.large_lots.or(file.large_lots).unwrap_or(50),
@@ -81,6 +87,7 @@ impl FeatureOptions {
                 labels: self.labels.or(file.labels).unwrap_or_default(),
                 tick: self.tick.or(file.tick).unwrap_or(1.0),
                 session_policy,
+                l3: file.l3.map(|spec| *spec),
             },
         })
     }
@@ -91,6 +98,45 @@ mod tests {
     use crate::{Cli, Command};
     use clap::Parser;
     use qr_features::FeatureSessionPolicy;
+
+    #[test]
+    fn forts_l3_example_is_opt_in_and_event_only() {
+        use super::FeatureOptions;
+
+        let source = include_str!("../../../config/features-forts-l3.toml");
+        let file = toml::from_str(source).unwrap();
+        let resolved = FeatureOptions::default().merge(file, true, true).unwrap();
+        assert_eq!(resolved.bar, "event");
+        assert_eq!(
+            resolved.spec.session_policy,
+            FeatureSessionPolicy::ResetAtClearing
+        );
+        assert_eq!(resolved.spec.l3.unwrap().queue_depths, [1, 2, 5]);
+        assert!(
+            FeatureOptions::default()
+                .resolve(None, true)
+                .unwrap()
+                .spec
+                .l3
+                .is_none()
+        );
+        let options = FeatureOptions {
+            bar: Some("1s".into()),
+            ..FeatureOptions::default()
+        };
+        assert_eq!(
+            options
+                .merge(
+                    toml::from_str(&source.replace("reset_at_clearing", "carry")).unwrap(),
+                    true,
+                    true
+                )
+                .err()
+                .unwrap()
+                .to_string(),
+            "L3 features require event mode",
+        );
+    }
 
     #[test]
     fn explicit_cli_values_override_profile_but_implicit_defaults_do_not() {
