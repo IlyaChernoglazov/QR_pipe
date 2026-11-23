@@ -473,15 +473,13 @@ impl Accumulator {
             } else {
                 self.priced = false;
             }
-            let (side, confirmed_side) = if trade.rows.len() == 1 {
+            let aggressor = trade_aggressor(&trade.rows);
+            let side = if trade.rows.len() == 1 {
                 self.rules.single_row += 1;
-                (None, None)
-            } else if trade.rows.len() > 2
-                || trade.rows[0].0 == trade.rows[1].0
-                || !matches!((trade.rows[0].1, trade.rows[1].1), ('B', 'S') | ('S', 'B'))
-            {
+                None
+            } else if aggressor.is_none() {
                 self.rules.malformed += 1;
-                (Some(trade.rows[0].1), None)
+                Some(trade.rows[0].1)
             } else {
                 if trade.rows[0].2 && trade.rows[1].2 {
                     self.rules.both_resting += 1;
@@ -491,8 +489,7 @@ impl Accumulator {
                     self.rules.non_resting += 1;
                 }
                 // first row is the taker leg
-                let side = Some(trade.rows[0].1);
-                (side, side)
+                Some(trade.rows[0].1)
             };
             if let Some(ideas) = &mut self.ideas
                 && trade.last_index != 0
@@ -501,7 +498,7 @@ impl Accumulator {
                     index: trade.last_index,
                     qty: trade.volume,
                     priced: trade.first_priced,
-                    side: confirmed_side,
+                    side: aggressor,
                 });
             }
             add(

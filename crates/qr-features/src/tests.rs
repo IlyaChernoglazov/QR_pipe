@@ -341,8 +341,8 @@ fn ideas_projection_clocks_and_context_golden() {
         event(t + 15 * ms, 91, 'B', 2, 0, 2, Some(10)),
         event(t + 15 * ms, 7, 'S', 2, 102, 2, Some(10)),
         event(t + 15 * ms, 92, 'S', 2, 0, 7, Some(11)),
-        event(t + 16 * ms, 93, 'S', 2, 0, 1, Some(12)),
         event(t + 16 * ms, 1, 'B', 2, 100, 1, Some(12)),
+        event(t + 16 * ms, 93, 'S', 2, 0, 1, Some(12)),
         event(t + 17 * ms, 91, 'B', 2, 0, 1, Some(10)),
         event(t + 18 * ms, 94, 'S', 0, 0, 1, None),
     ];
@@ -397,6 +397,8 @@ fn ideas_projection_clocks_and_context_golden() {
             - (plan.schema.fields().len() - plan.extra_columns)
     };
     let value = |name, i: usize| rows[i].event[index(name)];
+    assert_eq!(value("last_print_sign", 7), Some(-1.0));
+    assert_eq!(rows[7].buy_aggr_volume, 1);
     let (_, occupied) = replay(DepthMode::OccupiedRanks, 4);
     assert_eq!(occupied[0].event[index("cum_qty_2")], Some(32.0));
     assert_eq!(value("cum_qty_2", 0), Some(20.0));
