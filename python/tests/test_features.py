@@ -1,12 +1,13 @@
 import json
 import re
+import shutil
 import subprocess
 
 import polars as pl
 import pytest
 from conftest import REPO
 
-from qr_pipe import MissingDataError, add_forward_returns, load
+from qr_pipe import MissingDataError, add_forward_returns, load, ml
 from qr_pipe.research import FEATURE_SCHEMA
 
 DAY = "2022-11-02"
@@ -130,6 +131,46 @@ def test_mixed_legacy_and_l3_feature_days(tmp_path, l3_first):
     pl.read_parquet(path).drop("mid").write_parquet(path)
     with pytest.raises(pl.exceptions.ColumnNotFoundError, match="mid"):
         load(["SiH5"], *dates, fields=["symbol"], lazy=False, **options)
+
+
+def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_path):
+    for name in ("raw_events", "reports"):
+        shutil.copytree(store / name, tmp_path / name)
+    calendar = tmp_path / "schedule.json"
+    calendar.write_text(json.dumps({
+        "meta": {},
+        "days": {DAY: {"weekday": "Wed", "day_type": "workday", "sections": {
+            "shares": {"trading": True, "sessions": [
+                {"session": "main", "start": "00:00", "end": "24:00"}
+            ]}
+        }}},
+    }))
+    binary = REPO / "target/release/qr"
+    config = REPO / "config"
+    subprocess.run(
+        [str(binary), "features", "--store", str(tmp_path), "--market", "stock", "--date", DAY,
+         "--calendar", str(calendar), "--profile", str(config / "features-forts-ideas.toml")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    features = tmp_path / f"features/bar=event/market=stock/date={DAY}/part-0.parquet"
+    before = features.read_bytes()
+    assert any(c.startswith("l3_") for c in pl.read_parquet_schema(features))
+    assert any(c.startswith("ideas_") for c in pl.read_parquet_schema(features))
+    notebook = REPO / "python/notebooks/examples/ml_forts_event.ipynb"
+    cell = next(c for c in json.loads(notebook.read_text(encoding="utf-8"))["cells"]
+                if c["id"] == "event-5")
+    namespace = {
+        "pl": pl, "ml": ml, "load": load, "subprocess": subprocess, "display": lambda _: None,
+        "ROOT": tmp_path, "MARKET": "stock", "DAYS": [DAY], "QR_BINARY": binary,
+        "WINDOWS": ["10ms", "100ms", "1s", "10s"], "HORIZON": ["100ms", "1s"],
+        "SYMBOLS": ["MVID"], "CALENDAR": calendar, "SECTION_MAP": config / "instruments-map.toml",
+        "LABEL_PROFILE": config / "features-forts-targets.toml", "INSTRUMENT_SPEC": None,
+    }
+    exec(compile("".join(cell["source"]), str(notebook), "exec"), namespace)  # noqa: S102
+    assert features.read_bytes() == before
+    assert "y_mid_asof_ticks_100ms" in namespace["labeled"].columns
 
 
 def test_native_labels_load_and_join_by_packet(tmp_path):

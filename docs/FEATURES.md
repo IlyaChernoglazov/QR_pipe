@@ -208,6 +208,8 @@ falls back to an older mid. Label censoring is independent of the feature
 `ts_ns + H` reaches the held-out interval.
 
 Labels are written separately to `labels/bar=event/market=…/date=…/part-0.parquet`.
+Use `qr features --labels-only` with an event label configuration to publish
+only that dataset without replacing the existing feature file.
 Join the labels and features from the same run; keep label columns out of
 predictors:
 

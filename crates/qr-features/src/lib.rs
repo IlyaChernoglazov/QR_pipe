@@ -694,7 +694,7 @@ impl Phases<'_> {
     }
 }
 pub fn run(config: &Config) -> Result<Summary> {
-    run_inner(config, &FeatureSpec::default(), 1)
+    run_inner(config, &FeatureSpec::default(), 1, false)
 }
 pub fn run_event(config: &Config, windows: &[String]) -> Result<Summary> {
     run_event_with_threads(
@@ -748,6 +748,21 @@ pub fn run_event_bands(
     )
 }
 pub fn run_event_spec(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summary> {
+    run_event_mode(config, spec, threads, false)
+}
+pub fn run_event_labels(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summary> {
+    ensure!(
+        spec.mid_asof.is_some() || !spec.labels.is_empty(),
+        "labels-only requires a [labels] profile or --labels"
+    );
+    run_event_mode(config, spec, threads, true)
+}
+fn run_event_mode(
+    config: &Config,
+    spec: &FeatureSpec,
+    threads: usize,
+    labels_only: bool,
+) -> Result<Summary> {
     ensure!(threads > 0, "threads must be positive");
     ensure!(config.bar == "event", "event mode requires bar=event");
     ensure!(
@@ -760,9 +775,14 @@ pub fn run_event_spec(config: &Config, spec: &FeatureSpec, threads: usize) -> Re
             || spec.ideas.is_some(),
         "at least one window, band, label, L3 or ideas profile required"
     );
-    run_inner(config, spec, threads)
+    run_inner(config, spec, threads, labels_only)
 }
-fn run_inner(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summary> {
+fn run_inner(
+    config: &Config,
+    spec: &FeatureSpec,
+    threads: usize,
+    labels_only: bool,
+) -> Result<Summary> {
     ensure!(
         matches!(config.market.as_str(), "stock" | "fx" | "futures"),
         "invalid market"
@@ -794,17 +814,18 @@ fn run_inner(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summ
         .join(format!("bar={}", config.bar))
         .join(format!("market={}", config.market))
         .join(format!("date={}", config.date));
-    std::fs::create_dir_all(&output)?;
-    let temp = tempfile::Builder::new()
-        .prefix(".qr-features-")
-        .tempdir_in(&output)?;
-    let path = temp.path().join("part.parquet");
     let label_out = config
         .store
         .join("labels")
         .join(format!("bar={}", config.bar))
         .join(format!("market={}", config.market))
         .join(format!("date={}", config.date));
+    let temp_parent = if labels_only { &label_out } else { &output };
+    std::fs::create_dir_all(temp_parent)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".qr-features-")
+        .tempdir_in(temp_parent)?;
+    let path = temp.path().join("part.parquet");
     let label_path = if plan.labels.is_empty() {
         None
     } else {
@@ -833,16 +854,22 @@ fn run_inner(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summ
             None,
         )?
     };
-    summary.path = output.join("part-0.parquet");
-    qr_store::publish_file(&path, &summary.path)?;
+    if !labels_only {
+        summary.path = output.join("part-0.parquet");
+        qr_store::publish_file(&path, &summary.path)?;
+    }
     if let Some(label_path) = label_path {
         ensure!(
             label_path.exists(),
             "labels were not produced at {}",
             label_path.display()
         );
-        qr_store::publish_file(&label_path, &label_out.join("part-0.parquet"))?;
-        eprintln!("labels done path={}", label_out.join("part-0.parquet").display());
+        let published = label_out.join("part-0.parquet");
+        qr_store::publish_file(&label_path, &published)?;
+        eprintln!("labels done path={}", published.display());
+        if labels_only {
+            summary.path = published;
+        }
     }
     Ok(summary)
 }
