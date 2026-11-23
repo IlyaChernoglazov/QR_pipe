@@ -134,24 +134,28 @@ def test_mixed_legacy_and_l3_feature_days(tmp_path, l3_first):
         load(["SiH5"], *dates, fields=["symbol"], lazy=False, **options)
 
 
-@pytest.mark.parametrize("legacy_labels", [False, True], ids=["missing", "legacy-only"])
-def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_path, legacy_labels):
+@pytest.mark.parametrize("scenario", ["missing", "legacy-only", "main-session"])
+def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_path, scenario):
     for name in ("raw_events", "reports"):
         shutil.copytree(store / name, tmp_path / name)
     calendar = tmp_path / "schedule.json"
+    main_only = scenario == "main-session"
+    session_end = "17:00" if main_only else "24:00"
     calendar.write_text(json.dumps({
         "meta": {},
         "days": {DAY: {"weekday": "Wed", "day_type": "workday", "sections": {
             "shares": {"trading": True, "sessions": [
-                {"session": "main", "start": "00:00", "end": "24:00"}
+                {"session": "main", "start": "00:00", "end": session_end}
             ]}
         }}},
     }))
     binary = REPO / "target/release/qr"
     config = REPO / "config"
+    filter_args = ["--main-session"] if main_only else []
     subprocess.run(
         [str(binary), "features", "--store", str(tmp_path), "--market", "stock", "--date", DAY,
-         "--calendar", str(calendar), "--profile", str(config / "features-forts-ideas.toml")],
+         "--calendar", str(calendar), "--profile", str(config / "features-forts-ideas.toml"),
+         *filter_args],
         capture_output=True,
         text=True,
         check=True,
@@ -161,7 +165,7 @@ def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_p
     assert any(c.startswith("l3_") for c in pl.read_parquet_schema(features))
     assert any(c.startswith("ideas_") for c in pl.read_parquet_schema(features))
     labels = tmp_path / f"labels/bar=event/market=stock/date={DAY}/part-0.parquet"
-    if legacy_labels:
+    if scenario == "legacy-only":
         labels.parent.mkdir(parents=True)
         old_labels = pl.read_parquet(features, columns=["symbol", "ts_ns"]).reverse().with_columns(
             pl.Series("y_dir_100ms", [-1, 1], dtype=pl.Int16)
@@ -178,14 +182,21 @@ def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_p
         "SYMBOLS": ["MVID", "MOEX"], "CALENDAR": calendar, "SECTION_MAP": config / "instruments-map.toml",
         "LABEL_PROFILE": config / "features-forts-targets.toml", "INSTRUMENT_SPEC": None,
     }
-    exec(compile("".join(cell["source"]), str(notebook), "exec"), namespace)  # noqa: S102
+    code = compile("".join(cell["source"]), str(notebook), "exec")
+    exec(code, namespace)  # noqa: S102
     assert features.read_bytes() == before
     assert {"y_mid_asof_ticks_100ms", "y_mid_asof_ticks_1000ms"}.issubset(
         namespace["labeled"].columns
     )
-    if legacy_labels:
+    if scenario == "legacy-only":
         saved = pl.read_parquet(labels).select(old_labels.columns)
         assert saved.sort("symbol", "ts_ns").equals(old_labels.sort("symbol", "ts_ns"))
+    if main_only:
+        assert set(namespace["labels"]["symbol"]) == {"MVID", "MOEX"}
+        assert namespace["labeled"]["symbol"].to_list() == ["MVID"]
+        pl.read_parquet(labels).filter(pl.col("symbol") != "MVID").write_parquet(labels)
+        with pytest.raises(AssertionError, match="Some feature packets have no matching label row"):
+            exec(code, namespace)  # noqa: S102
 
 
 def test_native_labels_load_and_join_by_packet(tmp_path):
