@@ -133,7 +133,8 @@ def test_mixed_legacy_and_l3_feature_days(tmp_path, l3_first):
         load(["SiH5"], *dates, fields=["symbol"], lazy=False, **options)
 
 
-def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_path):
+@pytest.mark.parametrize("legacy_labels", [False, True], ids=["missing", "legacy-only"])
+def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_path, legacy_labels):
     for name in ("raw_events", "reports"):
         shutil.copytree(store / name, tmp_path / name)
     calendar = tmp_path / "schedule.json"
@@ -158,6 +159,12 @@ def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_p
     before = features.read_bytes()
     assert any(c.startswith("l3_") for c in pl.read_parquet_schema(features))
     assert any(c.startswith("ideas_") for c in pl.read_parquet_schema(features))
+    if legacy_labels:
+        labels = tmp_path / f"labels/bar=event/market=stock/date={DAY}/part-0.parquet"
+        labels.parent.mkdir(parents=True)
+        pl.read_parquet(features, columns=["symbol", "ts_ns"]).with_columns(
+            pl.lit(0, dtype=pl.Int16).alias("y_dir_100ms")
+        ).write_parquet(labels)
     notebook = REPO / "python/notebooks/examples/ml_forts_event.ipynb"
     cell = next(c for c in json.loads(notebook.read_text(encoding="utf-8"))["cells"]
                 if c["id"] == "event-5")
@@ -170,7 +177,9 @@ def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_p
     }
     exec(compile("".join(cell["source"]), str(notebook), "exec"), namespace)  # noqa: S102
     assert features.read_bytes() == before
-    assert "y_mid_asof_ticks_100ms" in namespace["labeled"].columns
+    assert {"y_mid_asof_ticks_100ms", "y_mid_asof_ticks_1000ms"}.issubset(
+        namespace["labeled"].columns
+    )
 
 
 def test_native_labels_load_and_join_by_packet(tmp_path):
