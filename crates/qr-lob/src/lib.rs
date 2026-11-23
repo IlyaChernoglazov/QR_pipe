@@ -70,6 +70,63 @@ pub struct Batch {
 pub struct ApplyResult {
     pub completed: Option<Batch>,
     pub flags: u64,
+    pub mutation: Option<OrderMutation>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderState {
+    pub order_id: u64,
+    pub side: char,
+    pub price: i64,
+    pub remaining: i64,
+    pub add_ts_ns: i64,
+    /// Arrival ordinal of this add, even if its exchange sequence number is repeated.
+    pub generation: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelStatsView {
+    pub quote: Quote,
+    pub sum_qty_squared: i128,
+    pub sum_qty_add_ts_ns: i128,
+    pub head: OrderState,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Touch {
+    pub bid: Option<Quote>,
+    pub ask: Option<Quote>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationKind {
+    Add,
+    Replace,
+    Cancel,
+    Fill {
+        visible_qty: i64,
+        market_qty: i64,
+        excess_qty: i64,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderMutation {
+    pub order_id: u64,
+    pub kind: MutationKind,
+    pub before: Option<OrderState>,
+    pub after: Option<OrderState>,
+    /// Touch immediately before this event, after any preceding packet completion.
+    pub pre_touch: Touch,
+    pub post_touch: Touch,
+}
+impl OrderMutation {
+    pub fn removed_qty(&self) -> i64 {
+        match self.kind {
+            MutationKind::Add => 0,
+            MutationKind::Replace | MutationKind::Cancel => self.before.map_or(0, |o| o.remaining),
+            MutationKind::Fill {
+                visible_qty,
+                market_qty,
+                ..
+            } => visible_qty + market_qty,
+        }
+    }
 }
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -104,13 +161,34 @@ struct Order {
     price: i64,
     remaining: i64,
     key: QueueKey,
+    add_ts_ns: i64,
+}
+impl Order {
+    fn state(&self, order_id: u64) -> OrderState {
+        OrderState {
+            order_id,
+            side: self.side,
+            price: self.price,
+            remaining: self.remaining,
+            add_ts_ns: self.add_ts_ns,
+            generation: self.key.1,
+        }
+    }
 }
 #[derive(Debug, Default)]
 struct Level {
     qty: i64,
+    sum_qty_squared: i128,
+    sum_qty_add_ts_ns: i128,
     queue: BTreeMap<QueueKey, u64>,
 }
 impl Level {
+    fn update_order_qty(&mut self, add_ts_ns: i64, old_qty: i64, new_qty: i64) {
+        let delta = new_qty - old_qty;
+        self.qty += delta;
+        self.sum_qty_squared += i128::from(delta) * (i128::from(new_qty) + i128::from(old_qty));
+        self.sum_qty_add_ts_ns += i128::from(delta) * i128::from(add_ts_ns);
+    }
     fn quote(&self, price: i64) -> Quote {
         Quote {
             price,
@@ -193,6 +271,26 @@ impl Book {
     pub fn best_ask(&self) -> Option<Quote> {
         self.asks.first_key_value().map(|(&p, l)| l.quote(p))
     }
+    pub fn level_stats(&self, side: char, price: i64) -> Option<LevelStatsView> {
+        let level = match side {
+            'B' => self.bids.get(&price),
+            'S' => self.asks.get(&price),
+            _ => None,
+        }?;
+        let (_, &head_id) = level.queue.first_key_value()?;
+        Some(LevelStatsView {
+            quote: level.quote(price),
+            sum_qty_squared: level.sum_qty_squared,
+            sum_qty_add_ts_ns: level.sum_qty_add_ts_ns,
+            head: self.orders[&head_id].state(head_id),
+        })
+    }
+    fn touch(&self) -> Touch {
+        Touch {
+            bid: self.best_bid(),
+            ask: self.best_ask(),
+        }
+    }
     pub fn depth(&self, n: usize) -> Depth {
         Depth {
             bids: self
@@ -237,7 +335,7 @@ impl Book {
                 &mut self.asks
             };
             let level = levels.get_mut(&order.price).unwrap();
-            level.qty -= order.remaining;
+            level.update_order_qty(order.add_ts_ns, order.remaining, 0);
             level.queue.remove(&order.key);
             if level.queue.is_empty() {
                 levels.remove(&order.price);
@@ -272,10 +370,13 @@ impl Book {
         self.packet = Some((e.ts_ns, e.seq, phase));
         self.stats.events += 1;
         self.arrival += 1;
+        let pre_touch = self.touch();
+        let before = self.orders.get(&e.order_id).map(|o| o.state(e.order_id));
         let mut flags = 0;
-        match e.action {
+        let kind = match e.action {
             1 if matches!(e.side, 'B' | 'S') && e.price >= 0 && e.volume > 0 => {
-                if self.remove(e.order_id).is_some() {
+                if before.is_some() {
+                    self.remove(e.order_id);
                     self.stats.duplicate_adds += 1;
                 }
                 let key = (e.seq, self.arrival);
@@ -286,10 +387,8 @@ impl Book {
                         &mut self.asks
                     };
                     let level = levels.entry(e.price).or_default();
-                    level.qty = level
-                        .qty
-                        .checked_add(e.volume)
-                        .ok_or_else(|| anyhow::anyhow!("level quantity overflow"))?;
+                    ensure!(e.volume <= i64::MAX - level.qty, "level quantity overflow");
+                    level.update_order_qty(e.ts_ns, 0, e.volume);
                     level.queue.insert(key, e.order_id);
                 } else {
                     self.markets.insert(e.order_id);
@@ -301,8 +400,14 @@ impl Book {
                         price: e.price,
                         remaining: e.volume,
                         key,
+                        add_ts_ns: e.ts_ns,
                     },
                 );
+                Some(if before.is_some() {
+                    MutationKind::Replace
+                } else {
+                    MutationKind::Add
+                })
             }
             0 => {
                 if let Some(order) = self.remove(e.order_id) {
@@ -312,13 +417,16 @@ impl Book {
                 } else {
                     self.stats.unknown_cancels += 1;
                 }
+                Some(MutationKind::Cancel)
             }
             2 if e.volume > 0 => {
-                let remaining = self.orders.get(&e.order_id).map_or(0, |o| o.remaining);
-                if e.volume > remaining {
+                let remaining = before.map_or(0, |o| o.remaining);
+                let removed_qty = e.volume.min(remaining);
+                let excess_qty = e.volume - removed_qty;
+                if excess_qty > 0 {
                     flags |= HIDDEN_FILL;
                     self.stats.hidden_fills += 1;
-                    self.stats.hidden_volume += i128::from(e.volume - remaining);
+                    self.stats.hidden_volume += i128::from(excess_qty);
                 }
                 if e.volume >= remaining {
                     self.remove(e.order_id);
@@ -331,13 +439,42 @@ impl Book {
                         } else {
                             &mut self.asks
                         };
-                        levels.get_mut(&order.price).unwrap().qty -= e.volume;
+                        levels.get_mut(&order.price).unwrap().update_order_qty(
+                            order.add_ts_ns,
+                            remaining,
+                            order.remaining,
+                        );
                     }
                 }
+                let (visible_qty, market_qty) = if before.is_some_and(|o| o.price > 0) {
+                    (removed_qty, 0)
+                } else {
+                    (0, removed_qty)
+                };
+                Some(MutationKind::Fill {
+                    visible_qty,
+                    market_qty,
+                    excess_qty,
+                })
             }
-            _ => self.stats.invalid_events += 1,
-        }
-        Ok(ApplyResult { completed, flags })
+            _ => {
+                self.stats.invalid_events += 1;
+                None
+            }
+        };
+        let mutation = kind.map(|kind| OrderMutation {
+            order_id: e.order_id,
+            kind,
+            before,
+            after: self.orders.get(&e.order_id).map(|o| o.state(e.order_id)),
+            pre_touch,
+            post_touch: self.touch(),
+        });
+        Ok(ApplyResult {
+            completed,
+            flags,
+            mutation,
+        })
     }
     /// Finalize the last packet; repeated calls without new events do nothing.
     pub fn finish(&mut self) -> Option<Batch> {
@@ -436,6 +573,8 @@ impl Book {
                     "empty or invalid level"
                 );
                 let mut sum = 0_i128;
+                let mut sum_squared = 0_i128;
+                let mut sum_add_ts = 0_i128;
                 for (&key, &id) in &level.queue {
                     let o = self
                         .orders
@@ -445,10 +584,17 @@ impl Book {
                         o.side == side && o.price == price && o.key == key && o.remaining > 0,
                         "invalid queue entry"
                     );
-                    sum += i128::from(o.remaining);
+                    let qty = i128::from(o.remaining);
+                    sum += qty;
+                    sum_squared += qty * qty;
+                    sum_add_ts += qty * i128::from(o.add_ts_ns);
                     visible += 1;
                 }
                 ensure!(sum == i128::from(level.qty), "level quantity mismatch");
+                ensure!(
+                    sum_squared == level.sum_qty_squared && sum_add_ts == level.sum_qty_add_ts_ns,
+                    "level moment mismatch"
+                );
             }
         }
         ensure!(
@@ -542,6 +688,165 @@ mod tests {
         assert_eq!(b.stats().cancel_mismatch, 1);
         assert_eq!(b.stats().orders_live, 1);
     }
+    #[test]
+    fn level_stats_follow_effective_order_mutations() {
+        let mut b = book();
+        b.apply(&event(1, 0, 1, 1, 'B', 100, 10)).unwrap();
+        let added = b.apply(&event(2, 10, 2, 1, 'B', 100, 6)).unwrap();
+        let added = added.mutation.unwrap();
+        assert_eq!(added.kind, MutationKind::Add);
+        assert_eq!(added.before, None);
+        assert_eq!(
+            added.after,
+            Some(OrderState {
+                order_id: 2,
+                side: 'B',
+                price: 100,
+                remaining: 6,
+                add_ts_ns: 10,
+                generation: 2,
+            })
+        );
+        b.check_invariants().unwrap();
+
+        let partial = b.apply(&event(3, 20, 1, 2, 'B', 100, 4)).unwrap();
+        assert_eq!(partial.flags, 0);
+        let partial = partial.mutation.unwrap();
+        assert_eq!(
+            partial.kind,
+            MutationKind::Fill {
+                visible_qty: 4,
+                market_qty: 0,
+                excess_qty: 0,
+            }
+        );
+        assert_eq!(partial.removed_qty(), 4);
+        assert_eq!(partial.pre_touch.bid.unwrap().qty, 16);
+        assert_eq!(partial.post_touch.bid.unwrap().qty, 12);
+        assert_eq!(partial.before.unwrap().remaining, 10);
+        let head = partial.after.unwrap();
+        assert_eq!(
+            (
+                head.order_id,
+                head.remaining,
+                head.add_ts_ns,
+                head.generation
+            ),
+            (1, 6, 0, 1)
+        );
+        let level = b.level_stats('B', 100).unwrap();
+        assert_eq!(level.head, head);
+        assert_eq!(level.quote, partial.post_touch.bid.unwrap());
+        assert_eq!(level.quote.count, 2);
+        assert_eq!(level.sum_qty_squared, 72);
+        assert_eq!(level.sum_qty_add_ts_ns, 60);
+        assert_eq!(
+            20 - level.sum_qty_add_ts_ns / i128::from(level.quote.qty),
+            15
+        );
+        assert_eq!(
+            b.queue_position(2),
+            Some(QueuePosition {
+                volume_ahead: 6,
+                orders_ahead: 1,
+            })
+        );
+        b.check_invariants().unwrap();
+
+        let cancel = b
+            .apply(&event(4, 20, 2, 0, 'S', 999, 1))
+            .unwrap()
+            .mutation
+            .unwrap();
+        assert_eq!(cancel.kind, MutationKind::Cancel);
+        assert_eq!(cancel.removed_qty(), 6);
+        assert_eq!(cancel.before, added.after);
+        assert_eq!(cancel.after, None);
+        assert_eq!(b.stats().cancel_mismatch, 1);
+        b.check_invariants().unwrap();
+
+        let replace = b
+            .apply(&event(3, 20, 1, 1, 'S', 102, 5))
+            .unwrap()
+            .mutation
+            .unwrap();
+        assert_eq!(replace.kind, MutationKind::Replace);
+        assert_eq!(replace.before, Some(head));
+        assert_eq!(replace.removed_qty(), 6);
+        assert_eq!(replace.post_touch.bid, None);
+        let level = b.level_stats('S', 102).unwrap();
+        assert_eq!(replace.after, Some(level.head));
+        assert_eq!((level.head.add_ts_ns, level.head.generation), (20, 5));
+        assert_eq!((level.sum_qty_squared, level.sum_qty_add_ts_ns), (25, 100));
+        assert!(b.level_stats('B', 100).is_none());
+        b.check_invariants().unwrap();
+
+        let overfill = b.apply(&event(5, 20, 1, 2, 'S', 102, 7)).unwrap();
+        assert_eq!(overfill.flags, HIDDEN_FILL);
+        let overfill = overfill.mutation.unwrap();
+        assert_eq!(
+            overfill.kind,
+            MutationKind::Fill {
+                visible_qty: 5,
+                market_qty: 0,
+                excess_qty: 2,
+            }
+        );
+        assert_eq!(overfill.after, None);
+        assert!(b.level_stats('S', 102).is_none());
+        b.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn mutation_distinguishes_market_and_unknown_fills() {
+        let mut b = book();
+        b.apply(&event(1, 0, 1, 1, 'B', 0, 4)).unwrap();
+        assert!(b.level_stats('B', 0).is_none());
+        let partial = b.apply(&event(2, 0, 1, 2, 'B', 0, 2)).unwrap();
+        assert_eq!(partial.flags, 0);
+        let partial = partial.mutation.unwrap();
+        assert_eq!(
+            partial.kind,
+            MutationKind::Fill {
+                visible_qty: 0,
+                market_qty: 2,
+                excess_qty: 0,
+            }
+        );
+        assert_eq!(partial.removed_qty(), 2);
+        assert_eq!(partial.pre_touch, partial.post_touch);
+        assert_eq!(partial.after.unwrap().remaining, 2);
+        let expired = b.apply(&event(3, 10, 1, 2, 'B', 0, 3)).unwrap();
+        assert_eq!(expired.completed.unwrap().ts_ns, 0);
+        assert_eq!(expired.flags, HIDDEN_FILL);
+        let expired = expired.mutation.unwrap();
+        assert_eq!(expired.before, None);
+        assert_eq!(
+            expired.kind,
+            MutationKind::Fill {
+                visible_qty: 0,
+                market_qty: 0,
+                excess_qty: 3,
+            }
+        );
+        let cancel = b
+            .apply(&event(4, 10, 1, 0, 'B', 0, 3))
+            .unwrap()
+            .mutation
+            .unwrap();
+        assert_eq!(cancel.kind, MutationKind::Cancel);
+        assert_eq!(cancel.removed_qty(), 0);
+        assert_eq!(cancel.after, None);
+        assert!(
+            b.apply(&event(5, 10, 1, 2, 'B', 0, 0))
+                .unwrap()
+                .mutation
+                .is_none()
+        );
+        assert_eq!(b.stats().market_unfilled_qty, 2);
+        b.check_invariants().unwrap();
+    }
+
     #[test]
     fn transient_cross_and_packet_bbo() {
         let mut b = book();
