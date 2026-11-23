@@ -478,10 +478,7 @@ impl Accumulator {
                 (None, None)
             } else if trade.rows.len() > 2
                 || trade.rows[0].0 == trade.rows[1].0
-                || !matches!(
-                    (trade.rows[0].1, trade.rows[1].1),
-                    ('B', 'S') | ('S', 'B')
-                )
+                || !matches!((trade.rows[0].1, trade.rows[1].1), ('B', 'S') | ('S', 'B'))
             {
                 self.rules.malformed += 1;
                 (Some(trade.rows[0].1), None)
