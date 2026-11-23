@@ -2,9 +2,12 @@ use anyhow::{Context, Result, ensure};
 use qr_calendar::{Calendar, InstrumentsMap, Phase, Section};
 use qr_core::{Event, PRICE_SCALE, SpecMap, Symbols};
 use qr_lob::{Book, Depth, Options, Quote};
-use families::{FeatureEngine, book::{ofi, write_depth}};
+use families::{
+    FeatureEngine,
+    book::{ofi, write_depth},
+};
 use schema::FeaturePlan;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -75,6 +78,7 @@ pub struct Config {
 #[derive(Debug, Default, Clone)]
 pub struct Row {
     pub event: Vec<Option<f64>>,
+    pub(crate) calculation_segment: usize,
     pub symbol: String,
     pub ts_ns: i64,
     pub phase: String,
@@ -245,7 +249,16 @@ impl Accumulator {
             .context("bar start overflow")?;
         start.checked_add(self.interval).context("bar end overflow")
     }
+    #[cfg(test)]
     fn apply(&mut self, event: &Event, phase: Phase) -> Result<Option<Row>> {
+        self.apply_in_segment(event, phase, 0)
+    }
+    fn apply_in_segment(
+        &mut self,
+        event: &Event,
+        phase: Phase,
+        segment: usize,
+    ) -> Result<Option<Row>> {
         let mut completed = None;
         if let Some(ts) = self.packet_ts {
             ensure!(
@@ -254,9 +267,19 @@ impl Accumulator {
                 self.row.symbol
             );
             if event.ts_ns != ts {
+                let reset = segment != self.row.calculation_segment;
                 self.packet()?;
                 if self.end(event.ts_ns)? != self.row.ts_ns {
                     completed = Some(self.take_row());
+                }
+                if reset {
+                    self.previous.bids.clear();
+                    self.previous.asks.clear();
+                    self.mid_sum = None;
+                    self.last_event_ts = None;
+                    self.last_trade_ev_ts = None;
+                    self.last_bq = None;
+                    self.last_aq = None;
                 }
             }
         }
@@ -264,6 +287,7 @@ impl Accumulator {
             self.row.ts_ns = self.end(event.ts_ns)?;
         }
         self.packet_ts = Some(event.ts_ns);
+        self.row.calculation_segment = segment;
         self.row.n_events += 1;
         self.packet_events += 1;
         match event.side {
@@ -567,6 +591,15 @@ struct Phases<'a> {
     warned: HashSet<(Section, i64)>,
 }
 impl Phases<'_> {
+    fn clearing_segment(&self, symbol: &str, ts: i64) -> Result<usize> {
+        let calendar = self
+            .config
+            .calendar
+            .as_ref()
+            .context("clearing reset requires a calendar")?;
+        let section = self.config.section_map.section(&self.config.market, symbol)?;
+        Ok(calendar.clearing_segment(section, ts)?)
+    }
     fn phase(&mut self, symbol: &str, ts: i64) -> Result<Phase> {
         let Some(calendar) = &self.config.calendar else {
             return Ok(Phase::Unknown);
@@ -614,6 +647,14 @@ pub struct FeatureSpec {
     pub evbands: Vec<String>,
     pub labels: Vec<String>,
     pub tick: f64,
+    pub session_policy: FeatureSessionPolicy,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureSessionPolicy {
+    #[default]
+    Carry,
+    ResetAtClearing,
 }
 pub fn run_event_bands(
     config: &Config,
@@ -656,6 +697,11 @@ fn run_inner(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summ
         bar_ns(&config.bar)?
     };
     let plan = Arc::new(FeaturePlan::compile(interval, spec)?);
+    ensure!(
+        plan.session_policy != FeatureSessionPolicy::ResetAtClearing
+            || (interval == 0 && config.calendar.is_some()),
+        "reset_at_clearing requires event mode and a calendar"
+    );
     let partition = Path::new(&config.store)
         .join("raw_events")
         .join(format!("market={}", config.market))
@@ -774,7 +820,15 @@ fn write_serial(
             state = Some(Accumulator::create(name, plan.interval, config.large_order_lots)?);
         }
         let phase = phases.phase(name, event.ts_ns)?;
-        if let Some(row) = state.as_mut().unwrap().apply(&event, phase)? {
+        let segment = match plan.session_policy {
+            FeatureSessionPolicy::Carry => 0,
+            FeatureSessionPolicy::ResetAtClearing => phases.clearing_segment(name, event.ts_ns)?,
+        };
+        if let Some(row) = state
+            .as_mut()
+            .unwrap()
+            .apply_in_segment(&event, phase, segment)?
+        {
             if emit(row, &mut phases, &mut writer, &mut engine, labels.as_mut())? {
                 summary.rows += 1;
             }

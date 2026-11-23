@@ -15,8 +15,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-mod sync;
 mod feature_profile;
+mod sync;
 
 use feature_profile::FeatureOptions;
 
@@ -448,7 +448,7 @@ fn main() -> Result<()> {
             spec,
         } => {
             let started = Instant::now();
-            let options = options.resolve(profile.as_deref())?;
+            let options = options.resolve(profile.as_deref(), matches!(market, Market::Futures))?;
             let config = qr_features::Config {
                 store,
                 market: market.as_str().into(),
@@ -468,11 +468,7 @@ fn main() -> Result<()> {
                 }),
             };
             let summary = if config.bar == "event" {
-                qr_features::run_event_spec(
-                    &config,
-                    &options.spec,
-                    options.threads,
-                )?
+                qr_features::run_event_spec(&config, &options.spec, options.threads)?
             } else {
                 qr_features::run(&config)?
             };

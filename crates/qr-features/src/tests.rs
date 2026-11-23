@@ -130,11 +130,16 @@ fn forts_event_parquet_packet_and_clearing_baseline() {
         main_session: false,
         spec_map: Arc::new(SpecMap::uniform(1.0)),
     };
-    let windows = ["3s".into()];
-    let serial = run_event_with_threads(&config, &windows, 1).unwrap();
+    let spec = FeatureSpec {
+        windows: vec!["3s".into()],
+        bands: vec!["1s".into()],
+        session_policy: FeatureSessionPolicy::ResetAtClearing,
+        ..FeatureSpec::default()
+    };
+    let serial = run_event_spec(&config, &spec, 1).unwrap();
     assert_eq!((serial.events, serial.rows), (10, 5));
     let bytes = std::fs::read(&serial.path).unwrap();
-    let parallel = run_event_with_threads(&config, &windows, 2).unwrap();
+    let parallel = run_event_spec(&config, &spec, 2).unwrap();
     assert_eq!((parallel.events, parallel.rows), (10, 5));
     assert_eq!(std::fs::read(&parallel.path).unwrap(), bytes);
 
@@ -178,7 +183,23 @@ fn forts_event_parquet_packet_and_clearing_baseline() {
     assert_eq!(column!("bid_cancels_vol", Int64Array).value(1), 1);
     assert!(column!("mid", Float64Array).is_null(2));
     assert_eq!(column!("mid", Float64Array).value(3), 102.5);
-    assert_eq!(column!("trade_count_3s", Float64Array).value(2), 1.0);
+    assert_eq!(column!("trade_count_3s", Float64Array).value(1), 1.0);
+    assert_eq!(column!("trade_count_3s", Float64Array).value(2), 0.0);
+    assert!(column!("since_trade_ns", Float64Array).is_null(2));
+    assert_eq!(column!("gap_ns_sum", Float64Array).value(2), 0.0);
+    assert_eq!(column!("bid_px", Int64Array).value(2), 101 * P);
+    assert!(column!("warmup", arrow_array::BooleanArray).value(2));
+
+    let no_calendar = Config {
+        calendar: None,
+        ..config
+    };
+    assert!(
+        run_event_spec(&no_calendar, &spec, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("requires event mode and a calendar")
+    );
 }
 
 #[test]

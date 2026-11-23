@@ -1,5 +1,5 @@
 use crate::{
-    FeatureSpec,
+    FeatureSessionPolicy, FeatureSpec,
     families::{BandPlan, WindowPlan},
     labels,
 };
@@ -9,6 +9,7 @@ use std::{collections::HashSet, sync::Arc};
 
 pub(crate) struct FeaturePlan {
     pub(crate) interval: i64,
+    pub(crate) session_policy: FeatureSessionPolicy,
     pub(crate) schema: Arc<Schema>,
     pub(crate) extra_columns: usize,
     pub(crate) windows: Option<WindowPlan>,
@@ -36,6 +37,7 @@ impl FeaturePlan {
         let label_schema = (!labels.is_empty()).then(|| labels::LabelWriter::schema(&labels));
         Ok(Self {
             interval,
+            session_policy: spec.session_policy,
             schema: base_schema(interval, &names),
             extra_columns: names.len(),
             windows,

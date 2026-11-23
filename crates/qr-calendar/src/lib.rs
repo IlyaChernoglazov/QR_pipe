@@ -89,8 +89,20 @@ pub struct Day {
 pub struct Calendar {
     pub meta: serde_json::Value,
     days: BTreeMap<NaiveDate, Day>,
+    clearing_boundaries: BTreeMap<Section, Vec<i64>>,
     min: NaiveDate,
     max: NaiveDate,
+}
+fn clearing_boundaries(mut intervals: Vec<(i64, i64)>) -> Vec<i64> {
+    intervals.sort_unstable();
+    let mut edges = Vec::new();
+    for (start, end) in intervals {
+        match edges.last_mut() {
+            Some(last_end) if start <= *last_end => *last_end = (*last_end).max(end),
+            _ => edges.extend([start, end]),
+        }
+    }
+    edges
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum LookupError {
@@ -210,16 +222,36 @@ impl Calendar {
         }
         let source: Source = serde_json::from_reader(reader)?;
         let mut days = BTreeMap::new();
+        let mut clearings: BTreeMap<Section, Vec<(i64, i64)>> = BTreeMap::new();
         for (date, mut day) in source.days {
             let date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")?;
-            for section in day.sections.values_mut() {
-                for session in &mut section.sessions {
+            let midnight = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() - 3 * 3600;
+            for (&section, schedule) in &mut day.sections {
+                for session in &mut schedule.sessions {
                     session.range = range(&session.start, &session.end);
                     session.unknown_time = session.range.is_none();
                     session.phase = session_phase(&session.session);
+                    if schedule.trading
+                        && session.phase == Phase::Clearing
+                        && let Some((start, end)) = session.range
+                    {
+                        clearings
+                            .entry(section)
+                            .or_default()
+                            .push((midnight + i64::from(start), midnight + i64::from(end)));
+                    }
                     for pause in &mut session.breaks {
                         pause.range = range(&pause.start, &pause.end);
                         pause.unknown_time = pause.range.is_none();
+                        if schedule.trading
+                            && pause.name.contains("clearing")
+                            && let Some((start, end)) = pause.range
+                        {
+                            clearings
+                                .entry(section)
+                                .or_default()
+                                .push((midnight + i64::from(start), midnight + i64::from(end)));
+                        }
                     }
                 }
             }
@@ -231,6 +263,10 @@ impl Calendar {
         Ok(Self {
             meta: source.meta,
             days,
+            clearing_boundaries: clearings
+                .into_iter()
+                .map(|(section, intervals)| (section, clearing_boundaries(intervals)))
+                .collect(),
             min,
             max,
         })
@@ -256,6 +292,19 @@ impl Calendar {
             .sections
             .get(&section)
             .ok_or(LookupError::MissingSection { date, section })
+    }
+    /// Calculation segment changes at both ends of a scheduled clearing, even without events.
+    pub fn clearing_segment(
+        &self,
+        section: Section,
+        ts_ns: i64,
+    ) -> std::result::Result<usize, LookupError> {
+        self.sessions(msk_date(ts_ns), section)?;
+        let second = ts_ns.div_euclid(1_000_000_000);
+        Ok(self
+            .clearing_boundaries
+            .get(&section)
+            .map_or(0, |edges| edges.partition_point(|&edge| edge <= second)))
     }
     pub fn phase(&self, section: Section, ts_ns: i64) -> std::result::Result<Phase, LookupError> {
         let local = DateTime::<Utc>::from_timestamp_nanos(ts_ns) + chrono::Duration::hours(3);
@@ -344,6 +393,42 @@ impl Calendar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calculation_segments_follow_clearing_starts_and_ends() {
+        let calendar = Calendar::from_reader(
+            br#"{"meta":{},"days":{"2025-11-05":{"weekday":"Wed","day_type":"workday",
+            "sections":{"futures":{"trading":true,"sessions":[
+                {"session":"main","start":"10:00","end":"16:00","breaks":[
+                    {"name":"clearing","start":"13:00","end":"13:02"}]},
+                {"session":"clearing","start":"13:01","end":"13:03"},
+                {"session":"break","start":"14:00","end":"14:05"}]}}}}}"#
+                .as_slice(),
+        )
+        .unwrap();
+        let day = NaiveDate::from_ymd_opt(2025, 11, 5).unwrap();
+        let start = day
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_nanos_opt()
+            .unwrap();
+        for (offset, segment) in [
+            (-1, 0),
+            (0, 1),
+            (60_000_000_000, 1),
+            (180_000_000_000 - 1, 1),
+            (180_000_000_000, 2),
+            (3_600_000_000_000, 2),
+        ] {
+            assert_eq!(
+                calendar
+                    .clearing_segment(Section::Futures, start + offset)
+                    .unwrap(),
+                segment
+            );
+        }
+    }
     fn calendar() -> Calendar {
         Calendar::from_reader(flate2::read::GzDecoder::new(
             &include_bytes!("../../../tests/fixtures/moex_schedule.json.gz")[..],

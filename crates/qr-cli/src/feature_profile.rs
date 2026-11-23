@@ -1,6 +1,6 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Args;
-use qr_features::FeatureSpec;
+use qr_features::{FeatureSessionPolicy, FeatureSpec};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -23,6 +23,8 @@ pub(crate) struct FeatureOptions {
     tick: Option<f64>,
     #[arg(long)]
     threads: Option<usize>,
+    #[arg(skip)]
+    session_policy: Option<FeatureSessionPolicy>,
 }
 
 pub(crate) struct Resolved {
@@ -33,7 +35,7 @@ pub(crate) struct Resolved {
 }
 
 impl FeatureOptions {
-    pub(crate) fn resolve(self, profile: Option<&Path>) -> Result<Resolved> {
+    pub(crate) fn resolve(self, profile: Option<&Path>, futures: bool) -> Result<Resolved> {
         let file = match profile {
             Some(path) => {
                 let source = std::fs::read_to_string(path)
@@ -43,15 +45,27 @@ impl FeatureOptions {
             }
             None => Self::default(),
         };
-        Ok(self.merge(file, profile.is_some()))
+        self.merge(file, profile.is_some(), futures)
     }
 
-    fn merge(self, file: Self, profiled: bool) -> Resolved {
-        Resolved {
-            bar: self
-                .bar
-                .or(file.bar)
-                .unwrap_or_else(|| if profiled { "event" } else { "1s" }.into()),
+    fn merge(self, file: Self, profiled: bool, futures: bool) -> Result<Resolved> {
+        let bar = self
+            .bar
+            .or(file.bar)
+            .unwrap_or_else(|| if profiled { "event" } else { "1s" }.into());
+        let session_policy = file.session_policy.unwrap_or_else(|| {
+            if profiled && futures && bar == "event" {
+                FeatureSessionPolicy::ResetAtClearing
+            } else {
+                FeatureSessionPolicy::Carry
+            }
+        });
+        ensure!(
+            session_policy != FeatureSessionPolicy::ResetAtClearing || bar == "event",
+            "reset_at_clearing requires event mode"
+        );
+        Ok(Resolved {
+            bar,
             large_lots: self.large_lots.or(file.large_lots).unwrap_or(50),
             threads: self
                 .threads
@@ -66,8 +80,9 @@ impl FeatureOptions {
                 evbands: self.evbands.or(file.evbands).unwrap_or_default(),
                 labels: self.labels.or(file.labels).unwrap_or_default(),
                 tick: self.tick.or(file.tick).unwrap_or(1.0),
+                session_policy,
             },
-        }
+        })
     }
 }
 
@@ -75,6 +90,7 @@ impl FeatureOptions {
 mod tests {
     use crate::{Cli, Command};
     use clap::Parser;
+    use qr_features::FeatureSessionPolicy;
 
     #[test]
     fn explicit_cli_values_override_profile_but_implicit_defaults_do_not() {
@@ -106,16 +122,29 @@ mod tests {
             "windows = ['50ms']\nlarge_lots = 7\nthreads = 3\ntick = 5\nlabels = ['race1']",
         )
         .unwrap();
-        let resolved = options.merge(file, true);
+        let resolved = options.merge(file, true, true).unwrap();
         assert_eq!(resolved.bar, "event");
         assert_eq!(resolved.large_lots, 7);
         assert_eq!(resolved.threads, 3);
         assert_eq!(resolved.spec.windows, ["1s", "2s"]);
         assert_eq!(resolved.spec.labels, ["race1"]);
         assert_eq!(resolved.spec.tick, 2.0);
+        assert_eq!(
+            resolved.spec.session_policy,
+            FeatureSessionPolicy::ResetAtClearing
+        );
 
-        let legacy = super::FeatureOptions::default().resolve(None).unwrap();
+        let legacy = super::FeatureOptions::default()
+            .resolve(None, true)
+            .unwrap();
         assert_eq!(legacy.bar, "1s");
         assert_eq!(legacy.spec.windows, ["10ms", "100ms", "1s", "10s"]);
+        assert_eq!(legacy.spec.session_policy, FeatureSessionPolicy::Carry);
+
+        let file = toml::from_str("session_policy = 'carry'").unwrap();
+        let explicit = super::FeatureOptions::default()
+            .merge(file, true, true)
+            .unwrap();
+        assert_eq!(explicit.spec.session_policy, FeatureSessionPolicy::Carry);
     }
 }

@@ -8,28 +8,35 @@ pub(crate) use event::WindowPlan;
 use crate::{Row, schema::FeaturePlan};
 use band::BandSet;
 use event::Windows;
+use std::sync::Arc;
 
 pub(crate) struct FeatureEngine {
+    plan: Arc<FeaturePlan>,
+    segment: usize,
     windows: Option<Windows>,
     bands: [Option<BandSet>; 2],
-    extra_columns: usize,
 }
 
 impl FeatureEngine {
-    pub(crate) fn new(plan: &FeaturePlan) -> Self {
+    pub(crate) fn new(plan: &Arc<FeaturePlan>) -> Self {
         Self {
+            plan: Arc::clone(plan),
+            segment: 0,
             windows: plan.windows.as_ref().map(Windows::new),
             bands: std::array::from_fn(|i| {
                 plan.bands
                     .as_ref()
                     .and_then(|plans| BandSet::new(&plans[i]))
             }),
-            extra_columns: plan.extra_columns,
         }
     }
 
     pub(crate) fn update(&mut self, row: &mut Row) {
-        row.event.resize(self.extra_columns, None);
+        if self.segment != row.calculation_segment {
+            *self = Self::new(&self.plan);
+            self.segment = row.calculation_segment;
+        }
+        row.event.resize(self.plan.extra_columns, None);
         if let Some(windows) = &mut self.windows {
             windows.update(row);
         }
