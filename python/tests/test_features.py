@@ -135,7 +135,7 @@ def test_mixed_legacy_and_l3_feature_days(tmp_path, l3_first):
 
 
 @pytest.mark.parametrize("scenario", ["missing", "legacy-only", "main-session"])
-def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_path, scenario):
+def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_path, monkeypatch, scenario):
     for name in ("raw_events", "reports"):
         shutil.copytree(store / name, tmp_path / name)
     calendar = tmp_path / "schedule.json"
@@ -171,6 +171,11 @@ def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_p
             pl.Series("y_dir_100ms", [-1, 1], dtype=pl.Int16)
         )
         old_labels.write_parquet(labels)
+
+        def deny_symlink(*args, **kwargs):
+            raise PermissionError(1314, "A required privilege is not held by the client")
+
+        monkeypatch.setattr(Path, "symlink_to", deny_symlink)
     notebook = REPO / "python/notebooks/examples/ml_forts_event.ipynb"
     cell = next(c for c in json.loads(notebook.read_text(encoding="utf-8"))["cells"]
                 if c["id"] == "event-5")
