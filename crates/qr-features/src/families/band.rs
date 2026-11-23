@@ -516,11 +516,8 @@ impl BandSet {
                 }
             }
         }
-        for (band, columns) in self
-            .bands
-            .iter()
-            .zip(row.event[self.first_column..].chunks_exact_mut(FEATURES.len()))
-        {
+        let (columns, _) = row.event[self.first_column..].as_chunks_mut::<{ FEATURES.len() }>();
+        for (band, columns) in self.bands.iter().zip(columns) {
             band.emit(columns);
         }
     }

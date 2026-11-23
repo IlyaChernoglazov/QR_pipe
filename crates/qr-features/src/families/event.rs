@@ -77,12 +77,9 @@ impl Windows {
             (row.bid_cancels_n + row.ask_cancels_n) as f64,
             row.realized_var,
         ];
-        let columns = &mut row.event[DEPTH_START + DEPTH_COLUMNS..];
-        for (window, columns) in self
-            .windows
-            .iter_mut()
-            .zip(columns.chunks_exact_mut(METRICS.len()))
-        {
+        let (columns, _) =
+            row.event[DEPTH_START + DEPTH_COLUMNS..].as_chunks_mut::<{ METRICS.len() }>();
+        for (window, columns) in self.windows.iter_mut().zip(columns) {
             while window
                 .history
                 .rows

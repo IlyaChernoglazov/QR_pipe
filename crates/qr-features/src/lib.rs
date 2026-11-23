@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, ensure};
-use qr_calendar::{Calendar, InstrumentsMap, Phase, Section};
-use qr_core::{Event, PRICE_SCALE, SpecMap, Symbols};
-use qr_lob::{Book, Depth, Options, Quote};
 use families::{
     FeatureEngine,
     book::{ofi, write_depth},
 };
+use qr_calendar::{Calendar, InstrumentsMap, Phase, Section};
+use qr_core::{Event, PRICE_SCALE, SpecMap, Symbols};
+use qr_lob::{Book, Depth, Options, Quote};
 use schema::FeaturePlan;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,11 +15,11 @@ use std::{
 };
 
 mod families;
-pub mod operators;
-mod schema;
 mod labels;
+pub mod operators;
 mod output;
 mod parallel;
+mod schema;
 #[cfg(test)]
 mod tests;
 
@@ -597,7 +597,10 @@ impl Phases<'_> {
             .calendar
             .as_ref()
             .context("clearing reset requires a calendar")?;
-        let section = self.config.section_map.section(&self.config.market, symbol)?;
+        let section = self
+            .config
+            .section_map
+            .section(&self.config.market, symbol)?;
         Ok(calendar.clearing_segment(section, ts)?)
     }
     fn phase(&mut self, symbol: &str, ts: i64) -> Result<Phase> {
@@ -776,9 +779,8 @@ fn write_serial(
 ) -> Result<Summary> {
     let mut writer = output::Writer::new(path, plan)?;
     let mut engine = FeatureEngine::new(plan);
-    let mut labels = (!plan.labels.is_empty()).then(|| {
-        labels::Labels::from_plan(plan.labels.clone(), config.spec_map.clone())
-    });
+    let mut labels = (!plan.labels.is_empty())
+        .then(|| labels::Labels::from_plan(plan.labels.clone(), config.spec_map.clone()));
     let mut label_writer = match (&plan.label_schema, label_path) {
         (Some(schema), Some(path)) => Some(labels::LabelWriter::new(path, schema.clone())?),
         _ => None,
@@ -817,7 +819,11 @@ fn write_serial(
         }
         if state.is_none() {
             pending_symbol = name.into();
-            state = Some(Accumulator::create(name, plan.interval, config.large_order_lots)?);
+            state = Some(Accumulator::create(
+                name,
+                plan.interval,
+                config.large_order_lots,
+            )?);
         }
         let phase = phases.phase(name, event.ts_ns)?;
         let segment = match plan.session_policy {

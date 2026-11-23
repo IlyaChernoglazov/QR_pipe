@@ -503,7 +503,6 @@ impl Labels {
 pub(crate) struct LabelWriter {
     writer: ArrowWriter<File>,
     schema: Arc<Schema>,
-
 }
 impl LabelWriter {
     pub(crate) fn schema(kinds: &[LabelKind]) -> Arc<Schema> {
@@ -553,7 +552,10 @@ impl LabelWriter {
         );
         for ((name, arr), field) in cols.drain(..).zip(expected.iter()) {
             let expect = field.name();
-            ensure!(&name == expect, "label column order mismatch {name} vs {expect}");
+            ensure!(
+                &name == expect,
+                "label column order mismatch {name} vs {expect}"
+            );
             arrays.push(arr);
         }
         self.writer
