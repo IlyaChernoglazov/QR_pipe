@@ -149,19 +149,23 @@ impl Sparse {
 }
 
 pub(crate) struct Labels {
-    kinds: Vec<LabelKind>,
+    kinds: Arc<[LabelKind]>,
     specs: Arc<SpecMap>,
     pkts: Vec<Pkt>,
     symbol: String,
 }
 impl Labels {
-    pub(crate) fn new(specs: &[String], spec_map: Arc<SpecMap>) -> Result<Self> {
-        Ok(Self {
-            kinds: parse(specs)?,
+    pub(crate) fn from_plan(kinds: Arc<[LabelKind]>, spec_map: Arc<SpecMap>) -> Self {
+        Self {
+            kinds,
             specs: spec_map,
             pkts: Vec::new(),
             symbol: String::new(),
-        })
+        }
+    }
+    #[cfg(test)]
+    fn new(specs: &[String], spec_map: Arc<SpecMap>) -> Result<Self> {
+        Ok(Self::from_plan(parse(specs)?.into(), spec_map))
     }
     pub(crate) fn push(&mut self, row: &Row) {
         if self.symbol != row.symbol {
@@ -257,7 +261,7 @@ impl Labels {
         );
 
         let mut label_cols: Vec<(String, ArrayRef)> = Vec::new();
-        for kind in &self.kinds {
+        for kind in self.kinds.iter() {
             match *kind {
                 LabelKind::Race { level } => {
                     let (brefp, arefp, zbid, zask) = if level == 1 {
@@ -499,10 +503,10 @@ impl Labels {
 pub(crate) struct LabelWriter {
     writer: ArrowWriter<File>,
     schema: Arc<Schema>,
-    kinds: Vec<LabelKind>,
+
 }
 impl LabelWriter {
-    pub(crate) fn new(path: &Path, kinds: &[LabelKind]) -> Result<Self> {
+    pub(crate) fn schema(kinds: &[LabelKind]) -> Arc<Schema> {
         let mut fields = vec![
             Field::new("symbol", DataType::Utf8, false),
             Field::new(
@@ -514,7 +518,9 @@ impl LabelWriter {
         for (name, dt) in Labels::column_specs(kinds) {
             fields.push(Field::new(name, dt, true));
         }
-        let schema = Arc::new(Schema::new(fields));
+        Arc::new(Schema::new(fields))
+    }
+    pub(crate) fn new(path: &Path, schema: Arc<Schema>) -> Result<Self> {
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(Default::default()))
             .set_max_row_group_size(65_536)
@@ -522,7 +528,6 @@ impl LabelWriter {
         Ok(Self {
             writer: ArrowWriter::try_new(File::create(path)?, schema.clone(), Some(props))?,
             schema,
-            kinds: kinds.to_vec(),
         })
     }
     fn write_symbol(
@@ -539,15 +544,16 @@ impl LabelWriter {
                     .with_timezone("UTC"),
             ),
         ];
-        let expected = Labels::column_specs(&self.kinds);
+        let expected = &self.schema.fields()[2..];
         ensure!(
             cols.len() == expected.len(),
             "label column count mismatch: {} vs {}",
             cols.len(),
             expected.len()
         );
-        for ((name, arr), (expect, _)) in cols.drain(..).zip(expected.iter()) {
-            ensure!(name == *expect, "label column order mismatch {name} vs {expect}");
+        for ((name, arr), field) in cols.drain(..).zip(expected.iter()) {
+            let expect = field.name();
+            ensure!(&name == expect, "label column order mismatch {name} vs {expect}");
             arrays.push(arr);
         }
         self.writer

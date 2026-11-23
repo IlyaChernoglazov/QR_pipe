@@ -57,7 +57,19 @@ fn event_packets_complete_ties_and_preserve_mid_changes() {
     assert_eq!(rows[1].mid, Some(101.5));
     assert_eq!(rows[1].n_mid_changes, 1);
     assert!(rows[1].realized_var > 0.);
-    assert_eq!(rows[0].event["ask_px_1"], Some(102. * P as f64));
+    let plan = FeaturePlan::compile(0, &FeatureSpec::default()).unwrap();
+    let index = plan
+        .schema
+        .fields()
+        .iter()
+        .rev()
+        .take(plan.extra_columns)
+        .position(|f| f.name() == "ask_px_1")
+        .unwrap();
+    assert_eq!(
+        rows[0].event[plan.extra_columns - 1 - index],
+        Some(102. * P as f64)
+    );
     let empty = Accumulator::new_event("Y", 50).unwrap().finish().unwrap();
     assert!(empty.is_none());
 }

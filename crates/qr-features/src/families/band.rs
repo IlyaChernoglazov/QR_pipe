@@ -1,7 +1,9 @@
-use crate::{Row, PRICE_SCALE};
-use anyhow::{ensure, Result};
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use crate::{
+    PRICE_SCALE, Row,
+    operators::{Rolling, TimeWindow},
+};
+use anyhow::{Result, ensure};
+use std::collections::VecDeque;
 
 const K: usize = 40;
 const EV: usize = 0;
@@ -101,19 +103,19 @@ const FEATURES: [&str; 51] = [
 
 #[derive(Clone, Copy)]
 enum Edge {
-    Time(i64),
+    Time(TimeWindow),
     Activity(u64, u64),
 }
 impl Edge {
     fn name(&self) -> String {
         match self {
-            Edge::Time(w) => format!("{}ms", w / 1_000_000),
+            Edge::Time(w) => format!("{}ms", w.0 / 1_000_000),
             Edge::Activity(e, v) => format!("e{e}v{v}"),
         }
     }
     fn at_least(&self, other: &Edge) -> bool {
         match (self, other) {
-            (Edge::Time(a), Edge::Time(b)) => a > b,
+            (Edge::Time(a), Edge::Time(b)) => a.0 > b.0,
             (Edge::Activity(e1, v1), Edge::Activity(e2, v2)) => {
                 e1 >= e2 && v1 >= v2 && (e1 > e2 || v1 > v2)
             }
@@ -138,8 +140,7 @@ struct Pm {
 
 struct Lookback {
     edge: Edge,
-    rows: VecDeque<Pm>,
-    sums: [f64; K],
+    history: Rolling<Pm, K>,
     first_ts: Option<i64>,
     pushed_ev: f64,
     pushed_vol: f64,
@@ -151,39 +152,29 @@ impl Lookback {
         }
         self.pushed_ev += p.v[EV];
         self.pushed_vol += p.v[FVOL];
-        for (s, v) in self.sums.iter_mut().zip(p.v.iter()) {
-            *s += v;
-        }
-        self.rows.push_back(p);
+        self.history.push(p, p.v);
     }
     fn complete(&self, ts: i64) -> bool {
         match self.edge {
-            Edge::Time(w) => self.first_ts.is_some_and(|t0| ts - t0 >= w),
-            Edge::Activity(ne, nv) => {
-                self.pushed_ev >= ne as f64 && self.pushed_vol >= nv as f64
-            }
+            Edge::Time(w) => self.first_ts.is_some_and(|t0| w.expired(ts, t0)),
+            Edge::Activity(ne, nv) => self.pushed_ev >= ne as f64 && self.pushed_vol >= nv as f64,
         }
     }
     fn evict(&mut self) -> Vec<Pm> {
         let mut out = Vec::new();
         loop {
-            let drop_front = match (self.edge, self.rows.front()) {
+            let drop_front = match (self.edge, self.history.rows.front()) {
                 (_, None) => false,
-                (Edge::Time(w), Some(f)) => {
-                    self.rows.back().unwrap().ts - f.ts >= w
-                }
+                (Edge::Time(w), Some(f)) => w.expired(self.history.rows.back().unwrap().ts, f.ts),
                 (Edge::Activity(ne, nv), Some(f)) => {
-                    self.sums[EV] - f.v[EV] >= ne as f64
-                        && self.sums[FVOL] - f.v[FVOL] >= nv as f64
+                    self.history.sums[EV] - f.v[EV] >= ne as f64
+                        && self.history.sums[FVOL] - f.v[FVOL] >= nv as f64
                 }
             };
             if !drop_front {
                 break;
             }
-            let p = self.rows.pop_front().unwrap();
-            for (s, v) in self.sums.iter_mut().zip(p.v.iter()) {
-                *s -= v;
-            }
+            let p = self.history.pop(|p| p.v).unwrap();
             out.push(p);
         }
         out
@@ -211,19 +202,15 @@ fn div(n: f64, d: f64) -> Option<f64> {
 
 struct Band {
     nominal_ms: Option<f64>,
-    rows: VecDeque<Pm>,
-    sums: [f64; K],
+    history: Rolling<Pm, K>,
     pat: [u64; 27],
     b4h: [u64; 16],
     maxq: VecDeque<(u64, f64)>,
     minq: VecDeque<(u64, f64)>,
-    cols: Vec<Arc<str>>,
 }
 impl Band {
     fn push(&mut self, p: Pm) {
-        for (s, v) in self.sums.iter_mut().zip(p.v.iter()) {
-            *s += v;
-        }
+        self.history.push(p, p.v);
         self.pat[p.code3 as usize] += 1;
         self.b4h[p.code4 as usize] += 1;
         if p.hi.is_finite() {
@@ -238,13 +225,9 @@ impl Band {
             }
             self.minq.push_back((p.g, p.lo));
         }
-        self.rows.push_back(p);
     }
     fn pop(&mut self) {
-        let p = self.rows.pop_front().expect("band eviction order");
-        for (s, v) in self.sums.iter_mut().zip(p.v.iter()) {
-            *s -= v;
-        }
+        let p = self.history.pop(|p| p.v).expect("band eviction order");
         self.pat[p.code3 as usize] -= 1;
         self.b4h[p.code4 as usize] -= 1;
         if self.maxq.front().is_some_and(|&(g, _)| g == p.g) {
@@ -254,17 +237,15 @@ impl Band {
             self.minq.pop_front();
         }
     }
-    fn emit(&self, out: &mut BTreeMap<Arc<str>, Option<f64>>) {
-        let s = &self.sums;
-        let npkts = self.rows.len() as f64;
-        if self.rows.is_empty() {
-            for c in &self.cols {
-                out.insert(c.clone(), None);
-            }
+    fn emit(&self, out: &mut [Option<f64>]) {
+        let s = &self.history.sums;
+        let npkts = self.history.rows.len() as f64;
+        if self.history.rows.is_empty() {
+            out.fill(None);
             return;
         }
-        let front = self.rows.front().unwrap();
-        let back = self.rows.back().unwrap();
+        let front = self.history.rows.front().unwrap();
+        let back = self.history.rows.back().unwrap();
         let span_ms = (back.ts - front.ts).max(0) as f64 / 1e6;
         let dur = self.nominal_ms.unwrap_or(span_ms);
         let mid_e = back.mid;
@@ -332,20 +313,61 @@ impl Band {
             div(s[CAT], s[CAN]),
             div(s[EVB], s[EVS]),
             div((s[ADDVB] - s[CANVB]) - (s[ADDVS] - s[CANVS]), dur),
-            entropy(&self.pat, self.rows.len() as u64),
+            entropy(&self.pat, self.history.rows.len() as u64),
             entropy(&type_counts, type_counts.iter().sum()),
-            entropy(&self.b4h, self.rows.len() as u64),
+            entropy(&self.b4h, self.history.rows.len() as u64),
             Some(s[EV]),
             Some(s[FVOL]),
             Some(npkts),
         ];
-        for (c, v) in self.cols.iter().zip(values.iter()) {
-            out.insert(c.clone(), *v);
-        }
+        out.copy_from_slice(&values);
     }
 }
 
-pub(crate) struct BandSet {
+pub(crate) struct BandPlan {
+    edges: Vec<Edge>,
+    first_column: usize,
+}
+impl BandPlan {
+    pub(crate) fn compile(
+        specs: &[String],
+        activity: bool,
+        names: &mut Vec<String>,
+    ) -> Result<Self> {
+        let first_column = names.len();
+        let mut edges: Vec<Edge> = Vec::with_capacity(specs.len());
+        let prefix = if activity { 'u' } else { 'c' };
+        for spec in specs {
+            let edge = if activity {
+                let (ev, vol) = spec
+                    .split_once(':')
+                    .ok_or_else(|| anyhow::anyhow!("activity edge must be 'events:lots'"))?;
+                Edge::Activity(ev.parse()?, vol.parse()?)
+            } else {
+                Edge::Time(TimeWindow(crate::bar_ns(spec)?))
+            };
+            let label = if let Some(prev) = edges.last() {
+                if activity {
+                    ensure!(edge.at_least(prev), "activity band edges must increase");
+                } else {
+                    ensure!(edge.at_least(prev), "calendar band edges must increase");
+                }
+                format!("{prefix}_{}_{}", prev.name(), edge.name())
+            } else {
+                format!("{prefix}_{}", edge.name())
+            };
+            names.extend(FEATURES.map(|f| format!("{f}@{label}")));
+            edges.push(edge);
+        }
+        Ok(Self {
+            edges,
+            first_column,
+        })
+    }
+}
+
+pub(super) struct BandSet {
+    first_column: usize,
     lookbacks: Vec<Lookback>,
     bands: Vec<Band>,
     signs: [i8; 4],
@@ -353,44 +375,39 @@ pub(crate) struct BandSet {
     n_packets: u64,
 }
 impl BandSet {
-    fn build(edges: Vec<Edge>, prefix: char) -> Self {
-        let names: Vec<String> = edges.iter().map(Edge::name).collect();
-        let bands = edges
+    pub(super) fn new(plan: &BandPlan) -> Option<Self> {
+        if plan.edges.is_empty() {
+            return None;
+        }
+        let bands = plan
+            .edges
             .iter()
             .enumerate()
             .map(|(i, edge)| {
-                let nominal_ms = match (*edge, i.checked_sub(1).map(|j| edges[j])) {
-                    (Edge::Time(hi), None) => Some(hi as f64 / 1e6),
-                    (Edge::Time(hi), Some(Edge::Time(lo))) => Some((hi - lo) as f64 / 1e6),
+                let nominal_ms = match (*edge, i.checked_sub(1).map(|j| plan.edges[j])) {
+                    (Edge::Time(hi), None) => Some(hi.0 as f64 / 1e6),
+                    (Edge::Time(hi), Some(Edge::Time(lo))) => Some((hi.0 - lo.0) as f64 / 1e6),
                     _ => None,
-                };
-                let label = if i == 0 {
-                    format!("{prefix}_{}", names[i])
-                } else {
-                    format!("{prefix}_{}_{}", names[i - 1], names[i])
                 };
                 Band {
                     nominal_ms,
-                    rows: VecDeque::new(),
-                    sums: [0.0; K],
+                    history: Rolling::default(),
                     pat: [0; 27],
                     b4h: [0; 16],
                     maxq: VecDeque::new(),
                     minq: VecDeque::new(),
-                    cols: FEATURES
-                        .iter()
-                        .map(|f| Arc::<str>::from(format!("{f}@{label}")))
-                        .collect(),
                 }
             })
             .collect();
-        Self {
-            lookbacks: edges
-                .into_iter()
+        Some(Self {
+            first_column: plan.first_column,
+            lookbacks: plan
+                .edges
+                .iter()
+                .copied()
                 .map(|edge| Lookback {
                     edge,
-                    rows: VecDeque::new(),
-                    sums: [0.0; K],
+                    history: Rolling::default(),
                     first_ts: None,
                     pushed_ev: 0.0,
                     pushed_vol: 0.0,
@@ -400,44 +417,7 @@ impl BandSet {
             signs: [0; 4],
             prev_mid: f64::NAN,
             n_packets: 0,
-        }
-    }
-    pub(crate) fn calendar(specs: &[String]) -> Result<Self> {
-        let mut edges = Vec::new();
-        for spec in specs {
-            let edge = Edge::Time(crate::bar_ns(spec)?);
-            if let Some(&prev) = edges.last() {
-                ensure!(edge.at_least(&prev), "calendar band edges must increase");
-            }
-            edges.push(edge);
-        }
-        Ok(Self::build(edges, 'c'))
-    }
-    pub(crate) fn activity(specs: &[String]) -> Result<Self> {
-        let mut edges = Vec::new();
-        for spec in specs {
-            let (ev, vol) = spec
-                .split_once(':')
-                .ok_or_else(|| anyhow::anyhow!("activity edge must be 'events:lots'"))?;
-            let edge = Edge::Activity(ev.parse()?, vol.parse()?);
-            if let Some(&prev) = edges.last() {
-                ensure!(edge.at_least(&prev), "activity band edges must increase");
-            }
-            edges.push(edge);
-        }
-        Ok(Self::build(edges, 'u'))
-    }
-    pub(crate) fn names(cal_specs: &[String], act_specs: &[String]) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        if !cal_specs.is_empty() {
-            let set = Self::calendar(cal_specs)?;
-            out.extend(set.bands.iter().flat_map(|b| b.cols.iter().map(|c| c.to_string())));
-        }
-        if !act_specs.is_empty() {
-            let set = Self::activity(act_specs)?;
-            out.extend(set.bands.iter().flat_map(|b| b.cols.iter().map(|c| c.to_string())));
-        }
-        Ok(out)
+        })
     }
     fn packet(&mut self, row: &Row) -> Pm {
         let mid = row.mid.unwrap_or(f64::NAN);
@@ -448,8 +428,7 @@ impl BandSet {
         };
         let prev_sign = self.signs[3];
         self.signs = [self.signs[1], self.signs[2], self.signs[3], sign];
-        let code3 =
-            ((self.signs[1] + 1) * 9 + (self.signs[2] + 1) * 3 + (self.signs[3] + 1)) as u8;
+        let code3 = ((self.signs[1] + 1) * 9 + (self.signs[2] + 1) * 3 + (self.signs[3] + 1)) as u8;
         let code4 = self
             .signs
             .iter()
@@ -537,8 +516,12 @@ impl BandSet {
                 }
             }
         }
-        for band in &self.bands {
-            band.emit(&mut row.event);
+        for (band, columns) in self
+            .bands
+            .iter()
+            .zip(row.event[self.first_column..].chunks_exact_mut(FEATURES.len()))
+        {
+            band.emit(columns);
         }
     }
 }
@@ -554,24 +537,33 @@ mod tests {
             ..Row::default()
         }
     }
-    fn get(row: &Row, name: &str) -> Option<f64> {
-        row.event.get(name).copied().flatten()
+    fn get(row: &Row, names: &[String], name: &str) -> Option<f64> {
+        row.event[names.iter().position(|n| n == name).unwrap()]
+    }
+    fn fixture(specs: &[String], activity: bool) -> (BandSet, Vec<String>) {
+        let mut names = Vec::new();
+        let plan = BandPlan::compile(specs, activity, &mut names).unwrap();
+        (BandSet::new(&plan).unwrap(), names)
+    }
+    fn update(set: &mut BandSet, row: &mut Row, names: &[String]) {
+        row.event.resize(names.len(), None);
+        set.update(row);
     }
 
     #[test]
     fn calendar_band_strict_left_boundary() {
         // One 10ms edge => single band covering (t-10ms, t]: a packet at
         // exactly t-10ms is excluded, matching Windows semantics.
-        let mut set = BandSet::calendar(&["10ms".into()]).unwrap();
+        let (mut set, names) = fixture(&["10ms".into()], false);
         let mut row;
         for (ts, expect) in [(0i64, 1.0), (5_000_000, 2.0), (15_000_000, 1.0)] {
             row = packet_row(ts, 100.0);
             row.n_events = 1;
-            set.update(&mut row);
-            assert_eq!(get(&row, "n_packets@c_10ms"), Some(expect));
-            assert_eq!(get(&row, "n_events@c_10ms"), Some(expect));
+            update(&mut set, &mut row, &names);
+            assert_eq!(get(&row, &names, "n_packets@c_10ms"), Some(expect));
+            assert_eq!(get(&row, &names, "n_events@c_10ms"), Some(expect));
         }
-        assert_eq!(set.bands[0].rows.len(), 1);
+        assert_eq!(set.bands[0].history.rows.len(), 1);
     }
 
     #[test]
@@ -580,68 +572,70 @@ mod tests {
         // L0 = (15,25] => {25}; L1 = (5,25] => {15,25} (25-15=10<20 kept,
         // 25-5=20 evicted). band0 = {25}, band1 = {15}; 0 and 5 dropped.
         let mut row = packet_row(0, 100.0);
-        let mut set = BandSet::calendar(&["10ms".into(), "20ms".into()]).unwrap();
+        let (mut set, names) = fixture(&["10ms".into(), "20ms".into()], false);
         for ts in [0, 5_000_000, 15_000_000, 25_000_000] {
             row = packet_row(ts, 100.0);
             row.n_events = 1;
-            set.update(&mut row);
+            update(&mut set, &mut row, &names);
         }
-        assert_eq!(get(&row, "n_packets@c_10ms"), Some(1.0));
-        assert_eq!(get(&row, "n_packets@c_10ms_20ms"), Some(1.0));
-        assert_eq!(get(&row, "n_events@c_10ms_20ms"), Some(1.0));
+        assert_eq!(get(&row, &names, "n_packets@c_10ms"), Some(1.0));
+        assert_eq!(get(&row, &names, "n_packets@c_10ms_20ms"), Some(1.0));
+        assert_eq!(get(&row, &names, "n_events@c_10ms_20ms"), Some(1.0));
     }
 
     #[test]
     fn activity_band_requires_both_thresholds() {
         // edge = 3 events AND 2 lots; lookback must cover both.
-        let mut set = BandSet::activity(&["3:2".into()]).unwrap();
+        let (mut set, names) = fixture(&["3:2".into()], true);
         // 5 packets, 1 event each, volumes 0,1,0,1,0
         let volumes = [0, 1, 0, 1, 0];
         for (i, vol) in volumes.iter().enumerate() {
             let mut row = packet_row(i as i64 * 1_000_000, 100.0);
             row.n_events = 1;
             row.volume = *vol;
-            set.update(&mut row);
+            update(&mut set, &mut row, &names);
         }
         // At the last packet the deepest lookback covering >=3 events AND
         // >=2 lots reaches back to packet 1 (events 1..4 = 4>=3, lots=2>=2),
         // while packets 2..4 alone have only 1 lot.
-        assert_eq!(set.bands[0].rows.len(), 4);
+        assert_eq!(set.bands[0].history.rows.len(), 4);
     }
 
     #[test]
     fn empty_far_band_emits_nulls() {
-        let mut set = BandSet::calendar(&["10ms".into(), "20ms".into()]).unwrap();
+        let (mut set, names) = fixture(&["10ms".into(), "20ms".into()], false);
         let mut row = packet_row(0, 100.0);
         row.n_events = 1;
-        set.update(&mut row);
+        update(&mut set, &mut row, &names);
         // far band empty: all 51 columns present but null.
         assert_eq!(row.event.len(), 102);
-        assert_eq!(get(&row, "n_packets@c_10ms_20ms"), None);
-        assert_eq!(get(&row, "n_packets@c_10ms"), Some(1.0));
-        assert_eq!(get(&row, "ofi@c_10ms"), Some(0.0));
+        assert_eq!(get(&row, &names, "n_packets@c_10ms_20ms"), None);
+        assert_eq!(get(&row, &names, "n_packets@c_10ms"), Some(1.0));
+        assert_eq!(get(&row, &names, "ofi@c_10ms"), Some(0.0));
     }
 
     #[test]
     fn packet_cascades_through_bands() {
-        let mut set = BandSet::activity(&["2:0".into(), "4:0".into()]).unwrap();
+        let (mut set, names) = fixture(&["2:0".into(), "4:0".into()], true);
         for i in 0..6 {
             let mut row = packet_row(i * 1_000_000, 100.0);
             row.n_events = 1;
-            set.update(&mut row);
+            update(&mut set, &mut row, &names);
         }
         // L0 holds last 2 events = last 2 packets; L1 holds last 4.
         // band0 = {4,5}, band1 = {2,3}; packets 0,1 dropped.
-        assert_eq!(set.bands[0].rows.len(), 2);
-        assert_eq!(set.bands[1].rows.len(), 2);
+        assert_eq!(set.bands[0].history.rows.len(), 2);
+        assert_eq!(set.bands[1].history.rows.len(), 2);
     }
 
     #[test]
     fn edge_ordering_validated() {
-        assert!(BandSet::calendar(&["20ms".into(), "10ms".into()]).is_err());
-        assert!(BandSet::activity(&["4:0".into(), "2:0".into()]).is_err());
-        assert!(BandSet::activity(&["bad".into()]).is_err());
+        assert!(
+            BandPlan::compile(&["20ms".into(), "10ms".into()], false, &mut Vec::new()).is_err()
+        );
+        assert!(BandPlan::compile(&["4:0".into(), "2:0".into()], true, &mut Vec::new()).is_err());
+        assert!(BandPlan::compile(&["bad".into()], true, &mut Vec::new()).is_err());
         // Equal in one dim, larger in other is allowed (nested).
-        assert!(BandSet::activity(&["2:0".into(), "4:0".into()]).is_ok());
+        assert!(BandPlan::compile(&["2:0".into(), "4:0".into()], true, &mut Vec::new()).is_ok());
     }
 }
