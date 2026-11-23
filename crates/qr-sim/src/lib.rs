@@ -1,0 +1,1394 @@
+use anyhow::{Context, Result, ensure};
+use chrono::{NaiveDate, NaiveTime, Timelike};
+use qr_calendar::{Calendar, InstrumentsMap, Phase};
+use qr_core::{Event, PRICE_SCALE};
+use qr_lob::{Book, Depth, Options, Quote};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+mod output;
+mod replay;
+mod signal;
+mod strategies;
+#[cfg(test)]
+mod tests;
+pub use strategies::Registry;
+const SECOND: i64 = 1_000_000_000;
+const DAY: i64 = 86_400 * SECOND;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Fees {
+    pub maker_bps: f64,
+    pub taker_bps: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub store: PathBuf,
+    pub out: PathBuf,
+    pub market: String,
+    pub start: String,
+    pub end: String,
+    pub symbols: Vec<String>,
+    pub strategy: String,
+    pub params: BTreeMap<String, toml::Value>,
+    pub calendar: Option<PathBuf>,
+    pub section_map: Option<PathBuf>,
+    pub fallback_continuous: BTreeMap<String, Vec<String>>,
+    pub order_latency_ns: i64,
+    pub cancel_latency_ns: i64,
+    pub max_position: i64,
+    pub max_order_qty: i64,
+    pub fees: BTreeMap<String, Fees>,
+    pub lot_sizes: BTreeMap<String, i64>,
+    pub flatten: String,
+    pub bar: String,
+    pub timer_ns: i64,
+    pub depth: usize,
+    pub max_packet_events: usize,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            store: "store".into(),
+            out: "store".into(),
+            market: "stock".into(),
+            start: String::new(),
+            end: String::new(),
+            symbols: vec![],
+            strategy: "passive_mm".into(),
+            params: BTreeMap::new(),
+            calendar: None,
+            section_map: None,
+            fallback_continuous: BTreeMap::new(),
+            order_latency_ns: 0,
+            cancel_latency_ns: 0,
+            max_position: 100,
+            max_order_qty: 10,
+            fees: BTreeMap::new(),
+            lot_sizes: BTreeMap::new(),
+            flatten: "market".into(),
+            bar: "1s".into(),
+            timer_ns: SECOND,
+            depth: 5,
+            max_packet_events: 1_000_000,
+        }
+    }
+}
+impl Config {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path)?;
+        if path.extension().is_some_and(|s| s == "json") {
+            Ok(serde_json::from_str(&text)?)
+        } else {
+            Ok(toml::from_str(&text)?)
+        }
+    }
+    fn validate(&self) -> Result<(NaiveDate, NaiveDate)> {
+        let start: NaiveDate = self.start.parse()?;
+        let end: NaiveDate = self.end.parse()?;
+        ensure!(start <= end, "start after end");
+        ensure!(
+            matches!(self.market.as_str(), "stock" | "fx" | "futures"),
+            "invalid market"
+        );
+        ensure!(
+            !self.symbols.is_empty() && self.symbols.iter().all(|s| !s.is_empty()),
+            "empty universe"
+        );
+        ensure!(
+            self.order_latency_ns >= 0
+                && self.cancel_latency_ns >= 0
+                && self.max_position > 0
+                && self.max_order_qty > 0,
+            "invalid latency/risk"
+        );
+        ensure!(
+            self.timer_ns > 0 && self.depth > 0 && self.max_packet_events > 0,
+            "invalid timer/depth/packet bound"
+        );
+        ensure!(
+            matches!(self.flatten.as_str(), "market" | "mid" | "none"),
+            "invalid flatten mode"
+        );
+        ensure!(
+            self.fees
+                .values()
+                .all(|f| f.maker_bps.is_finite() && f.taker_bps.is_finite()),
+            "invalid fees"
+        );
+        ensure!(
+            self.lot_sizes.values().all(|v| *v > 0),
+            "invalid lot multiplier"
+        );
+        qr_features::bar_ns(&self.bar)?;
+        for day in [start, end] {
+            let base = day
+                .and_hms_opt(0, 0, 0)
+                .context("invalid date")?
+                .and_utc()
+                .timestamp_nanos_opt()
+                .context("date outside nanosecond range")?;
+            ensure!(
+                base.checked_sub(10_800 * SECOND)
+                    .and_then(|n| n.checked_add(DAY))
+                    .is_some(),
+                "day outside nanosecond range"
+            );
+        }
+        for windows in self.fallback_continuous.values() {
+            for window in windows {
+                window_range(window)?;
+            }
+        }
+        Ok((start, end))
+    }
+}
+fn clock(value: &str) -> Result<i64> {
+    let t = NaiveTime::parse_from_str(value, "%H:%M:%S%.f")?;
+    ensure!(
+        t.nanosecond() < 1_000_000_000,
+        "leap-second windows unsupported"
+    );
+    Ok(i64::from(t.num_seconds_from_midnight()) * SECOND + i64::from(t.nanosecond()))
+}
+fn session_clock(value: &str, futures: bool) -> Result<i64> {
+    if futures && value.len() == 5 {
+        clock(&format!("{value}:00"))
+    } else {
+        clock(value)
+    }
+}
+fn window_range(value: &str) -> Result<(i64, i64)> {
+    let (start, end) = value
+        .split_once('-')
+        .context("fallback window must be start-end")?;
+    let a = clock(start)?;
+    let b = clock(end)?;
+    ensure!(a <= b, "fallback windows cannot cross midnight");
+    Ok((a, b))
+}
+fn midnight(day: NaiveDate) -> i64 {
+    day.and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_nanos_opt()
+        .unwrap()
+        - 10_800 * SECOND
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Buy,
+    Sell,
+}
+impl Side {
+    pub fn sign(self) -> i64 {
+        if self == Self::Buy { 1 } else { -1 }
+    }
+    pub fn as_char(self) -> char {
+        if self == Self::Buy { 'B' } else { 'S' }
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Order {
+    pub id: u64,
+    pub symbol: String,
+    pub side: Side,
+    pub price: Option<i64>,
+    pub qty: i64,
+    pub remaining: i64,
+    pub submitted: i64,
+    pub ready: i64,
+    pub active: bool,
+    pub ioc: bool,
+    cancel_at: Option<i64>,
+    ahead: Vec<(u64, i64)>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct Fill {
+    pub order_id: u64,
+    pub ts_ns: i64,
+    pub symbol: String,
+    pub side: Side,
+    pub price: i64,
+    pub qty: i64,
+    pub maker: bool,
+    pub queue_ahead: i64,
+    pub latency_ns: i64,
+    pub fee: f64,
+    pub notional: f64,
+    pub phase: String,
+    pub tradable: bool,
+    pub liquidation: bool,
+    pub trade_id: Option<u64>,
+    pub trade_volume: Option<i64>,
+    pub trade_price: Option<i64>,
+    pub trade_through: bool,
+}
+enum Execution<'a> {
+    Maker(&'a TradePrint, bool),
+    Taker(bool),
+}
+#[derive(Debug, Clone)]
+pub struct TradePrint {
+    pub symbol: String,
+    pub ts_ns: i64,
+    pub trade_id: u64,
+    pub price: i64,
+    pub qty: i64,
+    pub aggressor: Option<Side>,
+}
+#[derive(Debug, Clone)]
+pub struct BookView {
+    pub ts_ns: i64,
+    pub phase: Phase,
+    pub depth: Depth,
+    pub bid: Option<Quote>,
+    pub ask: Option<Quote>,
+}
+impl BookView {
+    pub fn mid(&self) -> Option<f64> {
+        self.bid
+            .zip(self.ask)
+            .map(|(b, a)| (b.price as f64 + a.price as f64) / (2.0 * PRICE_SCALE as f64))
+    }
+    pub fn ofi(&self, previous: &Self) -> i64 {
+        fn side(old: Option<Quote>, new: Option<Quote>, bid: bool) -> i64 {
+            match (old, new) {
+                (Some(o), Some(n)) if n.price == o.price => n.qty - o.qty,
+                (Some(o), Some(n)) => {
+                    if (n.price > o.price) == bid {
+                        n.qty
+                    } else {
+                        -o.qty
+                    }
+                }
+                (None, Some(n)) => n.qty,
+                (Some(o), None) => -o.qty,
+                _ => 0,
+            }
+        }
+        side(previous.bid, self.bid, true) - side(previous.ask, self.ask, false)
+    }
+}
+pub trait Strategy {
+    fn on_start_day(&mut self, _ctx: &mut Ctx<'_>, _day: NaiveDate) -> Result<()> {
+        Ok(())
+    }
+    fn on_packet(&mut self, _ctx: &mut Ctx<'_>, _symbol: &str, _book: &BookView) -> Result<()> {
+        Ok(())
+    }
+    fn on_trade(&mut self, _ctx: &mut Ctx<'_>, _trade: &TradePrint) -> Result<()> {
+        Ok(())
+    }
+    fn on_fill(&mut self, _ctx: &mut Ctx<'_>, _fill: &Fill) -> Result<()> {
+        Ok(())
+    }
+    fn on_timer(&mut self, _ctx: &mut Ctx<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn on_end_day(&mut self, _ctx: &mut Ctx<'_>, _day: NaiveDate) -> Result<()> {
+        Ok(())
+    }
+}
+pub struct Ctx<'a> {
+    state: &'a mut State,
+}
+impl Ctx<'_> {
+    pub fn now(&self) -> i64 {
+        self.state.now
+    }
+    pub fn submit_limit(&mut self, symbol: &str, side: Side, price: i64, qty: i64) -> Result<u64> {
+        self.submit_limit_ioc(symbol, side, price, qty, false)
+    }
+    pub fn submit_limit_ioc(
+        &mut self,
+        symbol: &str,
+        side: Side,
+        price: i64,
+        qty: i64,
+        ioc: bool,
+    ) -> Result<u64> {
+        self.state.submit(symbol, side, Some(price), qty, ioc)
+    }
+    pub fn submit_market(&mut self, symbol: &str, side: Side, qty: i64) -> Result<u64> {
+        self.state.submit(symbol, side, None, qty, true)
+    }
+    pub fn cancel(&mut self, id: u64) -> Result<()> {
+        let now = self.now();
+        if let Some(order) = self.state.orders.get_mut(&id)
+            && order.cancel_at.is_none()
+        {
+            order.cancel_at = Some(
+                now.checked_add(self.state.config.cancel_latency_ns)
+                    .context("cancel timestamp overflow")?,
+            );
+        }
+        Ok(())
+    }
+    pub fn position(&self, symbol: &str) -> i64 {
+        self.state.assets.get(symbol).map_or(0, |a| a.position)
+    }
+    pub fn cash(&self) -> f64 {
+        self.state.assets.values().map(|a| a.cash - a.fees).sum()
+    }
+    pub fn open_orders(&self) -> Vec<Order> {
+        self.state
+            .orders
+            .values()
+            .map(|o| Order {
+                id: o.id,
+                symbol: o.symbol.clone(),
+                side: o.side,
+                price: o.price,
+                qty: o.qty,
+                remaining: o.remaining,
+                submitted: o.submitted,
+                ready: o.ready,
+                active: o.active,
+                ioc: o.ioc,
+                cancel_at: o.cancel_at,
+                ahead: Vec::new(),
+            })
+            .collect()
+    }
+    pub fn symbols(&self) -> &[String] {
+        &self.state.config.symbols
+    }
+    pub fn book(&self, symbol: &str) -> Option<BookView> {
+        self.state.view(symbol)
+    }
+}
+#[derive(Default, Serialize)]
+struct Asset {
+    position: i64,
+    cash: f64,
+    fees: f64,
+    turnover: f64,
+    n_orders: u64,
+    accepted_orders: u64,
+    filled_orders: u64,
+    n_fills: u64,
+    filled_qty: i64,
+    submitted_qty: i64,
+    trade_through_fills: u64,
+    trade_through_volume: i64,
+    #[serde(skip)]
+    mark: Option<f64>,
+    #[serde(skip)]
+    liquidation_shortfall_qty: i64,
+    #[serde(skip)]
+    peak: f64,
+    #[serde(skip)]
+    drawdown: f64,
+}
+#[derive(Serialize)]
+pub struct Summary {
+    pub run_id: String,
+    pub pnl_gross: f64,
+    pub pnl_net: f64,
+    pub fees: f64,
+    pub n_orders: u64,
+    pub accepted_orders: u64,
+    pub fill_rate: f64,
+    pub turnover: f64,
+    pub max_drawdown: f64,
+    pub trade_through_fill_count: u64,
+    pub trade_through_fill_volume: i64,
+    pub per_symbol: BTreeMap<String, serde_json::Value>,
+    pub phase_rules: Vec<String>,
+    pub events: u64,
+    pub model_version: u32,
+}
+struct Market {
+    book: Book,
+    phase: Phase,
+}
+struct State {
+    config: Arc<Config>,
+    calendar: Option<Calendar>,
+    map: InstrumentsMap,
+    now: i64,
+    next_id: u64,
+    markets: BTreeMap<String, Market>,
+    assets: BTreeMap<String, Asset>,
+    orders: BTreeMap<u64, Order>,
+    output: output::Output,
+    notifications: Vec<Fill>,
+    rules: BTreeSet<String>,
+    seen: BTreeSet<(u32, u64)>,
+    peak: f64,
+    max_drawdown: f64,
+}
+impl State {
+    fn new(config: Arc<Config>, path: &Path) -> Result<Self> {
+        Ok(Self {
+            calendar: config.calendar.as_ref().map(Calendar::load).transpose()?,
+            map: config
+                .section_map
+                .as_ref()
+                .map(InstrumentsMap::load)
+                .transpose()?
+                .unwrap_or_else(InstrumentsMap::builtin),
+            assets: config
+                .symbols
+                .iter()
+                .map(|s| (s.clone(), Asset::default()))
+                .collect(),
+            config,
+            now: 0,
+            next_id: 1,
+            markets: BTreeMap::new(),
+            orders: BTreeMap::new(),
+            output: output::Output::new(path)?,
+            notifications: Vec::new(),
+            rules: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            peak: 0.0,
+            max_drawdown: 0.0,
+        })
+    }
+    fn phase(&mut self, symbol: &str, ts: i64) -> Result<Phase> {
+        let section = self.map.section(&self.config.market, symbol)?;
+        let base = self
+            .calendar
+            .as_ref()
+            .map(|c| c.phase(section, ts))
+            .transpose();
+        let (phase, reason) = match base {
+            Ok(Some(p)) => (p, "calendar".to_owned()),
+            Ok(None) => (Phase::Unknown, "no calendar".into()),
+            Err(e) => (Phase::Unknown, e.to_string()),
+        };
+        if phase == Phase::Unknown {
+            let day = qr_calendar::msk_date(ts);
+            let offset = ts - midnight(day);
+            for window in self
+                .config
+                .fallback_continuous
+                .get(&self.config.market)
+                .into_iter()
+                .flatten()
+            {
+                let (a, b) = window_range(window)?;
+                if (a..=b).contains(&offset) {
+                    let rule = format!(
+                        "{day} {} {symbol}: fallback {window}; {reason}",
+                        self.config.market
+                    );
+                    if self.rules.insert(rule.clone()) {
+                        eprintln!("{rule}");
+                    }
+                    return Ok(Phase::Continuous(Arc::from(format!("fallback:{window}"))));
+                }
+            }
+        }
+        Ok(phase)
+    }
+    fn view(&self, symbol: &str) -> Option<BookView> {
+        self.markets.get(symbol).map(|m| BookView {
+            ts_ns: self.now,
+            phase: m.phase.clone(),
+            depth: m.book.depth(self.config.depth),
+            bid: m.book.best_bid(),
+            ask: m.book.best_ask(),
+        })
+    }
+    fn log_order(&mut self, order: &Order, status: &str, reason: &str) -> Result<()> {
+        let phase = self
+            .markets
+            .get(&order.symbol)
+            .map(|m| m.phase.label())
+            .unwrap_or_else(|| "unknown".into());
+        self.output.orders.push(json!({"id":order.id,"ts_ns":self.now,"symbol":order.symbol,"side":order.side.as_char().to_string(),
+            "price":order.price,"qty":order.qty,"remaining":order.remaining,"status":status,"reason":reason,"phase":phase}))
+    }
+    fn submit(
+        &mut self,
+        symbol: &str,
+        side: Side,
+        price: Option<i64>,
+        qty: i64,
+        ioc: bool,
+    ) -> Result<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let order = Order {
+            id,
+            symbol: symbol.into(),
+            side,
+            price,
+            qty,
+            remaining: qty,
+            submitted: self.now,
+            ready: self
+                .now
+                .checked_add(self.config.order_latency_ns)
+                .context("order timestamp overflow")?,
+            active: false,
+            ioc,
+            cancel_at: None,
+            ahead: Vec::new(),
+        };
+        let Some(asset) = self.assets.get_mut(symbol) else {
+            self.log_order(&order, "rejected", "outside universe")?;
+            anyhow::bail!("outside universe");
+        };
+        asset.n_orders += 1;
+        let reserved: i128 = self
+            .orders
+            .values()
+            .filter(|o| o.symbol == symbol && o.side == side)
+            .map(|o| i128::from(o.remaining))
+            .sum();
+        let projected =
+            i128::from(asset.position) + i128::from(side.sign()) * (reserved + i128::from(qty));
+        let reason = if qty <= 0 || qty > self.config.max_order_qty {
+            "max order qty"
+        } else if price.is_some_and(|p| p <= 0) {
+            "invalid limit"
+        } else if projected.abs() > i128::from(self.config.max_position) {
+            "max position"
+        } else if !self
+            .markets
+            .get(symbol)
+            .is_some_and(|m| m.phase.is_tradable())
+        {
+            "phase not tradable"
+        } else {
+            ""
+        };
+        if !reason.is_empty() {
+            self.log_order(&order, "rejected", reason)?;
+            anyhow::bail!("{reason}");
+        }
+        asset.accepted_orders += 1;
+        asset.submitted_qty += qty;
+        self.log_order(&order, "submitted", "")?;
+        self.orders.insert(id, order);
+        Ok(id)
+    }
+    fn fill(
+        &mut self,
+        order: &mut Order,
+        price: i64,
+        qty: i64,
+        execution: Execution<'_>,
+    ) -> Result<()> {
+        let (maker, print, through, liquidation) = match execution {
+            Execution::Maker(print, through) => (true, Some(print), through, false),
+            Execution::Taker(liquidation) => (false, None, false, liquidation),
+        };
+        ensure!(qty > 0 && qty <= order.remaining, "invalid fill");
+        let phase = self.markets[&order.symbol].phase.clone();
+        ensure!(phase.is_tradable(), "fill outside tradable phase");
+        let lot = *self.config.lot_sizes.get(&order.symbol).unwrap_or(&1) as f64;
+        let notional = price as f64 / PRICE_SCALE as f64 * qty as f64 * lot;
+        let fees = self
+            .config
+            .fees
+            .get(&self.config.market)
+            .cloned()
+            .unwrap_or_default();
+        let fee = notional
+            * if maker {
+                fees.maker_bps
+            } else {
+                fees.taker_bps
+            }
+            / 10_000.0;
+        ensure!(
+            notional.is_finite() && fee.is_finite(),
+            "fill numeric overflow"
+        );
+        let asset = self.assets.get_mut(&order.symbol).unwrap();
+        asset.position += order.side.sign() * qty;
+        asset.cash -= order.side.sign() as f64 * notional;
+        asset.fees += fee;
+        asset.turnover += notional;
+        asset.n_fills += 1;
+        asset.filled_qty += qty;
+        if !liquidation && order.remaining == order.qty {
+            asset.filled_orders += 1;
+        }
+        if through {
+            asset.trade_through_fills += 1;
+            asset.trade_through_volume += qty;
+        }
+        asset.mark.get_or_insert(price as f64 / PRICE_SCALE as f64);
+        order.remaining -= qty;
+        let fill = Fill {
+            order_id: order.id,
+            ts_ns: self.now,
+            symbol: order.symbol.clone(),
+            side: order.side,
+            price,
+            qty,
+            maker,
+            queue_ahead: 0,
+            latency_ns: self.now - order.submitted,
+            fee,
+            notional,
+            phase: phase.label(),
+            tradable: true,
+            liquidation,
+            trade_id: print.map(|p| p.trade_id),
+            trade_volume: print.map(|p| p.qty),
+            trade_price: print.map(|p| p.price),
+            trade_through: through,
+        };
+        let mut value = serde_json::to_value(&fill)?;
+        value["side"] = json!(order.side.as_char().to_string());
+        self.output.fills.push(value)?;
+        self.notifications.push(fill);
+        self.log_order(
+            order,
+            if order.remaining == 0 {
+                "filled"
+            } else {
+                "partial"
+            },
+            "",
+        )?;
+        Ok(())
+    }
+    fn walk(
+        &mut self,
+        order: &mut Order,
+        used: &mut BTreeMap<(String, char, i64), i64>,
+        liquidation: bool,
+    ) -> Result<()> {
+        let opposite = if order.side == Side::Buy {
+            self.markets[&order.symbol].book.best_ask()
+        } else {
+            self.markets[&order.symbol].book.best_bid()
+        };
+        if opposite.is_none_or(|q| {
+            order.price.is_some_and(|p| {
+                if order.side == Side::Buy {
+                    q.price > p
+                } else {
+                    q.price < p
+                }
+            })
+        }) {
+            return Ok(());
+        }
+        let depth = self.markets[&order.symbol].book.depth(usize::MAX);
+        let quotes = if order.side == Side::Buy {
+            depth.asks
+        } else {
+            depth.bids
+        };
+        for q in quotes {
+            if order.price.is_some_and(|p| {
+                if order.side == Side::Buy {
+                    q.price > p
+                } else {
+                    q.price < p
+                }
+            }) {
+                break;
+            }
+            let key = (order.symbol.clone(), order.side.as_char(), q.price);
+            let taken = used.entry(key).or_default();
+            let qty = order.remaining.min((q.qty - *taken).max(0));
+            if qty > 0 {
+                *taken += qty;
+                self.fill(order, q.price, qty, Execution::Taker(liquidation))?;
+            }
+            if order.remaining == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn activate(&mut self) -> Result<()> {
+        let mut actions = Vec::new();
+        for o in self.orders.values() {
+            if !o.active && o.ready <= self.now {
+                actions.push((o.ready, 1, o.id));
+            }
+            if let Some(t) = o.cancel_at.filter(|t| *t <= self.now) {
+                actions.push((t, 0, o.id));
+            }
+        }
+        actions.sort_unstable();
+        let mut used = BTreeMap::new();
+        for (_, kind, id) in actions {
+            let Some(mut o) = self.orders.remove(&id) else {
+                continue;
+            };
+            if kind == 0 {
+                self.log_order(&o, "cancelled", "cancel effective")?;
+                continue;
+            }
+            if !self.markets[&o.symbol].phase.is_tradable() {
+                self.log_order(&o, "rejected", "activation phase")?;
+                continue;
+            }
+            self.log_order(&o, "active", "")?;
+            o.active = true;
+            self.walk(&mut o, &mut used, false)?;
+            if o.remaining > 0 {
+                if let Some(price) = o.price.filter(|_| !o.ioc) {
+                    o.ahead = self.markets[&o.symbol]
+                        .book
+                        .orders_at(o.side.as_char(), price);
+                    self.orders.insert(o.id, o);
+                } else {
+                    self.log_order(&o, "cancelled", "unfilled IOC")?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn cancel_all(&mut self, symbol: &str, reason: &str) -> Result<()> {
+        let ids = self
+            .orders
+            .values()
+            .filter(|o| o.symbol == symbol)
+            .map(|o| o.id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            let o = self.orders.remove(&id).unwrap();
+            self.log_order(&o, "cancelled", reason)?;
+        }
+        Ok(())
+    }
+    fn flatten(&mut self, symbol: &str) -> Result<()> {
+        self.cancel_all(symbol, "session end")?;
+        let position = self.assets[symbol].position;
+        if position == 0 || self.config.flatten == "none" {
+            return Ok(());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let qty = position.abs();
+        let mut order = Order {
+            id,
+            symbol: symbol.into(),
+            side: if position > 0 { Side::Sell } else { Side::Buy },
+            price: None,
+            qty,
+            remaining: qty,
+            submitted: self.now,
+            ready: self.now,
+            active: true,
+            ioc: true,
+            cancel_at: None,
+            ahead: Vec::new(),
+        };
+        self.log_order(&order, "liquidation", "session end; latency/risk bypass")?;
+        if self.config.flatten == "mid" {
+            if let Some(mid) = self.view(symbol).and_then(|v| v.mid()) {
+                self.fill(
+                    &mut order,
+                    (mid * PRICE_SCALE as f64).round() as i64,
+                    qty,
+                    Execution::Taker(true),
+                )?;
+            }
+        } else {
+            self.walk(&mut order, &mut BTreeMap::new(), true)?;
+        }
+        if order.remaining > 0 {
+            self.assets
+                .get_mut(symbol)
+                .unwrap()
+                .liquidation_shortfall_qty += order.remaining;
+            self.log_order(&order, "cancelled", "liquidation liquidity shortfall")?;
+        }
+        Ok(())
+    }
+    fn snapshot(&mut self, ts: i64) -> Result<()> {
+        let mut equity = 0.0;
+        for (symbol, a) in &mut self.assets {
+            let gross = a.cash
+                + a.position as f64
+                    * a.mark.unwrap_or(0.0)
+                    * *self.config.lot_sizes.get(symbol).unwrap_or(&1) as f64;
+            equity += gross - a.fees;
+            a.peak = a.peak.max(gross - a.fees);
+            a.drawdown = a.drawdown.max(a.peak - (gross - a.fees));
+            self.output.positions.push(
+                json!({"ts_ns":ts,"symbol":symbol,"position":a.position,"cash":a.cash-a.fees,
+                "mid":a.mark,"pnl_gross":gross,"pnl_net":gross-a.fees,"fees":a.fees}),
+            )?;
+        }
+        self.peak = self.peak.max(equity);
+        self.max_drawdown = self.max_drawdown.max(self.peak - equity);
+        Ok(())
+    }
+    fn summary(&self, run_id: String, events: u64) -> Summary {
+        let mut gross = 0.0;
+        let mut fees = 0.0;
+        let mut turnover = 0.0;
+        let mut n = 0;
+        let mut accepted = 0;
+        let mut filled = 0;
+        let mut through = 0;
+        let mut throughvol = 0;
+        let mut per_symbol = BTreeMap::new();
+        for (symbol, a) in &self.assets {
+            let pnl = a.cash
+                + a.position as f64
+                    * a.mark.unwrap_or(0.0)
+                    * *self.config.lot_sizes.get(symbol).unwrap_or(&1) as f64;
+            gross += pnl;
+            fees += a.fees;
+            turnover += a.turnover;
+            n += a.n_orders;
+            accepted += a.accepted_orders;
+            filled += a.filled_orders;
+            through += a.trade_through_fills;
+            throughvol += a.trade_through_volume;
+            per_symbol.insert(symbol.clone(),json!({"pnl_gross":pnl,"pnl_net":pnl-a.fees,"fees":a.fees,"position":a.position,
+                "n_orders":a.n_orders,"accepted_orders":a.accepted_orders,"n_fills":a.n_fills,"turnover":a.turnover,
+                "fill_rate":a.filled_orders as f64/a.accepted_orders.max(1) as f64,
+                "liquidation_shortfall_qty":a.liquidation_shortfall_qty,
+                "max_drawdown":a.drawdown,
+                "trade_through_fill_count":a.trade_through_fills,"trade_through_fill_volume":a.trade_through_volume}));
+        }
+        Summary {
+            run_id,
+            pnl_gross: gross,
+            pnl_net: gross - fees,
+            fees,
+            n_orders: n,
+            accepted_orders: accepted,
+            fill_rate: filled as f64 / accepted.max(1) as f64,
+            turnover,
+            max_drawdown: self.max_drawdown,
+            trade_through_fill_count: through,
+            trade_through_fill_volume: throughvol,
+            per_symbol,
+            phase_rules: self.rules.iter().cloned().collect(),
+            events,
+            model_version: 1,
+        }
+    }
+}
+
+fn notify(state: &mut State, strategy: &mut dyn Strategy) -> Result<()> {
+    for fill in std::mem::take(&mut state.notifications) {
+        strategy.on_fill(&mut Ctx { state }, &fill)?;
+    }
+    Ok(())
+}
+struct PacketTrade {
+    print: TradePrint,
+    rows: Vec<(u64, char, bool)>,
+    budget: i64,
+    seq: u64,
+    valid: bool,
+}
+fn complete_packet(state: &mut State, strategy: &mut dyn Strategy, events: &[Event]) -> Result<()> {
+    let ts = events[0].ts_ns;
+    state.now = ts;
+    for symbol in state.config.symbols.clone() {
+        let phase = state.phase(&symbol, ts)?;
+        state.markets.get_mut(&symbol).unwrap().phase = phase;
+    }
+    state.activate()?;
+    let mut trades: BTreeMap<(u32, u64), PacketTrade> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.action == 2 && e.volume > 0) {
+        let Some(id) = e.trade_id else {
+            continue;
+        };
+        let Some(price) = e.trade_price.filter(|p| *p > 0) else {
+            continue;
+        };
+        if state.seen.contains(&(e.symbol, id)) {
+            continue;
+        }
+        let symbol = &state.config.symbols[e.symbol as usize];
+        let trade = trades.entry((e.symbol, id)).or_insert_with(|| PacketTrade {
+            print: TradePrint {
+                symbol: symbol.clone(),
+                ts_ns: ts,
+                trade_id: id,
+                price,
+                qty: e.volume,
+                aggressor: None,
+            },
+            rows: Vec::new(),
+            budget: e.volume,
+            seq: e.seq,
+            valid: true,
+        });
+        trade.valid &= trade.print.price == price && trade.print.qty == e.volume;
+        if trade.rows.len() < 3 {
+            trade.rows.push((
+                e.order_id,
+                e.side,
+                state.markets[symbol].book.is_resting(e.order_id),
+            ));
+        }
+    }
+    for trade in trades.values_mut() {
+        trade.print.aggressor = qr_features::trade_aggressor(&trade.rows)
+            .map(|s| if s == 'B' { Side::Buy } else { Side::Sell });
+    }
+    let mut touched = BTreeSet::new();
+    for e in events {
+        let symbol = state.config.symbols[e.symbol as usize].clone();
+        touched.insert(symbol.clone());
+        if e.action == 0 || e.action == 1 {
+            for o in state.orders.values_mut().filter(|o| o.symbol == symbol) {
+                o.ahead.retain(|(id, _)| *id != e.order_id);
+            }
+        }
+        if e.action == 2 && e.volume > 0 {
+            let visible = state.markets[&symbol]
+                .book
+                .remaining(e.order_id)
+                .unwrap_or(0)
+                .min(e.volume);
+            let mut before = BTreeMap::new();
+            for o in state.orders.values_mut().filter(|o| {
+                o.active
+                    && o.symbol == symbol
+                    && o.side.as_char() == e.side
+                    && o.price == e.trade_price
+            }) {
+                before.insert(o.id, o.ahead.iter().map(|(_, q)| *q).sum::<i64>());
+                if let Some((_, q)) = o.ahead.iter_mut().find(|(id, _)| *id == e.order_id) {
+                    *q -= visible.min(*q);
+                }
+                o.ahead.retain(|(_, q)| *q > 0);
+            }
+            if let Some(t) = e.trade_id.and_then(|id| trades.get_mut(&(e.symbol, id))) {
+                let passive = t
+                    .print
+                    .aggressor
+                    .map(|s| if s == Side::Buy { 'S' } else { 'B' });
+                let eligible = passive == Some(e.side)
+                    || (passive.is_none() && t.rows.len() == 1 && t.rows[0].2);
+                if eligible && t.valid && state.markets[&symbol].phase.is_tradable() {
+                    let ids = state
+                        .orders
+                        .values()
+                        .filter(|o| o.active && o.symbol == symbol && o.side.as_char() == e.side)
+                        .map(|o| o.id)
+                        .collect::<Vec<_>>();
+                    let mut prefix = 0;
+                    let mut allocated = 0;
+                    for id in ids {
+                        let mut o = state.orders.remove(&id).unwrap();
+                        let px = o.price.unwrap();
+                        let through = if o.side == Side::Buy {
+                            t.print.price < px
+                        } else {
+                            t.print.price > px
+                        };
+                        if through {
+                            let qty = o.remaining;
+                            state.fill(&mut o, px, qty, Execution::Maker(&t.print, true))?;
+                        } else if px == t.print.price {
+                            prefix = prefix.max(*before.get(&id).unwrap_or(&0));
+                            let qty = o
+                                .remaining
+                                .min((visible - prefix - allocated).max(0))
+                                .min(t.budget);
+                            if qty > 0 {
+                                state.fill(&mut o, px, qty, Execution::Maker(&t.print, false))?;
+                                allocated += qty;
+                                t.budget -= qty;
+                            }
+                        }
+                        if o.remaining > 0 {
+                            state.orders.insert(id, o);
+                        }
+                    }
+                }
+            }
+        }
+        let market = state.markets.get_mut(&symbol).unwrap();
+        market.book.apply_in_phase(e, market.phase.clone())?;
+    }
+    for symbol in &touched {
+        state.markets.get_mut(symbol).unwrap().book.finish();
+        if let Some(mid) = state.view(symbol).and_then(|v| v.mid()) {
+            state.assets.get_mut(symbol).unwrap().mark = Some(mid);
+        }
+    }
+    notify(state, strategy)?;
+    let mut trades = trades.into_iter().collect::<Vec<_>>();
+    trades.sort_by_key(|(_, t)| t.seq);
+    for (key, trade) in trades {
+        state.seen.insert(key);
+        strategy.on_trade(&mut Ctx { state }, &trade.print)?;
+    }
+    for symbol in touched {
+        let view = state.view(&symbol).unwrap();
+        strategy.on_packet(&mut Ctx { state }, &symbol, &view)?;
+    }
+    Ok(())
+}
+
+struct Timers {
+    bar: i64,
+    next_bar: i64,
+    next_timer: i64,
+    ends: BTreeSet<i64>,
+}
+impl Timers {
+    fn new(state: &State, day: NaiveDate) -> Result<Self> {
+        Self::range(state, day, day, midnight(day))
+    }
+    fn range(state: &State, first: NaiveDate, day: NaiveDate, start: i64) -> Result<Self> {
+        let bar = qr_features::bar_ns(&state.config.bar)?;
+        let mut candidates = BTreeSet::new();
+        for windows in state.config.fallback_continuous.values() {
+            for w in windows {
+                let (_, b) = window_range(w)?;
+                candidates.insert(start + b);
+            }
+        }
+        if let Some(calendar) = &state.calendar {
+            let mut civil = first;
+            while civil <= day {
+                for symbol in &state.config.symbols {
+                    let section = state.map.section(&state.config.market, symbol)?;
+                    if let Ok(sessions) = calendar.sessions(civil, section) {
+                        for session in &sessions.sessions {
+                            for value in [&session.start, &session.end]
+                                .into_iter()
+                                .chain(session.breaks.iter().flat_map(|b| [&b.start, &b.end]))
+                            {
+                                if let Ok(t) =
+                                    session_clock(value, state.config.market == "futures")
+                                {
+                                    let boundary = midnight(civil) + t - 1;
+                                    if state.config.market != "futures" || boundary >= start {
+                                        candidates.insert(boundary);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                civil = civil.succ_opt().context("date overflow")?;
+            }
+        }
+        Ok(Self {
+            bar,
+            next_bar: (start.div_euclid(bar) + 1) * bar,
+            next_timer: start + state.config.timer_ns,
+            ends: candidates,
+        })
+    }
+    fn advance(&mut self, state: &mut State, strategy: &mut dyn Strategy, to: i64) -> Result<()> {
+        loop {
+            let next = self
+                .next_bar
+                .min(self.next_timer)
+                .min(self.ends.first().copied().unwrap_or(i64::MAX));
+            if next > to {
+                break;
+            }
+            state.now = next;
+            for symbol in state.config.symbols.clone() {
+                let phase = state.phase(&symbol, next)?;
+                state.markets.get_mut(&symbol).unwrap().phase = phase;
+            }
+            if self.ends.remove(&next) {
+                for symbol in state.config.symbols.clone() {
+                    if state.markets[&symbol].phase.is_tradable()
+                        && !state.phase(&symbol, next + 1)?.is_tradable()
+                    {
+                        state.flatten(&symbol)?;
+                    }
+                }
+                notify(state, strategy)?;
+            }
+            if next == self.next_bar {
+                state.snapshot(next)?;
+                self.next_bar = self
+                    .next_bar
+                    .checked_add(self.bar)
+                    .context("bar overflow")?;
+            }
+            if next == self.next_timer {
+                strategy.on_timer(&mut Ctx { state })?;
+                self.next_timer = self
+                    .next_timer
+                    .checked_add(state.config.timer_ns)
+                    .context("timer overflow")?;
+            }
+        }
+        Ok(())
+    }
+}
+fn digest(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut buffer = [0; 65536];
+    let mut hash = 0xcbf29ce484222325u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        for b in &buffer[..n] {
+            hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+pub fn run(config: Config) -> Result<PathBuf> {
+    run_with_registry(config, &Registry::builtin())
+}
+pub fn run_with_registry(mut config: Config, registry: &Registry) -> Result<PathBuf> {
+    fn absolute(path: &Path) -> Result<PathBuf> {
+        let expanded = if let Some(suffix) = path
+            .to_str()
+            .and_then(|p| p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")))
+        {
+            PathBuf::from(
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .context("home directory unavailable")?,
+            )
+            .join(suffix)
+        } else {
+            path.into()
+        };
+        Ok(std::path::absolute(expanded)?)
+    }
+    config.store = absolute(&config.store)?;
+    config.out = absolute(&config.out)?;
+    config.calendar = config.calendar.as_ref().map(|p| absolute(p)).transpose()?;
+    config.section_map = config
+        .section_map
+        .as_ref()
+        .map(|p| absolute(p))
+        .transpose()?;
+    config.symbols.sort();
+    config.symbols.dedup();
+    if config.market == "futures" {
+        ensure!(
+            config.calendar.is_some(),
+            "futures trading-date replay requires calendar"
+        );
+    }
+    let (start, end) = config.validate()?;
+    let mut days = Vec::new();
+    let mut versions = BTreeMap::new();
+    let mut day = start;
+    loop {
+        let partition = config
+            .store
+            .join("raw_events")
+            .join(format!("market={}", config.market))
+            .join(format!("date={day}"));
+        let discovered = qr_store::raw::discover(&partition)?;
+        ensure!(discovered.len() == 1, "expected one raw day");
+        for path in &discovered[0].files {
+            versions.insert(path.to_string_lossy().into_owned(), digest(path)?);
+        }
+        days.push((day, discovered.into_iter().next().unwrap().files));
+        if day == end {
+            break;
+        }
+        day = day.succ_opt().context("date overflow")?;
+    }
+    for path in [&config.calendar, &config.section_map]
+        .into_iter()
+        .flatten()
+    {
+        versions.insert(path.to_string_lossy().into_owned(), digest(path)?);
+    }
+    if config.strategy == "signal" {
+        let path = config
+            .params
+            .get("path")
+            .and_then(|v| v.as_str())
+            .context("signal path required")?;
+        versions.insert(format!("signal:{path}"), digest(Path::new(path))?);
+    }
+    versions.insert(
+        "model:qr-sim".into(),
+        format!(
+            "{}/model-{}",
+            env!("CARGO_PKG_VERSION"),
+            if config.market == "futures" || config.strategy == "signal" {
+                2
+            } else {
+                1
+            }
+        ),
+    );
+    let canonical = toml::to_string(&config)?;
+    let version_text = serde_json::to_string_pretty(&versions)?;
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in canonical.bytes().chain(version_text.bytes()) {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    }
+    let id = format!("sim-v1-{hash:016x}");
+    let root = config.out.join("runs");
+    std::fs::create_dir_all(&root)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".qr-sim-")
+        .tempdir_in(&root)?;
+    let config = Arc::new(config);
+    let mut strategy = registry.create(&config)?;
+    let mut state = State::new(config.clone(), temp.path())?;
+    let mut count = 0;
+    for (day, files) in days {
+        let mut replay = replay::Replay::new(&files, &config.symbols)?;
+        let first_event = replay.next()?;
+        let futures = config.market == "futures";
+        let window_start = if futures {
+            first_event
+                .as_ref()
+                .map_or(midnight(day), |e| e.ts_ns.div_euclid(SECOND) * SECOND)
+        } else {
+            midnight(day)
+        };
+        let mut window_end = midnight(day) + DAY;
+        if futures {
+            let calendar = state.calendar.as_ref().unwrap();
+            for symbol in &config.symbols {
+                let section = state.map.section(&config.market, symbol)?;
+                for session in &calendar.sessions(day, section)?.sessions {
+                    for value in [&session.start, &session.end] {
+                        if let Ok(t) = session_clock(value, true) {
+                            let boundary = midnight(day) + t;
+                            if calendar
+                                .trading_day(section, boundary)?
+                                .is_some_and(|d| d > day)
+                            {
+                                window_end = window_end.min(boundary);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        state.markets.clear();
+        state.seen.clear();
+        state.now = window_start;
+        for symbol in &config.symbols {
+            state.markets.insert(
+                symbol.clone(),
+                Market {
+                    book: Book::new(Options {
+                        levels: config.depth,
+                        snapshot_ns: i64::MAX,
+                        reference_ts_ns: None,
+                    })?,
+                    phase: Phase::Unknown,
+                },
+            );
+        }
+        for symbol in &config.symbols {
+            let phase = state.phase(symbol, state.now)?;
+            state.markets.get_mut(symbol).unwrap().phase = phase;
+        }
+        strategy.on_start_day(&mut Ctx { state: &mut state }, day)?;
+        let mut timers = if futures {
+            Timers::range(
+                &state,
+                qr_calendar::msk_date(window_start),
+                day,
+                window_start,
+            )?
+        } else {
+            Timers::new(&state, day)?
+        };
+        let mut packet: Vec<Event> = Vec::new();
+        let mut next = first_event;
+        while let Some(event) = next {
+            next = replay.next()?;
+            let attributed = if futures {
+                let section = state
+                    .map
+                    .section(&config.market, &config.symbols[event.symbol as usize])?;
+                state
+                    .calendar
+                    .as_ref()
+                    .unwrap()
+                    .trading_day(section, event.ts_ns)?
+                    .or(Some(qr_calendar::msk_date(event.ts_ns).max(day)))
+            } else {
+                Some(qr_calendar::msk_date(event.ts_ns))
+            };
+            ensure!(
+                attributed == Some(day) && event.ts_ns < window_end,
+                "event outside day partition"
+            );
+            if let Some(last) = packet.last() {
+                ensure!(event.ts_ns >= last.ts_ns, "global timestamp regression");
+                if event.ts_ns != last.ts_ns {
+                    timers.advance(&mut state, strategy.as_mut(), packet[0].ts_ns)?;
+                    complete_packet(&mut state, strategy.as_mut(), &packet)?;
+                    packet.clear();
+                }
+            }
+            ensure!(
+                packet.len() < config.max_packet_events,
+                "timestamp packet exceeds configured memory bound"
+            );
+            packet.push(event);
+            count += 1;
+        }
+        if !packet.is_empty() {
+            timers.advance(&mut state, strategy.as_mut(), packet[0].ts_ns)?;
+            complete_packet(&mut state, strategy.as_mut(), &packet)?;
+        }
+        timers.advance(&mut state, strategy.as_mut(), window_end - 1)?;
+        state.now = window_end - 1;
+        for symbol in &config.symbols {
+            let phase = state.phase(symbol, state.now)?;
+            state.markets.get_mut(symbol).unwrap().phase = phase;
+            if state.markets[symbol].phase.is_tradable() {
+                state.flatten(symbol)?;
+            }
+        }
+        notify(&mut state, strategy.as_mut())?;
+        strategy.on_end_day(&mut Ctx { state: &mut state }, day)?;
+        for symbol in &config.symbols {
+            state.cancel_all(symbol, "end day")?;
+        }
+        let bar = qr_features::bar_ns(&config.bar)?;
+        let end_ts = window_end;
+        if day == end || end_ts.rem_euclid(bar) == 0 {
+            let label = ((end_ts - 1).div_euclid(bar) + 1)
+                .checked_mul(bar)
+                .context("bar end overflow")?;
+            state.snapshot(label)?;
+        }
+    }
+    let summary = state.summary(id.clone(), count);
+    state.output.close()?;
+    std::fs::write(
+        temp.path().join("summary.json"),
+        serde_json::to_vec_pretty(&summary)?,
+    )?;
+    std::fs::write(temp.path().join("run.toml"), canonical)?;
+    std::fs::write(temp.path().join("data_versions.json"), version_text)?;
+    let destination = root.join(id);
+    std::fs::create_dir_all(&destination)?;
+    for name in [
+        "orders.parquet",
+        "fills.parquet",
+        "positions.parquet",
+        "summary.json",
+        "run.toml",
+        "data_versions.json",
+    ] {
+        qr_store::publish_file(&temp.path().join(name), &destination.join(name))?;
+    }
+    Ok(destination)
+}

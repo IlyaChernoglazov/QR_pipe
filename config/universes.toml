@@ -1,0 +1,3 @@
+[universes]
+liquid_stock = ["SBER", "GAZP", "LKOH", "GMKN", "NVTK", "ROSN", "TATN", "VTBR", "MOEX"]
+fixture_stock = ["MVID", "MOEX"]

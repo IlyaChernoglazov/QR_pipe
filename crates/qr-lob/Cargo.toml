@@ -1,0 +1,11 @@
+[package]
+name = "qr-lob"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+anyhow.workspace = true
+qr-core.workspace = true
+qr-calendar.workspace = true
+serde.workspace = true
+ahash = "0.8"

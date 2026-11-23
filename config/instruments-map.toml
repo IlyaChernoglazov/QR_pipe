@@ -1,0 +1,16 @@
+[markets]
+stock = "shares"
+fx = "fx"
+futures = "futures"
+
+[symbols]
+
+[[prefixes]]
+prefix = "RU000A"
+section = "bonds"
+market = "stock"
+
+[[prefixes]]
+prefix = "SU"
+section = "bonds"
+market = "stock"

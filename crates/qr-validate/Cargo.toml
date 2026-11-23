@@ -1,0 +1,14 @@
+[package]
+name = "qr-validate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+qr-core.workspace = true
+serde.workspace = true
+qr-lob.workspace = true
+ahash = "0.8"
+roaring = "0.11"
+[dev-dependencies]
+qr-typea.workspace = true
+chrono.workspace = true

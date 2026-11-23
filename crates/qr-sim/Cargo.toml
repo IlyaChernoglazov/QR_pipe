@@ -1,0 +1,25 @@
+[package]
+name = "qr-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+qr-core.workspace = true
+qr-calendar.workspace = true
+qr-lob.workspace = true
+qr-store.workspace = true
+qr-features = { path = "../qr-features" }
+toml = "0.9"
+tempfile = "3"
+arrow-array = "57"
+arrow-schema = "57"
+parquet = { version = "57", default-features = false, features = ["arrow", "zstd"] }
+
+[dev-dependencies]
+qr-typea.workspace = true
+qr-validate.workspace = true

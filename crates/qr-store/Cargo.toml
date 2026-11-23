@@ -1,0 +1,21 @@
+[package]
+name = "qr-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+qr-core.workspace = true
+qr-validate.workspace = true
+qr-lob.workspace = true
+qr-calendar.workspace = true
+serde_json.workspace = true
+arrow-array = "57"
+arrow-schema = "57"
+parquet = { version = "57", default-features = false, features = ["arrow", "zstd"] }
+bincode = "1.3"
+tempfile = "3"
+rayon = "1.11"
+[dev-dependencies]
+flate2 = "1"

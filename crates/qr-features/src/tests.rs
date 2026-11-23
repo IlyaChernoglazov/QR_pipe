@@ -1,0 +1,474 @@
+use super::*;
+const P: i64 = PRICE_SCALE;
+fn event(
+    ts: i64,
+    id: u64,
+    side: char,
+    action: i32,
+    px: i64,
+    qty: i64,
+    trade: Option<u64>,
+) -> Event {
+    Event {
+        seq: id,
+        symbol: 0,
+        side,
+        ts_ns: ts,
+        order_id: id,
+        action,
+        price: px * P,
+        volume: qty,
+        trade_id: trade,
+        trade_price: trade.map(|_| 102 * P),
+        flags: 0,
+        system: None,
+        line: id,
+    }
+}
+fn apply(a: &mut Accumulator, event: Event, rows: &mut Vec<Row>) {
+    if let Some(row) = a.apply(&event, Phase::Unknown).unwrap() {
+        rows.push(row);
+    }
+}
+#[test]
+fn event_packets_complete_ties_and_preserve_mid_changes() {
+    let mut a = Accumulator::new_event("X", 50).unwrap();
+    let mut rows = Vec::new();
+    apply(
+        &mut a,
+        event(1_000_000, 1, 'B', 1, 100, 10, None),
+        &mut rows,
+    );
+    apply(
+        &mut a,
+        event(1_000_000, 2, 'S', 1, 102, 10, None),
+        &mut rows,
+    );
+    assert!(rows.is_empty());
+    apply(
+        &mut a,
+        event(2_000_000, 3, 'B', 1, 101, 10, None),
+        &mut rows,
+    );
+    rows.push(a.finish().unwrap().unwrap());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].ts_ns, 1_000_000);
+    assert_eq!(rows[0].mid, Some(101.));
+    assert_eq!(rows[1].mid, Some(101.5));
+    assert_eq!(rows[1].n_mid_changes, 1);
+    assert!(rows[1].realized_var > 0.);
+    assert_eq!(rows[0].event["ask_px_1"], Some(102. * P as f64));
+    let empty = Accumulator::new_event("Y", 50).unwrap().finish().unwrap();
+    assert!(empty.is_none());
+}
+#[test]
+fn hand_computed_book_flow_ofi_trades_and_returns() {
+    let mut a = Accumulator::new("X", 1_000_000_000, 50).unwrap();
+    let mut rows = Vec::new();
+    for (id, side, px, qty) in [
+        (1, 'B', 100, 10),
+        (3, 'B', 99, 20),
+        (2, 'S', 102, 6),
+        (4, 'S', 103, 4),
+    ] {
+        apply(&mut a, event(0, id, side, 1, px, qty, None), &mut rows);
+    }
+    for (id, side, action, px) in [(10, 'B', 1, 103), (10, 'B', 2, 103), (2, 'S', 2, 102)] {
+        apply(
+            &mut a,
+            event(
+                200_000_000,
+                id,
+                side,
+                action,
+                px,
+                2,
+                (action == 2).then_some(100),
+            ),
+            &mut rows,
+        );
+    }
+    for (id, side, action, px, qty) in [
+        (1, 'B', 0, 100, 10),
+        (2, 'S', 0, 102, 4),
+        (4, 'S', 0, 103, 4),
+        (5, 'S', 1, 104, 5),
+    ] {
+        apply(
+            &mut a,
+            event(400_000_000, id, side, action, px, qty, None),
+            &mut rows,
+        );
+    }
+    for (ts, id, side, action, px, qty, trade, execution) in [
+        (1_000_000_000, 3, 'B', 2, 99, 3, Some(200), 101),
+        (1_000_000_000, 5, 'S', 2, 104, 3, Some(200), 101),
+        (1_100_000_000, 20, 'B', 1, 0, 5, None, 0),
+        (1_100_000_000, 20, 'B', 2, 0, 7, Some(300), 104),
+        (1_100_000_000, 5, 'S', 2, 104, 7, Some(300), 104),
+        (1_200_000_000, 21, 'B', 1, 98, 1, None, 0),
+        (1_200_000_000, 22, 'S', 1, 105, 1, None, 0),
+        (1_200_000_000, 21, 'B', 2, 98, 1, Some(400), 100),
+        (1_200_000_000, 22, 'S', 2, 105, 1, Some(400), 100),
+        (1_300_000_000, 999, 'B', 2, 99, 2, Some(500), 99),
+    ] {
+        let mut e = event(ts, id, side, action, px, qty, trade);
+        e.trade_price = trade.map(|_| execution * P);
+        apply(&mut a, e, &mut rows);
+    }
+    apply(
+        &mut a,
+        event(3_000_000_000, 30, 'S', 1, 100, 5, None),
+        &mut rows,
+    );
+    apply(
+        &mut a,
+        event(4_000_000_000, 40, 'B', 1, 101, 1, None),
+        &mut rows,
+    );
+    rows.push(a.finish().unwrap().unwrap());
+    assert!(a.finish().unwrap().is_none());
+    assert_eq!(
+        rows.iter().map(|r| r.ts_ns).collect::<Vec<_>>(),
+        [1, 2, 4, 5].map(|x| x * 1_000_000_000)
+    );
+    let r = &rows[0];
+    assert_eq!(
+        (r.bid_px, r.bid_qty, r.ask_px, r.ask_qty),
+        (Some(99 * P), Some(20), Some(104 * P), Some(5))
+    );
+    assert_eq!(
+        (r.mid, r.spread, r.microprice),
+        (Some(101.5), Some(5 * P), Some(103 * P))
+    );
+    assert_eq!((r.depth_bid_l5, r.depth_ask_l5), (Some(20), Some(5)));
+    assert_eq!((r.imb_l1, r.imb_l5), (Some(0.6), Some(0.6)));
+    assert!(!r.crossed);
+    assert_eq!((r.ofi, r.ofi_l5), (0, 0));
+    assert_eq!(
+        (r.n_trades, r.volume, r.notional, r.vwap),
+        (1, 2, Some(204.0), Some(102 * P))
+    );
+    assert_eq!(
+        (r.buy_aggr_volume, r.sell_aggr_volume, r.unknown_aggr_volume),
+        (2, 0, 0)
+    );
+    assert_eq!(
+        (r.bid_adds_n, r.bid_adds_vol, r.ask_adds_n, r.ask_adds_vol),
+        (3, 32, 3, 15)
+    );
+    assert_eq!(
+        (
+            r.bid_cancels_n,
+            r.bid_cancels_vol,
+            r.ask_cancels_n,
+            r.ask_cancels_vol
+        ),
+        (1, 10, 2, 8)
+    );
+    assert_eq!((r.market_adds_n, r.hidden_fill_vol), (0, 0));
+    assert_eq!(
+        (r.mid_first, r.mid_last, r.n_mid_changes),
+        (Some(101.0), Some(101.5), 1)
+    );
+    assert!((r.realized_var - (101.5f64 / 101.0).ln().powi(2)).abs() < 1e-15);
+    let r = &rows[1];
+    assert_eq!(
+        (r.bid_px, r.bid_qty, r.ask_px, r.ask_qty),
+        (Some(99 * P), Some(17), None, None)
+    );
+    assert_eq!(
+        (r.mid, r.spread, r.microprice, r.imb_l1, r.imb_l5),
+        (None, None, None, None, None)
+    );
+    assert_eq!((r.depth_bid_l5, r.depth_ask_l5), (Some(17), None));
+    assert_eq!((r.ofi, r.ofi_l5), (2, 2));
+    assert_eq!(
+        (r.n_trades, r.volume, r.notional, r.vwap),
+        (4, 13, Some(1329.0), Some(10_223_076_923))
+    );
+    assert_eq!(
+        (r.buy_aggr_volume, r.sell_aggr_volume, r.unknown_aggr_volume),
+        (11, 0, 2)
+    );
+    assert_eq!(
+        (r.bid_adds_n, r.bid_adds_vol, r.ask_adds_n, r.ask_adds_vol),
+        (2, 6, 1, 1)
+    );
+    assert_eq!((r.market_adds_n, r.hidden_fill_vol), (1, 9));
+    assert_eq!(
+        (r.mid_first, r.mid_last, r.n_mid_changes, r.realized_var),
+        (Some(101.5), None, 0, 0.0)
+    );
+    assert_eq!(
+        (rows[2].ofi, rows[2].ofi_l5, rows[2].mid, rows[2].microprice),
+        (-5, -5, Some(99.5), Some(9_977_272_727))
+    );
+    assert!(rows[3].crossed);
+    assert_eq!(
+        (
+            a.rules.non_resting,
+            a.rules.both_resting,
+            a.rules.neither_resting,
+            a.rules.single_row,
+            a.rules.malformed
+        ),
+        (2, 1, 1, 1, 0)
+    );
+    for r in rows {
+        assert_eq!(
+            r.buy_aggr_volume + r.sell_aggr_volume + r.unknown_aggr_volume,
+            r.volume
+        );
+    }
+}
+#[test]
+fn errors_empty_markets_duplicates_and_missing_prices() {
+    for bad in [
+        "",
+        "0s",
+        "1h",
+        "-1s",
+        "1.5s",
+        "../1s",
+        "9223372036854775807m",
+    ] {
+        assert!(bar_ns(bad).is_err());
+    }
+    assert_eq!(bar_ns("100ms").unwrap(), 100_000_000);
+    assert_eq!(bar_ns("1m").unwrap(), 60_000_000_000);
+    assert!(Accumulator::new("X", 0, 50).is_err());
+    let mut a = Accumulator::new("X", 10, 50).unwrap();
+    assert!(a.finish().unwrap().is_none());
+    a.apply(&event(0, 1, 'B', 1, 0, 5, None), Phase::Unknown)
+        .unwrap();
+    let r = a.finish().unwrap().unwrap();
+    assert!(r.bid_px.is_none() && r.ask_px.is_none() && r.depth_bid_l5.is_none());
+    assert_eq!(r.market_adds_n, 1);
+    let mut e = event(10, 2, 'B', 2, 1, 2, Some(77));
+    e.trade_price = None;
+    a.apply(&e, Phase::Unknown).unwrap();
+    let r = a.finish().unwrap().unwrap();
+    assert_eq!((r.volume, r.notional, r.vwap), (2, None, None));
+    e.ts_ns = 20;
+    a.apply(&e, Phase::Unknown).unwrap();
+    let r = a.finish().unwrap().unwrap();
+    assert_eq!((r.n_trades, r.volume, r.notional), (0, 0, Some(0.0)));
+    assert_eq!(a.rules.duplicate_trade_rows, 1);
+    a.apply(&event(30, 3, 'B', 1, 1, 1, None), Phase::Unknown)
+        .unwrap();
+    assert!(
+        a.apply(&event(29, 4, 'B', 1, 1, 1, None), Phase::Unknown)
+            .is_err()
+    );
+}
+
+#[test]
+fn parquet_replay_calendar_end_phase_selection_and_overwrite() {
+    use arrow_array::{BooleanArray, StringArray, TimestampNanosecondArray};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let root = tempfile::tempdir().unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2025, 11, 5).unwrap();
+    let csv = format!(
+        "{}\n1,X,B,100000100000,1,1,100,10,,\n2,X,S,100000100000,2,1,102,5,,\n3,Y,B,100000100000,1,1,1,1,,\n4,Y,S,100000100000,2,1,2,1,,\n5,X,B,100001100000,1,0,100,10,,\n6,Y,B,100001100000,1,0,1,1,,\n",
+        qr_typea::STOCK_HEADER
+    );
+    let mut parser = qr_typea::Parser::new(std::io::Cursor::new(csv), Some(day)).unwrap();
+    let mut sorter = qr_store::Sorter::new(root.path()).unwrap();
+    let mut events = Vec::new();
+    while let Some(e) = parser.next_event().unwrap() {
+        events.push(e);
+    }
+    let mut v = qr_validate::Validator::new(true, "stock", "2025-11-05");
+    for e in &mut events {
+        v.observe(e, &parser.symbols);
+        sorter.push(e.clone(), &parser.symbols).unwrap();
+    }
+    v.finish();
+    sorter
+        .write_day(root.path(), "stock", "2025-11-05", &parser.symbols, &v)
+        .unwrap();
+    let calendar = Calendar::from_reader(std::io::Cursor::new(
+        r#"{
+      "meta":{},"days":{"2025-11-05":{"weekday":"Wed","day_type":"workday","sections":{
+      "shares":{"trading":true,"session_type":"normal","sessions":[
+      {"session":"opening_auction","start":"10:00:00","end":"10:00:01"},
+      {"session":"main","start":"10:00:00","end":"18:40:00"}]}}}}}"#,
+    ))
+    .unwrap();
+    let mut config = Config {
+        store: root.path().into(),
+        market: "stock".into(),
+        date: day,
+        bar: "1s".into(),
+        symbols: Some(["X".into()].into()),
+        calendar: Some(Arc::new(calendar)),
+        section_map: Arc::new(InstrumentsMap::builtin()),
+        large_order_lots: 50,
+        main_session: false,
+        spec_map: Arc::new(SpecMap::uniform(1.0)),
+    };
+    let result = run(&config).unwrap();
+    assert_eq!((result.events, result.rows), (3, 2));
+    let read = || {
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&result.path).unwrap())
+                .unwrap();
+        assert_eq!(builder.schema().metadata()["price_scale"], P.to_string());
+        assert_eq!(builder.schema().metadata()["bar_ns"], "1000000000");
+        builder.build().unwrap().next().unwrap().unwrap()
+    };
+    let b = read();
+    assert_eq!(
+        b.column_by_name("phase")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        "opening_auction"
+    );
+    assert!(
+        !b.column_by_name("tradable")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap()
+            .value(0)
+    );
+    assert_eq!(
+        b.column_by_name("phase")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(1),
+        "continuous:main"
+    );
+    assert!(
+        b.column_by_name("tradable")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap()
+            .value(1)
+    );
+    assert_eq!(
+        b.column_by_name("ts_ns")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap()
+            .value(0),
+        qr_typea::time_ns(day, "100001000000").unwrap()
+    );
+    drop(b);
+    let before = std::fs::read(&result.path).unwrap();
+    run(&config).unwrap();
+    assert_eq!(before, std::fs::read(&result.path).unwrap());
+    config.symbols = None;
+    assert_eq!(run(&config).unwrap().rows, 4);
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&result.path).unwrap())
+            .unwrap();
+    assert_eq!(reader.metadata().num_row_groups(), 2);
+    config.main_session = true;
+    assert_eq!(run(&config).unwrap().rows, 2);
+    config.main_session = false;
+    let names = reader
+        .build()
+        .unwrap()
+        .flat_map(|b| {
+            let b = b.unwrap();
+            b.column_by_name("symbol")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .iter()
+                .map(|s| s.unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["X", "X", "Y", "Y"]);
+    config.symbols = Some(["X".into()].into());
+    run(&config).unwrap();
+    config.bar = "0s".into();
+    assert!(run(&config).is_err());
+    assert_eq!(before, std::fs::read(&result.path).unwrap());
+    config.bar = "1s".into();
+    let mut bad = events[0].clone();
+    bad.ts_ns = i64::MAX;
+    let mut sorter = qr_store::Sorter::new(root.path()).unwrap();
+    sorter.push(bad, &parser.symbols).unwrap();
+    sorter
+        .write_day(root.path(), "stock", "2025-11-05", &parser.symbols, &v)
+        .unwrap();
+    assert!(
+        run(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("bar end overflow")
+    );
+    assert_eq!(before, std::fs::read(&result.path).unwrap());
+    config.symbols = Some(HashSet::new());
+    assert_eq!(run(&config).unwrap().rows, 0);
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&result.path).unwrap())
+            .unwrap();
+    assert_eq!(reader.metadata().file_metadata().num_rows(), 0);
+    assert!(!reader.schema().fields().is_empty());
+    assert!(
+        reader
+            .schema()
+            .field_with_name("mid")
+            .unwrap()
+            .is_nullable()
+    );
+}
+
+#[test]
+fn sell_aggressor_malformed_and_missing_id() {
+    let mut a = Accumulator::new("X", 1000, 50).unwrap();
+    let mut rows = Vec::new();
+    for (ts, id, side, action, px, qty, trade) in [
+        (0, 1, 'B', 1, 100, 10, None),
+        (0, 2, 'S', 1, 102, 10, None),
+        (10, 3, 'S', 1, 99, 2, None),
+        (10, 1, 'B', 2, 100, 2, Some(11)),
+        (10, 3, 'S', 2, 99, 2, Some(11)),
+        (20, 777, 'B', 2, 100, 1, Some(12)),
+        (20, 778, 'S', 2, 102, 1, Some(12)),
+        (20, 779, 'B', 2, 100, 1, Some(12)),
+        (30, 880, 'B', 2, 100, 1, Some(13)),
+        (30, 881, 'B', 2, 100, 1, Some(13)),
+        (40, 999, 'B', 2, 100, 1, None),
+        (50, 1, 'B', 2, 100, 2, Some(11)),
+        (50, 3, 'S', 2, 99, 2, Some(11)),
+    ] {
+        apply(
+            &mut a,
+            event(ts, id, side, action, px, qty, trade),
+            &mut rows,
+        );
+    }
+    let r = a.finish().unwrap().unwrap();
+    assert_eq!(
+        (
+            r.n_trades,
+            r.volume,
+            r.buy_aggr_volume,
+            r.unknown_aggr_volume
+        ),
+        (3, 4, 4, 0)
+    );
+    assert_eq!(
+        (
+            a.rules.non_resting,
+            a.rules.malformed,
+            a.rules.missing_trade_id_rows,
+            a.rules.duplicate_trade_rows
+        ),
+        (1, 2, 1, 2)
+    );
+}

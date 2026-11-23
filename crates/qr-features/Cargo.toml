@@ -1,0 +1,22 @@
+[package]
+name = "qr-features"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+qr-core.workspace = true
+qr-lob.workspace = true
+qr-calendar.workspace = true
+qr-store.workspace = true
+serde.workspace = true
+arrow-array = "57"
+arrow-schema = "57"
+parquet = { version = "57", default-features = false, features = ["arrow", "zstd"] }
+tempfile = "3"
+
+[dev-dependencies]
+qr-typea.workspace = true
+qr-validate.workspace = true
