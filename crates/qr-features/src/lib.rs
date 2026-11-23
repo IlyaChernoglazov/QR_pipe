@@ -273,8 +273,6 @@ impl Accumulator {
                     completed = Some(self.take_row());
                 }
                 if reset {
-                    self.previous.bids.clear();
-                    self.previous.asks.clear();
                     self.mid_sum = None;
                     self.last_event_ts = None;
                     self.last_trade_ev_ts = None;

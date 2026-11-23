@@ -74,6 +74,57 @@ fn event_packets_complete_ties_and_preserve_mid_changes() {
     assert!(empty.is_none());
 }
 #[test]
+fn clearing_resets_ofi_history_without_readding_resting_depth() {
+    let spec = FeatureSpec {
+        windows: vec!["1s".into()],
+        ..FeatureSpec::default()
+    };
+    let plan = Arc::new(FeaturePlan::compile(0, &spec).unwrap());
+    let index = plan.schema.index_of("ofi_sum_1s").unwrap()
+        - (plan.schema.fields().len() - plan.extra_columns);
+    let mut engine = FeatureEngine::new(&plan);
+    let mut book = Accumulator::new_event("SiZ5", 50).unwrap();
+    let mut rows = Vec::new();
+    let evening = Phase::Continuous("evening".into());
+    for (event, phase, segment) in [
+        (
+            event(0, 1, 'B', 1, 100, 10, None),
+            Phase::Continuous("main".into()),
+            0,
+        ),
+        (
+            event(0, 2, 'S', 1, 102, 4, None),
+            Phase::Continuous("main".into()),
+            0,
+        ),
+        (
+            event(1_000_000, 99, 'B', 0, 100, 1, None),
+            evening.clone(),
+            2,
+        ),
+        (event(2_000_000, 1, 'B', 2, 100, 3, None), evening, 2),
+    ] {
+        if let Some(row) = book.apply_in_segment(&event, phase, segment).unwrap() {
+            rows.push(row);
+        }
+    }
+    rows.push(book.finish().unwrap().unwrap());
+    for row in &mut rows {
+        engine.update(row);
+    }
+    assert_eq!(rows[0].event[index], Some(6.0));
+    assert_eq!((rows[1].bid_qty, rows[1].ask_qty), (Some(10), Some(4)));
+    assert_eq!(
+        (rows[1].ofi, rows[1].ofi_l5, rows[1].event[index]),
+        (0, 0, Some(0.0))
+    );
+    assert_eq!(
+        (rows[2].ofi, rows[2].ofi_l5, rows[2].event[index]),
+        (-3, -3, Some(-3.0))
+    );
+}
+
+#[test]
 fn forts_event_parquet_packet_and_clearing_baseline() {
     use arrow_array::{
         Array, Float64Array, Int64Array, StringArray, TimestampNanosecondArray, UInt64Array,
