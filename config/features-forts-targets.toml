@@ -1,0 +1,6 @@
+bar = "event"
+session_policy = "reset_at_clearing"
+
+[labels]
+asof_horizons = ["100ms", "1s"]
+direction_dead_zone_ticks = 0.5

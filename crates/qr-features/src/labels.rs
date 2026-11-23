@@ -1,10 +1,46 @@
 use crate::Row;
-use anyhow::{ensure, Result};
-use qr_core::SpecMap;
-use arrow_array::{ArrayRef, Float64Array, Int16Array, RecordBatch, StringArray, TimestampNanosecondArray};
+use anyhow::{Result, ensure};
+use arrow_array::{
+    ArrayRef, Float64Array, Int16Array, RecordBatch, StringArray, TimestampNanosecondArray,
+};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
-use std::{fs::File, path::Path, sync::Arc};
+use qr_core::SpecMap;
+use serde::Deserialize;
+use std::{collections::HashSet, fs::File, path::Path, sync::Arc};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidAsOfSpec {
+    pub asof_horizons: Vec<String>,
+    pub direction_dead_zone_ticks: Option<f64>,
+}
+
+impl MidAsOfSpec {
+    pub(crate) fn compile(&self) -> Result<Vec<LabelKind>> {
+        ensure!(
+            !self.asof_horizons.is_empty(),
+            "labels require asof_horizons"
+        );
+        ensure!(
+            self.direction_dead_zone_ticks
+                .is_none_or(|d| d.is_finite() && d >= 0.0),
+            "direction_dead_zone_ticks must be finite and nonnegative"
+        );
+        let mut seen = HashSet::new();
+        self.asof_horizons
+            .iter()
+            .map(|horizon| {
+                let ns = crate::bar_ns(horizon)?;
+                ensure!(seen.insert(ns), "duplicate MidAsOf horizon: {horizon}");
+                Ok(LabelKind::MidAsOf {
+                    ns,
+                    dead_zone: self.direction_dead_zone_ticks,
+                })
+            })
+            .collect()
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum LabelKind {
@@ -18,11 +54,23 @@ pub(crate) enum LabelKind {
     DirCal { ns: i64 },
     DirEv { n: i64 },
     Replenish { ns: i64 },
+    MidAsOf {
+        ns: i64,
+        dead_zone: Option<f64>,
+    },
 }
 
 impl LabelKind {
     fn columns(&self) -> Vec<(String, DataType)> {
         match self {
+            LabelKind::MidAsOf { ns, dead_zone } => {
+                let ms = ns / 1_000_000;
+                let mut columns = vec![(format!("y_mid_asof_ticks_{ms}ms"), DataType::Float64)];
+                if dead_zone.is_some() {
+                    columns.push((format!("y_mid_asof_dir_{ms}ms"), DataType::Int16));
+                }
+                columns
+            }
             LabelKind::Race { level } => vec![
                 (format!("y_race_l{level}"), DataType::Int16),
                 (format!("y_race_l{level}_ms"), DataType::Float64),
@@ -93,6 +141,8 @@ fn tb_kind(k: &str, lo_ns: i64, hi: &str, mp: bool) -> Result<LabelKind> {
 #[derive(Clone, Copy, Default)]
 struct Pkt {
     ts: i64,
+    seq: u64,
+    segment_end: Option<i64>,
     mid: f64,
     mp: f64,
     bp: i64,
@@ -149,14 +199,20 @@ impl Sparse {
 }
 
 pub(crate) struct Labels {
+    pub(crate) mid_asof: bool,
     kinds: Arc<[LabelKind]>,
     specs: Arc<SpecMap>,
     pkts: Vec<Pkt>,
     symbol: String,
 }
 impl Labels {
-    pub(crate) fn from_plan(kinds: Arc<[LabelKind]>, spec_map: Arc<SpecMap>) -> Self {
+    pub(crate) fn from_plan(
+        kinds: Arc<[LabelKind]>,
+        spec_map: Arc<SpecMap>,
+        mid_asof: bool,
+    ) -> Self {
         Self {
+            mid_asof,
             kinds,
             specs: spec_map,
             pkts: Vec::new(),
@@ -165,7 +221,7 @@ impl Labels {
     }
     #[cfg(test)]
     fn new(specs: &[String], spec_map: Arc<SpecMap>) -> Result<Self> {
-        Ok(Self::from_plan(parse(specs)?.into(), spec_map))
+        Ok(Self::from_plan(parse(specs)?.into(), spec_map, false))
     }
     pub(crate) fn push(&mut self, row: &Row) {
         if self.symbol != row.symbol {
@@ -175,6 +231,8 @@ impl Labels {
         let conv = |o: Option<i64>, miss: i64| o.unwrap_or(miss);
         self.pkts.push(Pkt {
             ts: row.ts_ns,
+            seq: row.packet_seq,
+            segment_end: row.label_segment_end,
             mid: row.mid.unwrap_or(f64::NAN),
             mp: row
                 .microprice
@@ -198,9 +256,97 @@ impl Labels {
         if self.pkts.is_empty() {
             return Ok(());
         }
-        let (ts, cols) = self.resolve();
+        let (ts, mut cols) = if self
+            .kinds
+            .iter()
+            .any(|k| !matches!(k, LabelKind::MidAsOf { .. }))
+        {
+            self.resolve()
+        } else {
+            (self.pkts.iter().map(|p| p.ts).collect(), Vec::new())
+        };
+        if self.mid_asof {
+            self.resolve_mid_asof(symbol, &mut cols)?;
+        }
         writer.write_symbol(symbol, &ts, cols)?;
+        if self.mid_asof {
+            writer.flush()?;
+        }
         self.pkts.clear();
+        Ok(())
+    }
+    fn resolve_mid_asof(&self, symbol: &str, cols: &mut Vec<(String, ArrayRef)>) -> Result<()> {
+        let scaled_tick = self.specs.tick(symbol) * qr_core::PRICE_SCALE as f64;
+        let tick_units = scaled_tick.round();
+        ensure!(
+            scaled_tick.is_finite()
+                && tick_units >= 1.0
+                && tick_units < i64::MAX as f64
+                && (scaled_tick - tick_units).abs() <= 1e-6,
+            "MidAsOf tick for {symbol} must be positive and representable in fixed-point price units"
+        );
+        let twice_tick = 2 * i128::from(tick_units as i64);
+        for kind in self.kinds.iter() {
+            let LabelKind::MidAsOf { ns, dead_zone } = *kind else {
+                continue;
+            };
+            let mut asof = 0;
+            let mut coverage = 0;
+            let diffs: Vec<_> = self
+                .pkts
+                .iter()
+                .map(|p| {
+                    let target = p.ts.checked_add(ns)?;
+                    let end = p.segment_end?;
+                    if target >= end || !p.mid.is_finite() {
+                        return None;
+                    }
+                    while coverage < self.pkts.len() && self.pkts[coverage].ts < target {
+                        coverage += 1;
+                    }
+                    if self.pkts.get(coverage)?.segment_end != Some(end) {
+                        return None;
+                    }
+                    while asof < self.pkts.len()
+                        && (self.pkts[asof].ts, self.pkts[asof].seq) <= (target, u64::MAX)
+                    {
+                        asof += 1;
+                    }
+                    let future = &self.pkts[asof - 1];
+                    if future.segment_end != Some(end) || !future.mid.is_finite() {
+                        return None;
+                    }
+                    let twice_diff = i128::from(future.bp) + i128::from(future.ap)
+                        - i128::from(p.bp)
+                        - i128::from(p.ap);
+                    Some(twice_diff as f64 / twice_tick as f64)
+                })
+                .collect();
+            let mut names = kind.columns().into_iter().map(|(name, _)| name);
+            let directions = dead_zone.map(|dead_zone| {
+                diffs
+                    .iter()
+                    .map(|diff| {
+                        diff.map(|diff| {
+                            if diff > dead_zone {
+                                1
+                            } else if diff < -dead_zone {
+                                -1
+                            } else {
+                                0
+                            }
+                        })
+                    })
+                    .collect::<Vec<Option<i16>>>()
+            });
+            cols.push((names.next().unwrap(), Arc::new(Float64Array::from(diffs))));
+            if let Some(directions) = directions {
+                cols.push((
+                    names.next().unwrap(),
+                    Arc::new(Int16Array::from(directions)),
+                ));
+            }
+        }
         Ok(())
     }
     fn resolve(&self) -> (Vec<i64>, Vec<(String, ArrayRef)>) {
@@ -263,6 +409,7 @@ impl Labels {
         let mut label_cols: Vec<(String, ArrayRef)> = Vec::new();
         for kind in self.kinds.iter() {
             match *kind {
+                LabelKind::MidAsOf { .. } => {}
                 LabelKind::Race { level } => {
                     let (brefp, arefp, zbid, zask) = if level == 1 {
                         (
@@ -505,6 +652,10 @@ pub(crate) struct LabelWriter {
     schema: Arc<Schema>,
 }
 impl LabelWriter {
+    fn flush(&mut self) -> Result<()> {
+        self.writer.flush()?;
+        Ok(())
+    }
     pub(crate) fn schema(kinds: &[LabelKind]) -> Arc<Schema> {
         let mut fields = vec![
             Field::new("symbol", DataType::Utf8, false),
@@ -571,6 +722,41 @@ impl LabelWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mid_asof_dead_zone_includes_exact_half_tick() {
+        let spec = MidAsOfSpec {
+            asof_horizons: vec!["1ms".into()],
+            direction_dead_zone_ticks: Some(0.5),
+        };
+        let mut labels = Labels::from_plan(
+            spec.compile().unwrap().into(),
+            Arc::new(SpecMap::uniform(0.0003)),
+            true,
+        );
+        for (i, bp) in [100_000, 130_000, 100_000, 130_001, 100_000]
+            .into_iter()
+            .enumerate()
+        {
+            labels.pkts.push(Pkt {
+                ts: i as i64 * 1_000_000,
+                segment_end: Some(10_000_000),
+                bp,
+                ap: 200_000,
+                mid: (bp + 200_000) as f64 / 200_000_000.0,
+                ..Pkt::default()
+            });
+        }
+        let mut cols = Vec::new();
+        labels.resolve_mid_asof("X", &mut cols).unwrap();
+        let ticks = cols[0].1.as_any().downcast_ref::<Float64Array>().unwrap();
+        let dirs = cols[1].1.as_any().downcast_ref::<Int16Array>().unwrap();
+        assert_eq!(
+            dirs.iter().collect::<Vec<_>>(),
+            [Some(0), Some(0), Some(1), Some(-1), None]
+        );
+        assert_eq!((ticks.value(0), ticks.value(1)), (0.5, -0.5));
+    }
 
     fn sparse_lift() {
         // range-max sparse table over [10,11,12,9,13,8]

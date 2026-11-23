@@ -176,8 +176,60 @@ profiling adds per-packet clock reads. Column names are precomputed/shared rathe
 than formatted for every packet, and extra columns are built in one ordered
 map traversal per row, not a tree lookup for every column.
 
-Python: load(..., kind="features", bar="event"); qr_pipe.ml.event_labels
-uses physical durations and backward-asof targets, not row-count shifts.
+### Native event targets
+
+Enable `MidAsOf` with `--profile config/features-forts-targets.toml --calendar <path>`,
+or add the following section to an existing event profile. Use `--spec` for
+per-instrument tick sizes, or `--tick` for a uniform tick.
+
+```toml
+[labels]
+asof_horizons = ["100ms", "1s"]
+direction_dead_zone_ticks = 0.5 # omit to emit only tick differences
+```
+
+For each closed packet at `t`, choose the last state with key
+`(ts, seq) <= (t + H, u64::MAX)`. A timestamp has one row, after all its
+events have been applied in sequence order. A horizon exactly at a packet
+includes that whole packet; a horizon in a gap uses the preceding state, not
+the next packet. The label `y_mid_asof_ticks_<H in ms>ms` is
+`(mid_asof - mid_t) / tick`, and may be fractional. Optional
+`y_mid_asof_dir_<H in ms>ms` is `-1` below the negative dead-zone, `+1` above
+the positive dead-zone, and `0` inside or exactly on it.
+
+The target time must be strictly before the end of the origin's known
+calendar segment and at or before its last observed packet. Clearing and
+scheduled breaks split segments even if no packets occur inside them; a
+target exactly at the start of a pause or at session end is null. Origins
+outside a known session segment, overflowed target timestamps, and missing
+current or selected mids also produce null. A missing selected mid never
+falls back to an older mid. Label censoring is independent of the feature
+`session_policy`. For intraday training splits, purge origins whose
+`ts_ns + H` reaches the held-out interval.
+
+Labels are written separately to `labels/bar=event/market=…/date=…/part-0.parquet`.
+Use `qr features --labels-only` with an event label configuration to publish
+only that dataset without replacing the existing feature file.
+Join the labels and features from the same run; keep label columns out of
+predictors:
+
+```python
+from qr_pipe import load
+
+args = (["SiH5"], "2025-01-09", "2025-01-09")
+opts = dict(root="~/qr/store", market="futures", bar="event")
+keys = ["market", "date", "symbol", "ts_ns"]
+features = load(*args, kind="features", **opts)
+labels = load(*args, kind="labels", fields=[*keys, "y_mid_asof_ticks_100ms"], **opts)
+training = features.join(labels, on=keys, how="left", validate="1:1")
+```
+
+The existing `dir:H` chooses the first row **at or after** the target without
+calendar censoring. The fixed-bar Python `add_forward_returns` uses an exact
+timestamp join and fractional returns. The event notebook's legacy Python
+`qr_pipe.ml.event_labels` also returns fractional returns, with boundaries
+inferred from observed phase changes rather than the schedule. None of these
+legacy contracts is changed by `MidAsOf`.
 
 # Feature datasets
 
@@ -350,7 +402,8 @@ the bar, comparing exact fixed-point midpoint numerators before Float64
 conversion. `realized_var` is `sum(log(mid_new/mid_old)^2)` over those pairs
 with positive mids. A null breaks the chain. No return is taken from a previous
 bar into the first packet; zero/one valid observation yields zero variance.
-Rust produces no forward-looking columns.
+The feature Parquet contains no forward-looking columns; opt-in event labels
+are written to a separate dataset.
 
 ## Python
 
@@ -381,7 +434,7 @@ not bridge an overnight gap or use a later available observation. Null or
 nonpositive current/target mid yields null; a target beyond available data is
 null. Input order is preserved and duplicate timestamp keys fail join
 validation. Horizons must be distinct positive integers; default is 1,5,60.
-These labels are intentionally Python-only: avoid leaking them into predictors.
+These fixed-bar returns remain a Python helper. Do not use them as predictors.
 
 ## Provided sample validation
 

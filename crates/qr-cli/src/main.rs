@@ -97,6 +97,8 @@ enum Command {
         main_session: bool,
         #[arg(long)]
         spec: Option<PathBuf>,
+        #[arg(long)]
+        labels_only: bool,
     },
     Ingest {
         input: PathBuf,
@@ -446,6 +448,7 @@ fn main() -> Result<()> {
             section_map,
             main_session,
             spec,
+            labels_only,
         } => {
             let started = Instant::now();
             let options = options.resolve(profile.as_deref(), matches!(market, Market::Futures))?;
@@ -467,7 +470,9 @@ fn main() -> Result<()> {
                     None => qr_core::SpecMap::uniform(options.spec.tick),
                 }),
             };
-            let summary = if config.bar == "event" {
+            let summary = if labels_only {
+                qr_features::run_event_labels(&config, &options.spec, options.threads)?
+            } else if config.bar == "event" {
                 qr_features::run_event_spec(&config, &options.spec, options.threads)?
             } else {
                 qr_features::run(&config)?

@@ -17,6 +17,7 @@ pub(crate) struct FeaturePlan {
     pub(crate) l3: Option<Arc<L3Plan>>,
     pub(crate) ideas: Option<Arc<IdeasPlan>>,
     pub(crate) labels: Arc<[labels::LabelKind]>,
+    pub(crate) mid_asof: bool,
     pub(crate) label_schema: Option<Arc<Schema>>,
 }
 
@@ -53,7 +54,11 @@ impl FeaturePlan {
         for name in &names {
             ensure!(seen.insert(name), "duplicate feature column: {name}");
         }
-        let labels = labels::parse(&spec.labels)?;
+        let mut labels = labels::parse(&spec.labels)?;
+        if let Some(mid_asof) = &spec.mid_asof {
+            ensure!(interval == 0, "MidAsOf labels require event mode");
+            labels.extend(mid_asof.compile()?);
+        }
         let label_schema = (!labels.is_empty()).then(|| labels::LabelWriter::schema(&labels));
         Ok(Self {
             interval,
@@ -65,6 +70,7 @@ impl FeaturePlan {
             l3,
             ideas,
             labels: labels.into(),
+            mid_asof: spec.mid_asof.is_some(),
             label_schema,
         })
     }
