@@ -8,10 +8,14 @@ SiH5/RIH5, train 2 дня → test 1. SYMBOLS=["ALL"] включает все и
 трёх дат; TRAIN_EVERY ограничивает только обучение, а OOS прогноз/экспорт
 содержит каждый event packet. Это pooled модель, не отдельная модель контракта.
 
-Ячейка автоматически вызывает qr features --bar event --windows ... для
-отсутствующих partitions. Путь executable C:\QR_pipe\qr_pipe\target\release\qr.exe,
+Ячейка автоматически вызывает qr features --bar event --windows ... с
+config/features-forts-targets.toml, если нет feature или label partition.
+Путь executable C:\QR_pipe\qr_pipe\target\release\qr.exe,
 calendar C:\QR_pipe\moex_schedule.json, map config\instruments-map.toml.
-При изменении WINDOWS перегенерируйте существующие partitions явно.
+QR_LABEL_PROFILE переопределяет профиль, QR_SPEC указывает instrument spec
+с размерами тика (иначе qr использует tick=1), QR_ENTRY_TICKS задаёт порог
+входа в тиках; комиссии по-прежнему задаются в bps. При изменении WINDOWS,
+HORIZON или размеров тика перегенерируйте обе partitions одним запуском.
 WINDOWS определяют causal trailing aggregates; HORIZON — physical durations,
 не количество событий. DATA_LATENCY и ORDER_LATENCY независимы; sweep
 0/1/5/20 ms меняет только order latency. Cooldown по символу ограничивает
@@ -21,11 +25,11 @@ WINDOWS определяют causal trailing aggregates; HORIZON — physical du
 FORTS timestamps имеют точность 1 ms; stock/FX — микросекунды. Пакет неделим:
 строки с одинаковым timestamp не создают дополнительные моменты принятия
 решений. Бар event имеет bar_ns=0 и ts_ns=packet time (не конец 1s бара).
-event_labels принимает ВСЕ phases до tradable filter, группирует по symbol,
-trading date и непрерывному phase segment. Target mid берётся backward-asof
-на ts+h, но за последним наблюдаемым state сегмента label null. Это
-консервативная граница при неполных архивах; интерполяции через session нет.
-event_session сохраняет идентификатор сегмента для последующего vector расчёта.
+Нативный MidAsOf берёт mid backward-asof на ts+h и считает изменение в тиках.
+За календарной границей или последним наблюдаемым состоянием сегмента label
+null. Notebook соединяет обе таблицы по market/date/symbol/ts_ns до tradable
+filter. event_session на основе наблюдавшихся фаз используется только в
+приближённом vector расчёте, а не при расчёте таргетов.
 sample_training никогда не вызывайте на OOS перед export.
 
 Dense signals читаются потоково: reader на каждый выбранный символ, row-group

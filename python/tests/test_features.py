@@ -132,6 +132,29 @@ def test_mixed_legacy_and_l3_feature_days(tmp_path, l3_first):
         load(["SiH5"], *dates, fields=["symbol"], lazy=False, **options)
 
 
+def test_native_labels_load_and_join_by_packet(tmp_path):
+    partition = "market=futures/date=2022-11-02"
+    report = tmp_path / "reports" / partition / "report.json"
+    report.parent.mkdir(parents=True)
+    report.write_text(json.dumps(
+        {"market": "futures", "date": DAY, "rows": 2, "symbols": ["SiH5"], "anomalies": {}}
+    ))
+    path = tmp_path / "labels/bar=event" / partition / "part-0.parquet"
+    path.parent.mkdir(parents=True)
+    pl.DataFrame(
+        {"symbol": ["SiH5", "SiH5"], "ts_ns": [10, 20], "y_mid_asof_ticks_100ms": [0.5, None]},
+    ).with_columns(pl.col("ts_ns").cast(pl.Datetime("ns", "UTC"))).write_parquet(path)
+    keys = ["market", "date", "symbol", "ts_ns"]
+    label = "y_mid_asof_ticks_100ms"
+    opts = {"market": "futures", "root": tmp_path, "bar": "event", "kind": "labels"}
+    labels = load(["SiH5"], DAY, DAY, fields=[*keys, label], **opts).collect()
+    assert labels.schema["ts_ns"] == pl.Int64
+    assert labels.schema[label] == pl.Float64
+    packet_rows = labels.select(keys).reverse()
+    joined = packet_rows.join(labels, on=keys, how="left", validate="1:1")
+    assert joined.sort("ts_ns")[label].to_list() == [0.5, None]
+
+
 def test_features_missing_and_bad_bar(features):
     with pytest.raises(MissingDataError):
         load(["MVID"], DAY, DAY, root=features, market="stock", kind="features", bar="100ms")

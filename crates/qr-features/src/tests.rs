@@ -468,6 +468,156 @@ fn ideas_projection_clocks_and_context_golden() {
 }
 
 #[test]
+fn native_mid_asof_labels_use_closed_packets_and_calendar_segments() {
+    use arrow_array::{Array, Float64Array, Int16Array, TimestampNanosecondArray};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let root = tempfile::tempdir().unwrap();
+    let date = chrono::NaiveDate::from_ymd_opt(2025, 11, 5).unwrap();
+    let t = qr_typea::time_ns(date, "100000000000").unwrap();
+    let ms = 1_000_000;
+    let raw = [
+        event(t, 1, 'B', 1, 100, 10, None),
+        event(t, 2, 'S', 1, 102, 10, None),
+        event(t + ms, 2, 'S', 1, 104, 10, None),
+        event(t + ms, 1, 'B', 1, 101, 10, None),
+        event(t + 3 * ms, 1, 'B', 0, 101, 10, None),
+        event(t + 4 * ms, 1, 'B', 1, 102, 10, None),
+        event(t + 5 * ms, 1, 'B', 1, 98, 10, None),
+        event(t + 6 * ms, 1, 'B', 1, 100, 10, None),
+        event(t + 997 * ms, 1, 'B', 1, 100, 10, None),
+        event(t + 999 * ms, 1, 'B', 1, 100, 10, None),
+        event(t + 2000 * ms, 1, 'B', 1, 102, 10, None),
+        event(t + 2999 * ms, 1, 'B', 1, 102, 10, None),
+        event(t + 3000 * ms, 1, 'B', 1, 100, 10, None),
+        event(t + 3001 * ms, 1, 'B', 1, 100, 10, None),
+    ];
+    let mut symbols = Symbols::default();
+    let mut sorter = qr_store::Sorter::new(root.path()).unwrap();
+    let mut validator = qr_validate::Validator::new(false, "futures", "2025-11-05");
+    for name in ["SiZ5", "RIH6"] {
+        let symbol = symbols.intern(name).unwrap();
+        for (i, mut e) in raw.iter().cloned().enumerate() {
+            e.symbol = symbol;
+            e.seq = i as u64;
+            e.line = e.seq;
+            validator.observe(&mut e, &symbols);
+            sorter.push(e, &symbols).unwrap();
+        }
+    }
+    validator.finish();
+    sorter
+        .write_day(root.path(), "futures", "2025-11-05", &symbols, &validator)
+        .unwrap();
+    let calendar = Calendar::from_reader(
+        br#"{"meta":{},"days":{"2025-11-05":{"weekday":"Wed","day_type":"workday","sections":{
+        "futures":{"trading":true,"sessions":[
+        {"session":"main","start":"10:00:00","end":"10:00:03","breaks":[
+        {"name":"clearing","start":"10:00:01","end":"10:00:02"}]},
+        {"session":"evening","start":"10:00:03","end":"11:00:00"}]}}}}}"#
+            .as_slice(),
+    )
+    .unwrap();
+    let mut config = Config {
+        store: root.path().into(),
+        market: "futures".into(),
+        date,
+        bar: "event".into(),
+        symbols: None,
+        calendar: None,
+        section_map: Arc::new(InstrumentsMap::builtin()),
+        large_order_lots: 50,
+        main_session: false,
+        spec_map: Arc::new(SpecMap::uniform(2.0)),
+    };
+    let mut spec = FeatureSpec {
+        windows: vec!["10ms".into()],
+        ..FeatureSpec::default()
+    };
+    config.calendar = Some(Arc::new(calendar));
+    let base = run_event_spec(&config, &spec, 1).unwrap();
+    let unchanged = std::fs::read(&base.path).unwrap();
+    spec.mid_asof = Some(MidAsOfSpec {
+        asof_horizons: vec!["1ms".into(), "2ms".into()],
+        direction_dead_zone_ticks: Some(0.5),
+    });
+    spec.labels = vec!["dir:2ms".into()];
+    let serial = run_event_spec(&config, &spec, 1).unwrap();
+    assert_eq!(unchanged, std::fs::read(&serial.path).unwrap());
+    let path = root
+        .path()
+        .join("labels/bar=event/market=futures/date=2025-11-05/part-0.parquet");
+    let serial_labels = std::fs::read(&path).unwrap();
+    let parallel = run_event_spec(&config, &spec, 2).unwrap();
+    assert_eq!(serial.rows, 24);
+    assert_eq!(serial.rows, parallel.rows);
+    assert_eq!(unchanged, std::fs::read(&serial.path).unwrap());
+    assert!(
+        serial_labels == std::fs::read(&path).unwrap(),
+        "serial and parallel label Parquet differ"
+    );
+
+    let batch = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let ts = batch
+        .column_by_name("ts_ns")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .unwrap();
+    let ticks = |h: u32, i| {
+        batch
+            .column_by_name(&format!("y_mid_asof_ticks_{h}ms"))
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .iter()
+            .nth(i)
+            .unwrap()
+    };
+    let direction = |i| {
+        batch
+            .column_by_name("y_mid_asof_dir_1ms")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .unwrap()
+            .iter()
+            .nth(i)
+            .unwrap()
+    };
+    assert_eq!(ts.value(1), t + ms);
+    assert_eq!(ticks(1, 0), Some(0.75));
+    assert_eq!(ticks(2, 0), Some(0.75)); // as-of in the gap; do not use the 3ms row
+    assert!(batch.column_by_name("y_dir_2ms").unwrap().is_null(0)); // legacy looks ahead to 3ms
+    assert_eq!(ticks(2, 1), None); // exact target packet has no two-sided quote
+    assert_eq!(ticks(1, 1), Some(0.0));
+    assert_eq!(
+        (direction(0), direction(3), direction(4)),
+        (Some(1), Some(-1), Some(0))
+    );
+    assert_eq!(ticks(1, 6), Some(0.0));
+    assert_eq!(ticks(1, 7), None); // exact clearing start, with no clearing rows
+    assert_eq!(ticks(2, 7), None);
+    assert_eq!(ticks(1, 9), None); // exact session end, although next session has a packet
+    assert_eq!(ticks(1, 10), Some(0.0));
+    assert_eq!(ticks(2, 10), None); // target exceeds observed coverage in the final session
+    config.calendar = None;
+    assert!(
+        run_event_spec(&config, &spec, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("require a calendar")
+    );
+}
+
+#[test]
 fn forts_event_parquet_packet_and_clearing_baseline() {
     use arrow_array::{
         Array, Float64Array, Int64Array, StringArray, TimestampNanosecondArray, UInt64Array,

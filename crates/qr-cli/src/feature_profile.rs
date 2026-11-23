@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use qr_features::{FeatureSessionPolicy, FeatureSpec, IdeasSpec, L3Spec};
+use qr_features::{FeatureSessionPolicy, FeatureSpec, IdeasSpec, L3Spec, MidAsOfSpec};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -18,7 +18,11 @@ pub(crate) struct FeatureOptions {
     #[arg(long)]
     large_lots: Option<i64>,
     #[arg(long, value_delimiter = ',')]
+    #[serde(skip)]
     labels: Option<Vec<String>>,
+    #[arg(skip)]
+    #[serde(rename = "labels")]
+    profile_labels: Option<Box<ProfileLabels>>,
     #[arg(long)]
     tick: Option<f64>,
     #[arg(long)]
@@ -29,6 +33,13 @@ pub(crate) struct FeatureOptions {
     l3: Option<Box<L3Spec>>,
     #[arg(skip)]
     ideas: Option<Box<IdeasSpec>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProfileLabels {
+    Legacy(Vec<String>),
+    MidAsOf(MidAsOfSpec),
 }
 
 pub(crate) struct Resolved {
@@ -76,6 +87,15 @@ impl FeatureOptions {
             file.ideas.is_none() || bar == "event",
             "ideas features require event mode"
         );
+        let (legacy_labels, mid_asof) = match file.profile_labels.map(|labels| *labels) {
+            Some(ProfileLabels::Legacy(labels)) => (labels, None),
+            Some(ProfileLabels::MidAsOf(spec)) => (Vec::new(), Some(spec)),
+            None => (Vec::new(), None),
+        };
+        ensure!(
+            mid_asof.is_none() || bar == "event",
+            "MidAsOf labels require event mode"
+        );
         Ok(Resolved {
             bar,
             large_lots: self.large_lots.or(file.large_lots).unwrap_or(50),
@@ -90,7 +110,8 @@ impl FeatureOptions {
                     .unwrap_or_else(|| ["10ms", "100ms", "1s", "10s"].map(String::from).into()),
                 bands: self.bands.or(file.bands).unwrap_or_default(),
                 evbands: self.evbands.or(file.evbands).unwrap_or_default(),
-                labels: self.labels.or(file.labels).unwrap_or_default(),
+                labels: self.labels.unwrap_or(legacy_labels),
+                mid_asof,
                 tick: self.tick.or(file.tick).unwrap_or(1.0),
                 session_policy,
                 l3: file.l3.map(|spec| *spec),
@@ -104,6 +125,30 @@ impl FeatureOptions {
 mod tests {
     use crate::{Cli, Command};
     use clap::Parser;
+
+    #[test]
+    fn native_label_profile_is_event_only_and_keeps_legacy_cli_labels() {
+        let source = include_str!("../../../config/features-forts-targets.toml");
+        let file = toml::from_str(source).unwrap();
+        let options = super::FeatureOptions {
+            labels: Some(vec!["dir:1s".into()]),
+            ..Default::default()
+        };
+        let result = options.merge(file, true, true).unwrap();
+        assert_eq!(result.spec.labels, ["dir:1s"]);
+        let mid_asof = result.spec.mid_asof.unwrap();
+        assert_eq!(mid_asof.asof_horizons, ["100ms", "1s"]);
+        assert_eq!(mid_asof.direction_dead_zone_ticks, Some(0.5));
+        let options = super::FeatureOptions {
+            bar: Some("1s".into()),
+            ..Default::default()
+        };
+        assert!(
+            options
+                .merge(toml::from_str(source).unwrap(), true, true)
+                .is_err()
+        );
+    }
     use qr_features::FeatureSessionPolicy;
 
     #[test]

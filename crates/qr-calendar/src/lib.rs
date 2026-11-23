@@ -204,6 +204,14 @@ fn choose<'a>(best: &mut Option<(&'a str, Phase)>, name: &'a str, phase: Phase) 
         *best = Some((name, phase));
     }
 }
+fn session_rank(session: &Session) -> (std::cmp::Reverse<u8>, &str) {
+    let phase = if session.unknown_time {
+        &Phase::Unknown
+    } else {
+        &session.phase
+    };
+    (std::cmp::Reverse(priority(phase)), session.session.as_str())
+}
 fn next_day_note(note: Option<&str>) -> bool {
     note.is_some_and(|s| s.contains("следующ") && s.contains("торгов"))
 }
@@ -305,6 +313,64 @@ impl Calendar {
             .clearing_boundaries
             .get(&section)
             .map_or(0, |edges| edges.partition_point(|&edge| edge <= second)))
+    }
+    /// Exclusive endpoint of the known scheduled segment containing this timestamp.
+    pub fn calculation_segment_end(
+        &self,
+        section: Section,
+        ts_ns: i64,
+    ) -> std::result::Result<Option<i64>, LookupError> {
+        let local = DateTime::<Utc>::from_timestamp_nanos(ts_ns) + chrono::Duration::hours(3);
+        let schedule = self.sessions(local.date_naive(), section)?;
+        if !schedule.trading {
+            return Ok(None);
+        }
+        let sec = local.num_seconds_from_midnight();
+        let bounds = |start: &str, end: &str, range: Option<(u32, u32)>| {
+            range.unwrap_or((clock(start).unwrap_or(0), clock(end).unwrap_or(86400)))
+        };
+        let pauses = schedule.sessions.iter().flat_map(|s| s.breaks.iter());
+        if pauses.clone().any(|p| {
+            let (a, b) = bounds(&p.start, &p.end, p.range);
+            a <= sec && sec < b
+        }) {
+            return Ok(None);
+        }
+        let session = schedule
+            .sessions
+            .iter()
+            .filter(|s| {
+                let (a, b) = bounds(&s.start, &s.end, s.range);
+                a <= sec && sec < b
+            })
+            .min_by(|a, b| session_rank(a).cmp(&session_rank(b)));
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        if matches!(
+            session.phase,
+            Phase::Clearing | Phase::Break | Phase::Unknown
+        ) {
+            return Ok(None);
+        }
+        let Some((_, mut end)) = session.range else {
+            return Ok(None);
+        };
+        for other in &schedule.sessions {
+            let (start, _) = bounds(&other.start, &other.end, other.range);
+            if start > sec && session_rank(other) <= session_rank(session) {
+                end = end.min(start);
+            }
+        }
+        for pause in pauses {
+            let (start, _) = bounds(&pause.start, &pause.end, pause.range);
+            if start > sec {
+                end = end.min(start);
+            }
+        }
+        let end =
+            (i128::from(ts_ns.div_euclid(1_000_000_000)) + i128::from(end - sec)) * 1_000_000_000;
+        Ok(i64::try_from(end).ok())
     }
     pub fn phase(&self, section: Section, ts_ns: i64) -> std::result::Result<Phase, LookupError> {
         let local = DateTime::<Utc>::from_timestamp_nanos(ts_ns) + chrono::Duration::hours(3);

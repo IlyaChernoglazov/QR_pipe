@@ -18,7 +18,7 @@ except ModuleNotFoundError:
     import tomli as tomllib
 
 DEFAULT_ROOT = Path("~/qr/store")
-KINDS = {"raw_events", "top_of_book", "lob_snapshots", "features"}
+KINDS = {"raw_events", "top_of_book", "lob_snapshots", "features", "labels"}
 FEATURE_SCHEMA = {
     "symbol": pl.String,
     "ts_ns": pl.Int64,
@@ -232,7 +232,8 @@ def load(
     """
     if kind not in KINDS:
         raise ValueError(f"unsupported dataset kind: {kind}")
-    if kind == "features" and bar != "event":
+    partitioned_by_bar = kind in {"features", "labels"}
+    if partitioned_by_bar and bar != "event":
         match = re.fullmatch(r"([0-9]+)(ms|s|m)", bar)
         if match is None:
             raise ValueError("bar must be a positive integer ms, s or m")
@@ -252,7 +253,7 @@ def load(
         raise TypeError("fields must be a sequence of column names")
     symbols = _universe(universe, universe_config)
     root = _root(root)
-    dataset = root / kind / f"bar={bar}" if kind == "features" else root / kind
+    dataset = root / kind / f"bar={bar}" if partitioned_by_bar else root / kind
     coverage = catalog(root)
     markets = [market] if market else coverage["market"].unique().sort().to_list()
     known = set(coverage.select("market", "date").iter_rows())
@@ -274,8 +275,10 @@ def load(
             warnings.warn(message, UserWarning, stacklevel=2)
     if paths:
         hive_schema = {"market": pl.String, "date": pl.Date}
+        if partitioned_by_bar:
+            hive_schema["bar"] = pl.String
         frame = (
-            _scan_features(paths, {**hive_schema, "bar": pl.String})
+            _scan_features(paths, hive_schema)
             if kind == "features"
             else pl.scan_parquet(paths, hive_partitioning=True, hive_schema=hive_schema)
         )
@@ -296,7 +299,7 @@ def load(
                 **schema,
                 "market": pl.String,
                 "date": pl.Date,
-                **({"bar": pl.String} if kind == "features" else {}),
+                **({"bar": pl.String} if partitioned_by_bar else {}),
             }
         ).lazy()
     frame = frame.filter(pl.col("date").is_between(start, end) & pl.col("symbol").is_in(symbols))

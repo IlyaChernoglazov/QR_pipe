@@ -7,6 +7,7 @@ use families::{
     ideas::{Ideas, Print as IdeasPrint},
     l3::{L3, L3Plan},
 };
+pub use labels::MidAsOfSpec;
 use qr_calendar::{Calendar, InstrumentsMap, Phase, Section};
 use qr_core::{Event, PRICE_SCALE, SpecMap, Symbols};
 use qr_lob::{Book, Depth, Options, Quote};
@@ -83,6 +84,8 @@ pub struct Config {
 pub struct Row {
     pub event: Vec<Option<f64>>,
     pub(crate) calculation_segment: usize,
+    pub(crate) packet_seq: u64,
+    pub(crate) label_segment_end: Option<i64>,
     pub symbol: String,
     pub ts_ns: i64,
     pub phase: String,
@@ -308,6 +311,7 @@ impl Accumulator {
         }
         self.packet_ts = Some(event.ts_ns);
         self.row.calculation_segment = segment;
+        self.row.packet_seq = event.seq;
         self.row.n_events += 1;
         self.packet_events += 1;
         match event.side {
@@ -640,6 +644,20 @@ struct Phases<'a> {
     warned: HashSet<(Section, i64)>,
 }
 impl Phases<'_> {
+    fn label_segment_end(&self, symbol: &str, ts: i64) -> Result<Option<i64>> {
+        let section = self
+            .config
+            .section_map
+            .section(&self.config.market, symbol)?;
+        Ok(self
+            .config
+            .calendar
+            .as_ref()
+            .context("MidAsOf labels require a calendar")?
+            .calculation_segment_end(section, ts)
+            .ok()
+            .flatten())
+    }
     fn clearing_segment(&self, symbol: &str, ts: i64) -> Result<usize> {
         let calendar = self
             .config
@@ -698,6 +716,7 @@ pub struct FeatureSpec {
     pub bands: Vec<String>,
     pub evbands: Vec<String>,
     pub labels: Vec<String>,
+    pub mid_asof: Option<MidAsOfSpec>,
     pub tick: f64,
     pub session_policy: FeatureSessionPolicy,
     pub l3: Option<L3Spec>,
@@ -736,6 +755,7 @@ pub fn run_event_spec(config: &Config, spec: &FeatureSpec, threads: usize) -> Re
             || !spec.bands.is_empty()
             || !spec.evbands.is_empty()
             || !spec.labels.is_empty()
+            || spec.mid_asof.is_some()
             || spec.l3.is_some()
             || spec.ideas.is_some(),
         "at least one window, band, label, L3 or ideas profile required"
@@ -753,6 +773,10 @@ fn run_inner(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summ
         bar_ns(&config.bar)?
     };
     let plan = Arc::new(FeaturePlan::compile(interval, spec)?);
+    ensure!(
+        !plan.mid_asof || config.calendar.is_some(),
+        "MidAsOf labels require a calendar"
+    );
     ensure!(
         plan.session_policy != FeatureSessionPolicy::ResetAtClearing
             || (interval == 0 && config.calendar.is_some()),
@@ -781,7 +805,7 @@ fn run_inner(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summ
         .join(format!("bar={}", config.bar))
         .join(format!("market={}", config.market))
         .join(format!("date={}", config.date));
-    let label_path = if spec.labels.is_empty() {
+    let label_path = if plan.labels.is_empty() {
         None
     } else {
         std::fs::create_dir_all(&label_out)?;
@@ -832,8 +856,9 @@ fn write_serial(
 ) -> Result<Summary> {
     let mut writer = output::Writer::new(path, plan)?;
     let mut engine = FeatureEngine::new(plan);
-    let mut labels = (!plan.labels.is_empty())
-        .then(|| labels::Labels::from_plan(plan.labels.clone(), config.spec_map.clone()));
+    let mut labels = (!plan.labels.is_empty()).then(|| {
+        labels::Labels::from_plan(plan.labels.clone(), config.spec_map.clone(), plan.mid_asof)
+    });
     let mut label_writer = match (&plan.label_schema, label_path) {
         (Some(schema), Some(path)) => Some(labels::LabelWriter::new(path, schema.clone())?),
         _ => None,
@@ -962,6 +987,9 @@ fn emit(
         return Ok(false);
     }
     if let Some(l) = labels {
+        if l.mid_asof {
+            row.label_segment_end = phases.label_segment_end(&row.symbol, row.ts_ns)?;
+        }
         l.push(&row);
     }
     let started = writer.measure();
