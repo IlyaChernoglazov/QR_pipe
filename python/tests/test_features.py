@@ -134,7 +134,7 @@ def test_mixed_legacy_and_l3_feature_days(tmp_path, l3_first):
         load(["SiH5"], *dates, fields=["symbol"], lazy=False, **options)
 
 
-@pytest.mark.parametrize("scenario", ["missing", "legacy-only", "main-session"])
+@pytest.mark.parametrize("scenario", ["missing", "legacy-only", "main-session", "stale-targets"])
 def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_path, monkeypatch, scenario):
     for name in ("raw_events", "reports"):
         shutil.copytree(store / name, tmp_path / name)
@@ -165,13 +165,20 @@ def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_p
     assert any(c.startswith("l3_") for c in pl.read_parquet_schema(features))
     assert any(c.startswith("ideas_") for c in pl.read_parquet_schema(features))
     labels = tmp_path / f"labels/bar=event/market=stock/date={DAY}/part-0.parquet"
-    if scenario == "legacy-only":
+    if scenario in {"legacy-only", "stale-targets"}:
         labels.parent.mkdir(parents=True)
         old_labels = pl.read_parquet(features, columns=["symbol", "ts_ns"]).reverse().with_columns(
             pl.Series("y_dir_100ms", [-1, 1], dtype=pl.Int16)
         )
+        if scenario == "stale-targets":
+            old_labels = old_labels.with_columns(
+                pl.lit(123.0).alias("y_mid_asof_ticks_100ms"),
+                pl.lit(456.0).alias("y_mid_asof_ticks_1000ms"),
+            )
+            features.unlink()
         old_labels.write_parquet(labels)
 
+    if scenario == "legacy-only":
         def deny_symlink(*args, **kwargs):
             raise PermissionError(1314, "A required privilege is not held by the client")
 
@@ -189,7 +196,17 @@ def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_p
     }
     code = compile("".join(cell["source"]), str(notebook), "exec")
     exec(code, namespace)  # noqa: S102
-    assert features.read_bytes() == before
+    if scenario == "stale-targets":
+        assert features.is_file()
+        saved = pl.read_parquet(labels)
+        for target in ("y_mid_asof_ticks_100ms", "y_mid_asof_ticks_1000ms"):
+            assert saved[target].to_list() == [None, None]
+        legacy_columns = ["symbol", "ts_ns", "y_dir_100ms"]
+        assert saved.select(legacy_columns).sort("symbol").equals(
+            old_labels.select(legacy_columns).sort("symbol")
+        )
+    else:
+        assert features.read_bytes() == before
     assert {"y_mid_asof_ticks_100ms", "y_mid_asof_ticks_1000ms"}.issubset(
         namespace["labeled"].columns
     )
