@@ -98,6 +98,50 @@ event mode; omitting the section leaves the existing schema unchanged.
   window and EMA reset on clearing with the example profile; resting
   orders and their ages survive.
 
+## Ideas projections and clocks
+
+`config/features-forts-ideas.toml` enables the ideas sections alongside L3
+on the same replay. Each section is optional and adds only `ideas_*` columns.
+Use the same command as above with the new profile.
+
+- `[ideas.depth]`: `mode = "tick_offsets"` counts the first N price steps
+  from each side's touch, including the touch. Empty steps contribute zero
+  and off-grid quotes are skipped. `"occupied_ranks"` instead counts the
+  first N occupied prices. Both modes use the same L3-backed depth view
+  and instrument tick from `--spec` (or the configured default tick).
+  Outputs are side and total cumulative size, `log1p(bid) - log1p(ask)`,
+  its absolute value, and ask-minus-bid side VWAP in ticks. Decay pressure
+  is the change in weighted bid-minus-ask lots, with weight `decay^offset`
+  up to `pressure_depth`. Its normalized imbalance divides the net by
+  weighted total size. Invalid (one-sided, locked or crossed) touches
+  produce nulls and break the pressure comparison; the next valid pressure
+  is zero.
+- `[ideas.clocks]`: event and activity EMA update once per valid closed
+  timestamp packet, trade EMA once per unique accepted print on a valid
+  close. Null inputs do not advance the associated EMA. Each mean becomes
+  available after more than its half-life in finite observations; std is
+  emitted only at the longest configured half-life on each clock.
+  Fast-minus-slow differences use the compiled source/window slots.
+  Time means weight finite packets equally in `[ts - width, ts]`;
+  raw event and trade-row counts in the same interval count every raw row,
+  including intermediate trade legs, invalid books and repeated IDs.
+  `ideas_trade_signed_ema_ratio_*` is `abs(EMA(signed qty)) / EMA(abs(signed qty))`
+  on the trade clock, distinct from band `vpin_like`.
+- `[ideas.context]`: last unique print size, known aggressor sign and VWAP;
+  packet VWAP sums only priced unique prints, dividing by priced quantity.
+  Within a logical print the first priced leg supplies its price and
+  associated size rather than counting both legs. Unknown sides remain
+  null and do not update buy/sell markers. Print ages count raw rows from
+  the last leg of the relevant print; mid up/down ages use successive
+  valid raw post-event quotes and do not compare across invalid quotes.
+  Ages are null before the first marker, and asymmetry is
+  `log1p(sell_age) - log1p(buy_age)`. Mid/VWAP differences use the last
+  priced print; when clocks are enabled, context also includes EMA
+  comparisons. TOD/week are Moscow local fractions (Monday is day zero).
+
+Ideas history follows the feature session policy. In the example it resets
+at clearing, while canonical L3 orders survive.
+
 ## Event-mode parallelism and profiling
 
 `qr features ... --bar event --threads 8` selects the worker count; the default

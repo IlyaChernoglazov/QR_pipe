@@ -323,6 +323,149 @@ fn forts_l3_parquet_golden_and_prefix_invariance() {
 }
 
 #[test]
+fn ideas_projection_clocks_and_context_golden() {
+    let day = chrono::NaiveDate::from_ymd_opt(2025, 11, 5).unwrap();
+    let t = qr_typea::time_ns(day, "100000000000").unwrap();
+    let ms = 1_000_000;
+    let mut raw = vec![
+        event(t, 1, 'B', 1, 100, 10, None),
+        event(t, 2, 'S', 1, 104, 10, None),
+        event(t, 3, 'B', 1, 97, 8, None),
+        event(t, 4, 'S', 1, 106, 4, None),
+        event(t + 10 * ms, 5, 'B', 1, 98, 4, None),
+        event(t + 10 * ms, 90, 'B', 0, 0, 1, None),
+        event(t + 11 * ms, 2, 'S', 0, 104, 10, None),
+        event(t + 12 * ms, 4, 'S', 0, 106, 4, None),
+        event(t + 13 * ms, 6, 'S', 1, 103, 10, None),
+        event(t + 14 * ms, 7, 'S', 1, 102, 10, None),
+        event(t + 15 * ms, 91, 'B', 2, 0, 2, Some(10)),
+        event(t + 15 * ms, 7, 'S', 2, 102, 2, Some(10)),
+        event(t + 15 * ms, 92, 'S', 2, 0, 7, Some(11)),
+        event(t + 16 * ms, 93, 'S', 2, 0, 1, Some(12)),
+        event(t + 16 * ms, 1, 'B', 2, 100, 1, Some(12)),
+        event(t + 17 * ms, 91, 'B', 2, 0, 1, Some(10)),
+        event(t + 18 * ms, 94, 'S', 0, 0, 1, None),
+    ];
+    raw[10].trade_price = None;
+    raw[12].trade_price = None;
+    raw[13].trade_price = Some(100 * P);
+    raw[14].trade_price = Some(100 * P);
+    for (i, e) in raw.iter_mut().enumerate() {
+        e.seq = i as u64 + 1;
+    }
+    let replay = |mode, n| {
+        let spec = FeatureSpec {
+            ideas: Some(IdeasSpec {
+                depth: Some(IdeasDepthSpec {
+                    mode,
+                    depths: vec![2, 4],
+                    pressure_depth: 4,
+                    decay: 0.5,
+                }),
+                clocks: Some(IdeasClockSpec {
+                    event_ema_half_lives: vec![1, 2],
+                    trade_ema_half_lives: vec![1],
+                    activity_ema_half_lives: vec![1],
+                    time_windows: vec!["5ms".into(), "10ms".into()],
+                }),
+                context: Some(IdeasContextSpec::default()),
+            }),
+            ..FeatureSpec::default()
+        };
+        let plan = Arc::new(FeaturePlan::compile(0, &spec).unwrap());
+        let mut engine = FeatureEngine::new(&plan);
+        let ideas = Ideas::new(plan.ideas.as_ref().unwrap(), 1.0).unwrap();
+        let mut a = Accumulator::create("SiZ5", 0, 50, None, Some(ideas)).unwrap();
+        let mut rows = Vec::new();
+        for e in &raw[..n] {
+            apply(&mut a, e.clone(), &mut rows);
+        }
+        rows.push(a.finish().unwrap().unwrap());
+        for row in &mut rows {
+            engine.update(row);
+        }
+        (plan, rows)
+    };
+    let (plan, rows) = replay(DepthMode::TickOffsets, raw.len());
+    let (_, prefix) = replay(DepthMode::TickOffsets, 13);
+    for (full, prefix) in rows.iter().zip(prefix) {
+        assert_eq!(full.ts_ns, prefix.ts_ns);
+        assert_eq!(full.event, prefix.event);
+    }
+    let index = |name: &str| {
+        plan.schema.index_of(&format!("ideas_{name}")).unwrap()
+            - (plan.schema.fields().len() - plan.extra_columns)
+    };
+    let value = |name, i: usize| rows[i].event[index(name)];
+    let (_, occupied) = replay(DepthMode::OccupiedRanks, 4);
+    assert_eq!(occupied[0].event[index("cum_qty_2")], Some(32.0));
+    assert_eq!(value("cum_qty_2", 0), Some(20.0));
+    assert_eq!(value("cum_qty_4", 0), Some(32.0));
+    let direct = |bids: &[(i32, f64)], asks: &[(i32, f64)]| {
+        let sum = |qs: &[(i32, f64)]| qs.iter().map(|&(i, q)| 0.5_f64.powi(i) * q).sum::<f64>();
+        sum(bids) - sum(asks)
+    };
+    let old = direct(&[(0, 10.0), (3, 8.0)], &[(0, 10.0), (2, 4.0)]);
+    let new = direct(&[(0, 10.0), (2, 4.0), (3, 8.0)], &[(0, 10.0), (2, 4.0)]);
+    for (name, i, expected) in [
+        (
+            "side_vwap_diff_ticks_4",
+            0,
+            Some((1040.0 + 424.0) / 14.0 - (1000.0 + 776.0) / 18.0),
+        ),
+        ("decay_pressure", 1, Some(new - old)),
+        ("decay_pressure", 3, None),
+        ("decay_pressure", 4, Some(0.0)),
+        ("activity_decay_pressure_ema_1", 1, Some(0.5)),
+        ("event_mid_ticks_ema_1", 0, None),
+        ("event_mid_ticks_ema_1", 1, Some(102.0)),
+        ("event_mid_ticks_ema_2", 1, None),
+        ("raw_events_10ms", 1, Some(6.0)),
+        ("raw_events_5ms", 1, Some(2.0)),
+        ("time_decay_pressure_mean_10ms", 1, Some(0.5)),
+        ("time_decay_pressure_mean_diff_5ms_10ms", 1, Some(0.5)),
+        ("mid_up_age_events", 2, Some(0.0)),
+        ("mid_up_age_events", 4, Some(2.0)),
+        ("mid_down_age_events", 4, None),
+        ("mid_down_age_ms", 5, Some(0.0)),
+        ("last_print_qty", 6, Some(7.0)),
+        ("last_print_sign", 6, None),
+        ("last_print_vwap", 6, None),
+        ("priced_packet_print_vwap", 6, Some(102.0)),
+        ("mid_minus_last_vwap_ticks", 6, Some(-1.0)),
+        ("trade_qty_ema_1", 6, Some(4.5)),
+        ("trade_signed_qty_ema_1", 6, None),
+        ("trade_signed_ema_ratio_1", 6, None),
+        ("trade_signed_ema_ratio_1", 7, Some(1.0 / 3.0)),
+        ("raw_trade_rows_10ms", 8, Some(6.0)),
+        ("print_age_events", 8, Some(1.0)),
+        ("buy_age_events", 7, Some(3.0)),
+        ("sell_age_ms", 8, Some(1.0)),
+        ("print_age_asymmetry_events", 7, Some(-4.0_f64.ln())),
+        ("tod", 0, Some(10.0 / 24.0)),
+        ("week", 0, Some((2.0 + 10.0 / 24.0) / 7.0)),
+    ] {
+        match (value(name, i), expected) {
+            (Some(actual), Some(expected)) => assert!(
+                (actual - expected).abs() < 1e-10,
+                "{name}[{i}]: {actual} != {expected}"
+            ),
+            (actual, expected) => assert_eq!(actual, expected, "{name}[{i}]"),
+        }
+    }
+    let half = 1.0 - 2.0_f64.powf(-0.5);
+    assert_eq!(value("event_mid_ticks_ema_2", 2), Some(102.0 + half));
+    assert_eq!(
+        value("event_mid_ticks_ema_2", 3),
+        value("event_mid_ticks_ema_2", 2)
+    );
+    assert!(
+        (value("event_mid_ticks_std_2", 2).unwrap() - (half * (1.0 - half)).sqrt()).abs() < 1e-10
+    );
+    assert!((value("event_ema_mid_ticks_diff_1_2", 2).unwrap() - (0.5 - half)).abs() < 1e-10);
+}
+
+#[test]
 fn forts_event_parquet_packet_and_clearing_baseline() {
     use arrow_array::{
         Array, Float64Array, Int64Array, StringArray, TimestampNanosecondArray, UInt64Array,

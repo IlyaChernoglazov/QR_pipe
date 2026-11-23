@@ -1,0 +1,18 @@
+bar = "event"
+session_policy = "reset_at_clearing"
+
+[l3]
+
+[ideas.depth]
+mode = "tick_offsets"
+depths = [1, 4, 8]
+pressure_depth = 20
+decay = 0.8
+
+[ideas.clocks]
+event_ema_half_lives = [64, 256]
+trade_ema_half_lives = [8]
+activity_ema_half_lives = [64]
+time_windows = ["500ms", "2s"]
+
+[ideas.context]

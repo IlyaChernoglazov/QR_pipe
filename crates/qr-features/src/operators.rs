@@ -32,19 +32,38 @@ impl Ema {
             }
             self.count = self.count.saturating_add(1);
         }
+        self.value()
+    }
+
+    pub(crate) fn value(&self) -> Option<(f64, f64)> {
         (self.count > self.half_life).then(|| (self.mean, self.variance.max(0.0).sqrt()))
     }
 }
 
-#[derive(Default)]
-pub(crate) struct LastMarker(Option<i64>);
+pub(crate) struct LastMarker<T = i64>(Option<T>);
+
+impl<T> Default for LastMarker<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Copy> LastMarker<T> {
+    pub(crate) fn set(&mut self, value: T) {
+        self.0 = Some(value);
+    }
+
+    pub(crate) fn get(&self) -> Option<T> {
+        self.0
+    }
+}
 
 impl LastMarker {
     pub(crate) fn elapsed(&mut self, timestamp: i64, mark: bool) -> Option<f64> {
         if mark {
-            self.0 = Some(timestamp);
+            self.set(timestamp);
         }
-        self.0
+        self.get()
             .map(|last| (i128::from(timestamp) - i128::from(last)) as f64)
     }
 }
@@ -55,6 +74,10 @@ pub(crate) struct TimeWindow(pub(crate) i64);
 impl TimeWindow {
     pub(crate) fn expired(self, now: i64, then: i64) -> bool {
         i128::from(now) - i128::from(then) >= i128::from(self.0)
+    }
+
+    pub(crate) fn expired_closed(self, now: i64, then: i64) -> bool {
+        i128::from(now) - i128::from(then) > i128::from(self.0)
     }
 }
 
