@@ -1,3 +1,4 @@
+import json
 import re
 import subprocess
 
@@ -6,6 +7,7 @@ import pytest
 from conftest import REPO
 
 from qr_pipe import MissingDataError, add_forward_returns, load
+from qr_pipe.research import FEATURE_SCHEMA
 
 DAY = "2022-11-02"
 
@@ -75,6 +77,59 @@ def test_features_load_and_pruning(features, monkeypatch):
     assert add_forward_returns(lf).collect().select(
         pl.col("^forward_return_.*$").is_null().all()
     ).row(0) == (True, True, True)
+
+
+@pytest.mark.parametrize("l3_first", [False, True])
+def test_mixed_legacy_and_l3_feature_days(tmp_path, l3_first):
+    dates = ["2025-01-09", "2025-01-10"]
+    cases = [
+        {"trade_count_10ms": 4.0},
+        {
+            "l3_bid_queue_count_1": 2.0,
+            "trade_count_100ms": 5.0,
+            "vpin_like@c_100ms": 0.5,
+            "ideas_tod": 0.25,
+        },
+    ]
+    if l3_first:
+        cases.reverse()
+    for i, (day, extras) in enumerate(zip(dates, cases)):
+        part = f"market=futures/date={day}"
+        report = tmp_path / "reports" / part / "report.json"
+        report.parent.mkdir(parents=True)
+        report.write_text(
+            json.dumps(
+                {"market": "futures", "date": day, "rows": 1, "symbols": ["SiH5"], "anomalies": {}}
+            )
+        )
+        path = tmp_path / "features/bar=event" / part / "part-0.parquet"
+        path.parent.mkdir(parents=True)
+        base = dict.fromkeys(FEATURE_SCHEMA)
+        base.update(symbol="SiH5", ts_ns=i + 1, mid=100.0 + i)
+        pl.DataFrame(
+            [{**base, **extras}],
+            schema={**FEATURE_SCHEMA, **dict.fromkeys(extras, pl.Float64)},
+        ).write_parquet(path)
+
+    options = {"root": tmp_path, "market": "futures", "kind": "features", "bar": "event"}
+    columns = [
+        "mid",
+        "l3_bid_queue_count_1",
+        "trade_count_10ms",
+        "trade_count_100ms",
+        "vpin_like@c_100ms",
+        "ideas_tod",
+    ]
+    data = load(["SiH5"], *dates, fields=columns, lazy=False, **options)
+    assert data.columns == columns
+    assert data["mid"].to_list() == [100.0, 101.0]
+    for name in columns[1:]:
+        assert data.schema[name] == pl.Float64
+        assert data[name].to_list() == [extras.get(name) for extras in cases]
+
+    pl.read_parquet(path).drop("mid").write_parquet(path)
+    with pytest.raises(pl.exceptions.ColumnNotFoundError, match="mid"):
+        load(["SiH5"], *dates, fields=["symbol"], lazy=False, **options)
 
 
 def test_features_missing_and_bad_bar(features):

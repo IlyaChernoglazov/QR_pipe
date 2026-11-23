@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
+pub use families::l3::L3Spec;
 use families::{
     FeatureEngine,
     book::{ofi, write_depth},
+    l3::{L3, L3Plan},
 };
 use qr_calendar::{Calendar, InstrumentsMap, Phase, Section};
 use qr_core::{Event, PRICE_SCALE, SpecMap, Symbols};
@@ -177,6 +179,7 @@ pub fn trade_aggressor(rows: &[(u64, char, bool)]) -> Option<char> {
 }
 struct Accumulator {
     book: Book,
+    l3: Option<L3>,
     interval: i64,
     large_lots: i64,
     packet_ts: Option<i64>,
@@ -200,19 +203,25 @@ impl Accumulator {
     #[cfg(test)]
     fn new(symbol: &str, interval: i64, large_lots: i64) -> Result<Self> {
         ensure!(interval > 0, "bar must be positive");
-        Self::create(symbol, interval, large_lots)
+        Self::create(symbol, interval, large_lots, None)
     }
     #[cfg(test)]
     fn new_event(symbol: &str, large_lots: i64) -> Result<Self> {
-        Self::create(symbol, 0, large_lots)
+        Self::create(symbol, 0, large_lots, None)
     }
-    fn create(symbol: &str, interval: i64, large_lots: i64) -> Result<Self> {
+    fn create(
+        symbol: &str,
+        interval: i64,
+        large_lots: i64,
+        l3: Option<&Arc<L3Plan>>,
+    ) -> Result<Self> {
         Ok(Self {
             book: Book::new(Options {
                 levels: 5,
                 snapshot_ns: i64::MAX,
                 reference_ts_ns: None,
             })?,
+            l3: l3.map(L3::new),
             interval,
             large_lots,
             packet_ts: None,
@@ -278,6 +287,9 @@ impl Accumulator {
                     self.last_trade_ev_ts = None;
                     self.last_bq = None;
                     self.last_aq = None;
+                    if let Some(l3) = &mut self.l3 {
+                        l3.reset();
+                    }
                 }
             }
         }
@@ -384,7 +396,10 @@ impl Accumulator {
                 self.rules.missing_trade_id_rows += 1;
             }
         }
-        self.book.apply_in_phase(event, phase)?;
+        let applied = self.book.apply_in_phase(event, phase)?;
+        if let (Some(l3), Some(mutation)) = (&mut self.l3, applied.mutation) {
+            l3.observe(event.ts_ns, event.side, mutation);
+        }
         let bq = self.book.best_bid().map(|q| q.qty);
         let aq = self.book.best_ask().map(|q| q.qty);
         if let (Some(o), Some(n)) = (self.last_bq, bq) {
@@ -469,6 +484,9 @@ impl Accumulator {
         let depth = self.book.depth(5);
         if self.interval == 0 {
             write_depth(&mut self.row, &depth);
+        }
+        if let Some(l3) = &mut self.l3 {
+            l3.close_packet(&mut self.row, &self.book, &depth);
         }
         add(&mut self.row.ofi, ofi(&self.previous, &depth, 1)?)?;
         add(&mut self.row.ofi_l5, ofi(&self.previous, &depth, 5)?)?;
@@ -649,6 +667,7 @@ pub struct FeatureSpec {
     pub labels: Vec<String>,
     pub tick: f64,
     pub session_policy: FeatureSessionPolicy,
+    pub l3: Option<L3Spec>,
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -682,8 +701,9 @@ pub fn run_event_spec(config: &Config, spec: &FeatureSpec, threads: usize) -> Re
         !spec.windows.is_empty()
             || !spec.bands.is_empty()
             || !spec.evbands.is_empty()
-            || !spec.labels.is_empty(),
-        "at least one window, band or label required"
+            || !spec.labels.is_empty()
+            || spec.l3.is_some(),
+        "at least one window, band, label or L3 profile required"
     );
     run_inner(config, spec, threads)
 }
@@ -821,6 +841,7 @@ fn write_serial(
                 name,
                 plan.interval,
                 config.large_order_lots,
+                plan.l3.as_ref(),
             )?);
         }
         let phase = phases.phase(name, event.ts_ns)?;

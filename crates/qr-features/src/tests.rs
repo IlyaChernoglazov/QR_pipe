@@ -125,6 +125,204 @@ fn clearing_resets_ofi_history_without_readding_resting_depth() {
 }
 
 #[test]
+fn forts_l3_parquet_golden_and_prefix_invariance() {
+    use arrow_array::{Array, Float64Array, RecordBatch, StringArray, UInt64Array};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let date = chrono::NaiveDate::from_ymd_opt(2025, 11, 5).unwrap();
+    let t = qr_typea::time_ns(date, "100000000000").unwrap();
+    let ms = 1_000_000;
+    let specimen = [
+        event(t, 1, 'B', 1, 100, 10, None),
+        event(t, 2, 'S', 1, 102, 20, None),
+        event(t + 10 * ms, 3, 'B', 1, 100, 6, None),
+        event(t + 10 * ms, 9, 'B', 1, 99, 3, None),
+        event(t + 20 * ms, 1, 'B', 2, 100, 4, Some(1)),
+        event(t + 20 * ms, 9, 'B', 0, 99, 3, None),
+        event(t + 20 * ms + 1, 3, 'S', 0, 102, 1, None),
+        event(t + 24 * ms, 1, 'B', 2, 100, 8, Some(2)),
+        event(t + 40 * ms, 4, 'B', 1, 100, 9, None),
+        event(t + 50 * ms, 5, 'B', 1, 0, 9, None),
+        event(t + 50 * ms, 5, 'B', 2, 0, 7, Some(7)),
+        event(t + 50 * ms, 2, 'S', 2, 102, 7, Some(7)),
+        event(t + 60 * ms, 5, 'B', 2, 0, 2, Some(7)),
+        event(t + 70 * ms, 4, 'B', 1, 101, 5, None),
+        event(t + 2_000 * ms, 4, 'B', 0, 101, 1, None),
+    ];
+    let calendar = Arc::new(
+        Calendar::from_reader(
+            br#"{"meta":{},"days":{"2025-11-05":{"weekday":"Wed","day_type":"workday","sections":{
+        "futures":{"trading":true,"sessions":[
+        {"session":"main","start":"10:00:00","end":"10:00:01"},
+        {"session":"clearing","start":"10:00:01","end":"10:00:02"},
+        {"session":"evening","start":"10:00:02","end":"11:00:00"}]}}}}}"#
+                .as_slice(),
+        )
+        .unwrap(),
+    );
+    let spec = FeatureSpec {
+        session_policy: FeatureSessionPolicy::ResetAtClearing,
+        l3: Some(L3Spec {
+            queue_depths: vec![2],
+            flow_windows: vec!["10ms".into()],
+            packet_ema_half_lives: vec![1],
+            ..L3Spec::default()
+        }),
+        ..FeatureSpec::default()
+    };
+    let replay = |initial_events: usize, threads| -> (Vec<u8>, RecordBatch) {
+        let root = tempfile::tempdir().unwrap();
+        let mut symbols = Symbols::default();
+        let si = symbols.intern("SiZ5").unwrap();
+        let ri = symbols.intern("RIH6").unwrap();
+        let mut sorter = qr_store::Sorter::new(root.path()).unwrap();
+        let mut validator = qr_validate::Validator::new(false, "futures", "2025-11-05");
+        for (i, (mut e, symbol)) in specimen[..initial_events]
+            .iter()
+            .cloned()
+            .map(|e| (e, si))
+            .chain([(event(t, 1, 'B', 1, 100, 1, None), ri)])
+            .enumerate()
+        {
+            e.symbol = symbol;
+            e.seq = i as u64 + 1;
+            e.line = e.seq;
+            validator.observe(&mut e, &symbols);
+            sorter.push(e, &symbols).unwrap();
+        }
+        validator.finish();
+        sorter
+            .write_day(root.path(), "futures", "2025-11-05", &symbols, &validator)
+            .unwrap();
+        let summary = run_event_spec(
+            &Config {
+                store: root.path().into(),
+                market: "futures".into(),
+                date,
+                bar: "event".into(),
+                symbols: None,
+                calendar: Some(Arc::clone(&calendar)),
+                section_map: Arc::new(InstrumentsMap::builtin()),
+                large_order_lots: 50,
+                main_session: false,
+                spec_map: Arc::new(SpecMap::uniform(1.0)),
+            },
+            &spec,
+            threads,
+        )
+        .unwrap();
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&summary.path).unwrap())
+                .unwrap();
+        assert_eq!(builder.metadata().num_row_groups(), 2);
+        let mut batches = builder.with_row_groups(vec![1]).build().unwrap();
+        let si = batches.next().unwrap().unwrap();
+        assert!(batches.next().is_none());
+        (std::fs::read(summary.path).unwrap(), si)
+    };
+    let (bytes, full) = replay(specimen.len(), 1);
+    let (parallel, _) = replay(specimen.len(), 2);
+    assert_eq!(bytes, parallel);
+    let (_, prefix) = replay(7, 1);
+    assert_eq!(full.num_rows(), 10);
+    assert_eq!(prefix.num_rows(), 4);
+    assert_eq!(
+        full.column_by_name("symbol")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        "SiZ5"
+    );
+    for (f, (full, prefix)) in full
+        .schema()
+        .fields()
+        .iter()
+        .zip(full.columns().iter().zip(prefix.columns()))
+    {
+        assert_eq!(
+            &full.slice(0, prefix.len()),
+            prefix,
+            "prefix of {}",
+            f.name()
+        );
+    }
+    let value = |name: &str, i| {
+        let col = full
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        (!col.is_null(i)).then(|| col.value(i))
+    };
+    for (name, row, expected) in [
+        ("l3_bid_queue_count_2", 1, Some(1.0)),
+        ("l3_bid_queue_count_2", 2, None),
+        ("l3_bid_away_add_qty", 1, Some(3.0)),
+        ("l3_bid_improving_add_qty", 0, Some(10.0)),
+        ("l3_bid_touch_add_qty", 1, Some(6.0)),
+        ("l3_bid_improving_add_qty_10ms", 1, Some(0.0)),
+        ("l3_bid_touch_add_qty_ema_1", 0, None),
+        ("l3_bid_touch_add_qty_ema_1", 1, Some(3.0)),
+        ("l3_bid_queue_count_1", 2, Some(2.0)),
+        ("l3_bid_queue_mean_size_1", 2, Some(6.0)),
+        ("l3_bid_queue_hhi_1", 2, Some(0.5)),
+        ("l3_bid_queue_head_age_ns_1", 2, Some((20 * ms) as f64)),
+        ("l3_bid_queue_weighted_age_ns_1", 2, Some((15 * ms) as f64)),
+        ("l3_bid_touch_fill_qty", 2, Some(4.0)),
+        ("l3_bid_visible_fill_qty", 2, Some(4.0)),
+        ("l3_bid_cancel_fleeting_share", 1, None),
+        ("l3_bid_away_cancel_qty", 2, Some(3.0)),
+        ("l3_bid_cancel_fleeting_share", 2, Some(1.0)),
+        ("l3_bid_touch_cancel_qty", 3, Some(6.0)),
+        ("l3_ask_touch_cancel_qty", 3, Some(0.0)),
+        (
+            "l3_bid_cancel_lifetime_mean_ns",
+            3,
+            Some((10 * ms + 1) as f64),
+        ),
+        ("l3_bid_cancel_fleeting_share", 3, Some(0.0)),
+        ("l3_bid_touch_cancel_fill_ratio", 3, None),
+        ("l3_bid_touch_fill_qty", 4, Some(6.0)),
+        ("l3_bid_touch_cancel_fill_ratio_10ms", 4, Some(0.6)),
+        ("l3_bid_excess_fill_qty", 4, Some(2.0)),
+        ("l3_bid_queue_count_1", 4, None),
+        ("l3_ofi_fill", 4, Some(-6.0)),
+        ("mid", 4, None),
+        ("mid", 5, Some(101.0)),
+        ("l3_bid_market_fill_qty", 6, Some(7.0)),
+        ("l3_ask_visible_fill_qty", 6, Some(7.0)),
+        ("l3_ofi", 6, Some(7.0)),
+        ("l3_bid_market_fill_qty", 7, Some(0.0)),
+        ("l3_bid_excess_fill_qty", 7, Some(2.0)),
+        ("l3_bid_touch_replace_out_qty", 8, Some(9.0)),
+        ("l3_bid_improving_replace_in_qty", 8, Some(5.0)),
+        ("l3_ofi", 8, Some(-4.0)),
+        ("l3_bid_touch_cancel_qty", 9, Some(5.0)),
+        ("l3_ofi_ema_1", 9, None),
+        ("l3_ask_queue_head_age_ns_1", 9, Some((2_000 * ms) as f64)),
+    ] {
+        assert_eq!(value(name, row), expected, "{name} at row {row}");
+    }
+    let n_trades = full
+        .column_by_name("n_trades")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    assert_eq!(&n_trades.values()[6..8], &[1, 0]);
+    let n_mid_changes = full
+        .column_by_name("n_mid_changes")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    assert_eq!(n_mid_changes.value(5), 0);
+}
+
+#[test]
 fn forts_event_parquet_packet_and_clearing_baseline() {
     use arrow_array::{
         Array, Float64Array, Int64Array, StringArray, TimestampNanosecondArray, UInt64Array,

@@ -6,6 +6,8 @@ import warnings
 from collections.abc import Sequence
 from datetime import date, timedelta
 from importlib.resources import files
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 
 import polars as pl
@@ -66,6 +68,12 @@ FEATURE_SCHEMA = {
         pl.UInt64,
     ),
 }
+OPTIONAL_FEATURE = re.compile(
+    r"(?:l3_|ideas_).+"
+    r"|(?:ofi_sum|signed_volume|trade_count|add_count|cancel_count|realized_var|mid_change)"
+    r"_[0-9]+(?:ms|s|m)"
+    r"|\w+@(?:c_[0-9]+ms(?:_[0-9]+ms)?|u_e[0-9]+v[0-9]+(?:_e[0-9]+v[0-9]+)?)"
+)
 CATALOG_SCHEMA = {
     "market": pl.String,
     "date": pl.Date,
@@ -169,6 +177,36 @@ def _universe(universe: str | Sequence[str], config: str | Path | None) -> list[
     return list(dict.fromkeys(universe))
 
 
+def _scan_features(paths: Sequence[Path], hive_schema: dict) -> pl.LazyFrame:
+    schemas = [(path, tuple(pl.read_parquet_schema(path).items())) for path in paths]
+    union = {}
+    for _, schema in schemas:
+        for name, dtype in schema:
+            union.setdefault(name, dtype)
+    required = FEATURE_SCHEMA.keys() | {name for name in union if not OPTIONAL_FEATURE.fullmatch(name)}
+    scans = []
+    for schema, group in groupby(schemas, key=itemgetter(1)):
+        group_paths = [path for path, _ in group]
+        present = dict(schema)
+        missing = sorted(required - present.keys())
+        if missing:
+            raise pl.exceptions.ColumnNotFoundError(
+                f"missing required feature columns in {group_paths[0]}: {', '.join(missing)}"
+            )
+        scan = pl.scan_parquet(group_paths, hive_partitioning=True, hive_schema=hive_schema)
+        if present.keys() != union.keys():
+            scan = scan.with_columns(
+                pl.lit(None, dtype=dtype).alias(name)
+                for name, dtype in union.items()
+                if name not in present
+            )
+        scans.append(scan)
+    if len(scans) == 1:
+        return scans[0]
+    columns = [*union, *hive_schema]
+    return pl.concat([scan.select(columns) for scan in scans], how="vertical")
+
+
 def load(
     universe: str | Sequence[str],
     start: str | date,
@@ -189,6 +227,8 @@ def load(
     ts_ns is normalized to integer epoch nanoseconds; ts is an additional Moscow
     datetime when fields is None (request it explicitly otherwise). raw_int controls
     all price columns, including raw price/trade_price and snapshot *_px_N.
+    Optional profile columns absent from some feature files are filled with
+    typed nulls; missing base columns still raise.
     """
     if kind not in KINDS:
         raise ValueError(f"unsupported dataset kind: {kind}")
@@ -233,14 +273,11 @@ def load(
         if missing_policy == "warn":
             warnings.warn(message, UserWarning, stacklevel=2)
     if paths:
-        frame = pl.scan_parquet(
-            paths,
-            hive_partitioning=True,
-            hive_schema={
-                "market": pl.String,
-                "date": pl.Date,
-                **({"bar": pl.String} if kind == "features" else {}),
-            },
+        hive_schema = {"market": pl.String, "date": pl.Date}
+        frame = (
+            _scan_features(paths, {**hive_schema, "bar": pl.String})
+            if kind == "features"
+            else pl.scan_parquet(paths, hive_partitioning=True, hive_schema=hive_schema)
         )
     else:
         example = next(dataset.glob("market=*/date=*/*.parquet"), None)
