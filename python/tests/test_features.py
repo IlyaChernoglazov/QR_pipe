@@ -205,6 +205,35 @@ def test_native_labels_load_and_join_by_packet(tmp_path):
     assert joined.sort("ts_ns")[label].to_list() == [0.5, None]
 
 
+@pytest.mark.parametrize("direction_day", [0, 1])
+def test_load_mixed_native_direction_labels(tmp_path, direction_day):
+    days = ("2022-11-02", "2022-11-03")
+    direction = "y_mid_asof_dir_100ms"
+    target = "y_mid_asof_ticks_100ms"
+    for i, day in enumerate(days):
+        partition = f"market=futures/date={day}"
+        report = tmp_path / "reports" / partition / "report.json"
+        report.parent.mkdir(parents=True)
+        report.write_text(json.dumps({
+            "market": "futures", "date": day, "rows": 1, "symbols": ["SiH5"], "anomalies": {},
+        }))
+        path = tmp_path / "labels/bar=event" / partition / "part-0.parquet"
+        path.parent.mkdir(parents=True)
+        row = pl.DataFrame({"symbol": ["SiH5"], "ts_ns": [i], target: [0.5]})
+        if i == direction_day:
+            row = row.with_columns(pl.lit(0, dtype=pl.Int16).alias(direction))
+        row.write_parquet(path)
+
+    opts = {"market": "futures", "root": tmp_path, "bar": "event", "kind": "labels"}
+    labels = load(["SiH5"], *days, **opts).collect().sort("ts_ns")
+    assert labels.schema[direction] == pl.Int16
+    assert labels[direction].to_list() == ([0, None] if direction_day == 0 else [None, 0])
+    assert labels[target].to_list() == [0.5, 0.5]
+    row.drop(target).write_parquet(path)
+    with pytest.raises(pl.exceptions.ColumnNotFoundError, match=f"missing required label columns .*{target}"):
+        load(["SiH5"], *days, fields=["symbol"], **opts)
+
+
 def test_features_missing_and_bad_bar(features):
     with pytest.raises(MissingDataError):
         load(["MVID"], DAY, DAY, root=features, market="stock", kind="features", bar="100ms")

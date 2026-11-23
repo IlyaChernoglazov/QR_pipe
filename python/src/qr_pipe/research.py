@@ -74,6 +74,8 @@ OPTIONAL_FEATURE = re.compile(
     r"_[0-9]+(?:ms|s|m)"
     r"|\w+@(?:c_[0-9]+ms(?:_[0-9]+ms)?|u_e[0-9]+v[0-9]+(?:_e[0-9]+v[0-9]+)?)"
 )
+LABEL_SCHEMA = {"symbol": pl.String, "ts_ns": pl.Int64}
+OPTIONAL_LABEL = re.compile(r"y_mid_asof_dir_[0-9]+ms")
 CATALOG_SCHEMA = {
     "market": pl.String,
     "date": pl.Date,
@@ -177,13 +179,16 @@ def _universe(universe: str | Sequence[str], config: str | Path | None) -> list[
     return list(dict.fromkeys(universe))
 
 
-def _scan_features(paths: Sequence[Path], hive_schema: dict) -> pl.LazyFrame:
+def _scan_profile_partitions(paths: Sequence[Path], hive_schema: dict, kind: str) -> pl.LazyFrame:
+    base, optional = (
+        (FEATURE_SCHEMA, OPTIONAL_FEATURE) if kind == "features" else (LABEL_SCHEMA, OPTIONAL_LABEL)
+    )
     schemas = [(path, tuple(pl.read_parquet_schema(path).items())) for path in paths]
     union = {}
     for _, schema in schemas:
         for name, dtype in schema:
             union.setdefault(name, dtype)
-    required = FEATURE_SCHEMA.keys() | {name for name in union if not OPTIONAL_FEATURE.fullmatch(name)}
+    required = base.keys() | {name for name in union if not optional.fullmatch(name)}
     scans = []
     for schema, group in groupby(schemas, key=itemgetter(1)):
         group_paths = [path for path, _ in group]
@@ -191,7 +196,8 @@ def _scan_features(paths: Sequence[Path], hive_schema: dict) -> pl.LazyFrame:
         missing = sorted(required - present.keys())
         if missing:
             raise pl.exceptions.ColumnNotFoundError(
-                f"missing required feature columns in {group_paths[0]}: {', '.join(missing)}"
+                f"missing required {kind.removesuffix('s')} columns in {group_paths[0]}: "
+                f"{', '.join(missing)}"
             )
         scan = pl.scan_parquet(group_paths, hive_partitioning=True, hive_schema=hive_schema)
         if present.keys() != union.keys():
@@ -227,8 +233,8 @@ def load(
     ts_ns is normalized to integer epoch nanoseconds; ts is an additional Moscow
     datetime when fields is None (request it explicitly otherwise). raw_int controls
     all price columns, including raw price/trade_price and snapshot *_px_N.
-    Optional profile columns absent from some feature files are filled with
-    typed nulls; missing base columns still raise.
+    Optional profile feature columns and native direction labels absent from some
+    files are filled with typed nulls; missing required columns still raise.
     """
     if kind not in KINDS:
         raise ValueError(f"unsupported dataset kind: {kind}")
@@ -278,8 +284,8 @@ def load(
         if partitioned_by_bar:
             hive_schema["bar"] = pl.String
         frame = (
-            _scan_features(paths, hive_schema)
-            if kind == "features"
+            _scan_profile_partitions(paths, hive_schema, kind)
+            if partitioned_by_bar
             else pl.scan_parquet(paths, hive_partitioning=True, hive_schema=hive_schema)
         )
     else:
@@ -289,10 +295,7 @@ def load(
             if example
             else FEATURE_SCHEMA
             if kind == "features"
-            else {
-                "symbol": pl.String,
-                "ts_ns": pl.Int64,
-            }
+            else LABEL_SCHEMA
         )
         frame = pl.DataFrame(
             schema={
