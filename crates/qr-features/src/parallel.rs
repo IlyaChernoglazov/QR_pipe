@@ -18,7 +18,7 @@ pub(super) fn write(
     config: &Config,
     files: &[PathBuf],
     path: &Path,
-    spec: &FeatureSpec,
+    plan: &Arc<FeaturePlan>,
     threads: usize,
 ) -> Result<Option<Summary>> {
     let mut jobs = BTreeMap::<String, i64>::new();
@@ -67,14 +67,13 @@ pub(super) fn write(
                         break;
                     };
                     let part = path.with_file_name(format!("symbol-{i}.parquet"));
-                    let label_part = (!spec.labels.is_empty())
+                    let label_part = (!plan.labels.is_empty())
                         .then(|| path.with_file_name(format!("labels-{i}.parquet")));
                     let summary = write_serial(
                         config,
                         files,
                         &part,
-                        0,
-                        spec,
+                        plan,
                         label_part.as_deref(),
                         Some(symbol),
                     )?;

@@ -15,7 +15,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod feature_profile;
 mod sync;
+
+use feature_profile::FeatureOptions;
 
 #[derive(Parser)]
 #[command(name = "qr", version, about = "MOEX Type A research ingestion")]
@@ -80,22 +83,10 @@ enum Command {
         market: Market,
         #[arg(long)]
         date: NaiveDate,
-        #[arg(long, default_value = "1s")]
-        bar: String,
-        #[arg(long, value_delimiter = ',', default_value = "10ms,100ms,1s,10s")]
-        windows: Vec<String>,
-        #[arg(long, value_delimiter = ',')]
-        bands: Vec<String>,
-        #[arg(long, value_delimiter = ',')]
-        evbands: Vec<String>,
-        #[arg(long, default_value = "50")]
-        large_lots: i64,
-        #[arg(long, value_delimiter = ',')]
-        labels: Vec<String>,
-        #[arg(long, default_value = "1.0")]
-        tick: f64,
-        #[arg(long, default_value_t = std::thread::available_parallelism().map_or(1, usize::from), value_parser = clap::value_parser!(usize))]
-        threads: usize,
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        #[command(flatten)]
+        options: FeatureOptions,
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
         #[arg(long)]
@@ -448,14 +439,8 @@ fn main() -> Result<()> {
             store,
             market,
             date,
-            bar,
-            windows,
-            bands,
-            evbands,
-            large_lots,
-            labels,
-            tick,
-            threads,
+            profile,
+            options,
             symbols,
             calendar,
             section_map,
@@ -463,36 +448,27 @@ fn main() -> Result<()> {
             spec,
         } => {
             let started = Instant::now();
+            let options = options.resolve(profile.as_deref(), matches!(market, Market::Futures))?;
             let config = qr_features::Config {
                 store,
                 market: market.as_str().into(),
                 date,
-                bar,
+                bar: options.bar,
                 symbols: symbols.map(|names| names.into_iter().collect()),
                 calendar: calendar.map(Calendar::load).transpose()?.map(Arc::new),
                 section_map: Arc::new(match section_map {
                     Some(path) => InstrumentsMap::load(path)?,
                     None => InstrumentsMap::builtin(),
                 }),
-                large_order_lots: large_lots,
+                large_order_lots: options.large_lots,
                 main_session,
                 spec_map: Arc::new(match spec {
                     Some(path) => qr_core::SpecMap::load(path)?,
-                    None => qr_core::SpecMap::uniform(tick),
+                    None => qr_core::SpecMap::uniform(options.spec.tick),
                 }),
             };
             let summary = if config.bar == "event" {
-                qr_features::run_event_spec(
-                    &config,
-                    &qr_features::FeatureSpec {
-                        windows,
-                        bands,
-                        evbands,
-                        labels,
-                        tick,
-                    },
-                    threads,
-                )?
+                qr_features::run_event_spec(&config, &options.spec, options.threads)?
             } else {
                 qr_features::run(&config)?
             };

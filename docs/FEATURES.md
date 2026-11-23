@@ -1,5 +1,28 @@
 # Native event time
 
+Use `--profile <path.toml>` to keep feature settings in a file. A profile
+defaults to `bar = "event"`; without a profile the CLI still defaults to
+`--bar 1s`. Explicit CLI flags override the corresponding TOML fields; other
+fields are inherited. For example:
+
+```toml
+bar = "event"
+windows = ["10ms", "100ms", "1s", "10s"]
+bands = ["10ms", "100ms", "1s"]
+evbands = ["50:10", "200:50"]
+large_lots = 50
+threads = 4
+session_policy = "reset_at_clearing"
+```
+
+`--spec` remains the separate instrument specification.
+
+FORTS event profiles default to `session_policy = "reset_at_clearing"` and
+require `--calendar`. Feature history restarts at the start and end of scheduled
+clearing, even if the feed has no rows during clearing. L3 orders and per-day
+trade-ID deduplication are not reset. `session_policy = "carry"` keeps the
+legacy behavior, which is also the default without a profile.
+
 Use `qr features --store <store> --market futures --date 2025-01-09 --bar event --windows 10ms,100ms,1s,10s`.
 Output: features/bar=event/market=.../date=.../part-0.parquet.
 No resampling is performed: one row per symbol/timestamp after ALL its packet
@@ -19,8 +42,8 @@ mid INSIDE that interval; it is not an interpolated/asof boundary return.
 Window sums/counts and depth extras are Float64; prices retain fixed-point
 storage and load() converts price columns. since_trade_ns and
 since_mid_change_ns are elapsed nanoseconds, null before the first observed
-trade/change. Window history continues through nontradable phases in the same
-partition and resets at symbol/day boundaries.
+trade/change. Without a clearing reset policy, window history continues
+through nontradable phases in the same partition and resets at symbol/day boundaries.
 
 Raw replay is symbol-sorted: each worker has only one symbol's book and rolling histories
 active. Deques retain observations only for each configured window;

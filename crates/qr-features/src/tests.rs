@@ -57,10 +57,73 @@ fn event_packets_complete_ties_and_preserve_mid_changes() {
     assert_eq!(rows[1].mid, Some(101.5));
     assert_eq!(rows[1].n_mid_changes, 1);
     assert!(rows[1].realized_var > 0.);
-    assert_eq!(rows[0].event["ask_px_1"], Some(102. * P as f64));
+    let plan = FeaturePlan::compile(0, &FeatureSpec::default()).unwrap();
+    let index = plan
+        .schema
+        .fields()
+        .iter()
+        .rev()
+        .take(plan.extra_columns)
+        .position(|f| f.name() == "ask_px_1")
+        .unwrap();
+    assert_eq!(
+        rows[0].event[plan.extra_columns - 1 - index],
+        Some(102. * P as f64)
+    );
     let empty = Accumulator::new_event("Y", 50).unwrap().finish().unwrap();
     assert!(empty.is_none());
 }
+#[test]
+fn clearing_resets_ofi_history_without_readding_resting_depth() {
+    let spec = FeatureSpec {
+        windows: vec!["1s".into()],
+        ..FeatureSpec::default()
+    };
+    let plan = Arc::new(FeaturePlan::compile(0, &spec).unwrap());
+    let index = plan.schema.index_of("ofi_sum_1s").unwrap()
+        - (plan.schema.fields().len() - plan.extra_columns);
+    let mut engine = FeatureEngine::new(&plan);
+    let mut book = Accumulator::new_event("SiZ5", 50).unwrap();
+    let mut rows = Vec::new();
+    let evening = Phase::Continuous("evening".into());
+    for (event, phase, segment) in [
+        (
+            event(0, 1, 'B', 1, 100, 10, None),
+            Phase::Continuous("main".into()),
+            0,
+        ),
+        (
+            event(0, 2, 'S', 1, 102, 4, None),
+            Phase::Continuous("main".into()),
+            0,
+        ),
+        (
+            event(1_000_000, 99, 'B', 0, 100, 1, None),
+            evening.clone(),
+            2,
+        ),
+        (event(2_000_000, 1, 'B', 2, 100, 3, None), evening, 2),
+    ] {
+        if let Some(row) = book.apply_in_segment(&event, phase, segment).unwrap() {
+            rows.push(row);
+        }
+    }
+    rows.push(book.finish().unwrap().unwrap());
+    for row in &mut rows {
+        engine.update(row);
+    }
+    assert_eq!(rows[0].event[index], Some(6.0));
+    assert_eq!((rows[1].bid_qty, rows[1].ask_qty), (Some(10), Some(4)));
+    assert_eq!(
+        (rows[1].ofi, rows[1].ofi_l5, rows[1].event[index]),
+        (0, 0, Some(0.0))
+    );
+    assert_eq!(
+        (rows[2].ofi, rows[2].ofi_l5, rows[2].event[index]),
+        (-3, -3, Some(-3.0))
+    );
+}
+
 #[test]
 fn forts_event_parquet_packet_and_clearing_baseline() {
     use arrow_array::{
@@ -118,11 +181,16 @@ fn forts_event_parquet_packet_and_clearing_baseline() {
         main_session: false,
         spec_map: Arc::new(SpecMap::uniform(1.0)),
     };
-    let windows = ["3s".into()];
-    let serial = run_event_with_threads(&config, &windows, 1).unwrap();
+    let spec = FeatureSpec {
+        windows: vec!["3s".into()],
+        bands: vec!["1s".into()],
+        session_policy: FeatureSessionPolicy::ResetAtClearing,
+        ..FeatureSpec::default()
+    };
+    let serial = run_event_spec(&config, &spec, 1).unwrap();
     assert_eq!((serial.events, serial.rows), (10, 5));
     let bytes = std::fs::read(&serial.path).unwrap();
-    let parallel = run_event_with_threads(&config, &windows, 2).unwrap();
+    let parallel = run_event_spec(&config, &spec, 2).unwrap();
     assert_eq!((parallel.events, parallel.rows), (10, 5));
     assert_eq!(std::fs::read(&parallel.path).unwrap(), bytes);
 
@@ -166,7 +234,23 @@ fn forts_event_parquet_packet_and_clearing_baseline() {
     assert_eq!(column!("bid_cancels_vol", Int64Array).value(1), 1);
     assert!(column!("mid", Float64Array).is_null(2));
     assert_eq!(column!("mid", Float64Array).value(3), 102.5);
-    assert_eq!(column!("trade_count_3s", Float64Array).value(2), 1.0);
+    assert_eq!(column!("trade_count_3s", Float64Array).value(1), 1.0);
+    assert_eq!(column!("trade_count_3s", Float64Array).value(2), 0.0);
+    assert!(column!("since_trade_ns", Float64Array).is_null(2));
+    assert_eq!(column!("gap_ns_sum", Float64Array).value(2), 0.0);
+    assert_eq!(column!("bid_px", Int64Array).value(2), 101 * P);
+    assert!(column!("warmup", arrow_array::BooleanArray).value(2));
+
+    let no_calendar = Config {
+        calendar: None,
+        ..config
+    };
+    assert!(
+        run_event_spec(&no_calendar, &spec, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("requires event mode and a calendar")
+    );
 }
 
 #[test]

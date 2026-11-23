@@ -1,19 +1,25 @@
 use anyhow::{Context, Result, ensure};
+use families::{
+    FeatureEngine,
+    book::{ofi, write_depth},
+};
 use qr_calendar::{Calendar, InstrumentsMap, Phase, Section};
 use qr_core::{Event, PRICE_SCALE, SpecMap, Symbols};
 use qr_lob::{Book, Depth, Options, Quote};
-use serde::Serialize;
+use schema::FeaturePlan;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-mod band;
-mod event;
+mod families;
 mod labels;
+pub mod operators;
 mod output;
 mod parallel;
+mod schema;
 #[cfg(test)]
 mod tests;
 
@@ -71,7 +77,8 @@ pub struct Config {
 
 #[derive(Debug, Default, Clone)]
 pub struct Row {
-    pub event: BTreeMap<Arc<str>, Option<f64>>,
+    pub event: Vec<Option<f64>>,
+    pub(crate) calculation_segment: usize,
     pub symbol: String,
     pub ts_ns: i64,
     pub phase: String,
@@ -147,49 +154,6 @@ fn rounded(numerator: i128, denominator: i128) -> Result<i64> {
         q + i128::from(numerator % denominator >= (denominator + 1) / 2),
     )?)
 }
-fn ofi_side(old: Option<&Quote>, new: Option<&Quote>, bid: bool) -> i128 {
-    match (old, new) {
-        (Some(a), Some(b)) => {
-            let improves = if bid {
-                b.price >= a.price
-            } else {
-                b.price <= a.price
-            };
-            let worsens = if bid {
-                b.price <= a.price
-            } else {
-                b.price >= a.price
-            };
-            let change =
-                i128::from(b.qty) * i128::from(improves) - i128::from(a.qty) * i128::from(worsens);
-            if bid { change } else { -change }
-        }
-        (None, Some(b)) => {
-            if bid {
-                i128::from(b.qty)
-            } else {
-                -i128::from(b.qty)
-            }
-        }
-        (Some(a), None) => {
-            if bid {
-                -i128::from(a.qty)
-            } else {
-                i128::from(a.qty)
-            }
-        }
-        (None, None) => 0,
-    }
-}
-fn ofi(old: &Depth, new: &Depth, levels: usize) -> Result<i64> {
-    let value: i128 = (0..levels)
-        .map(|i| {
-            ofi_side(old.bids.get(i), new.bids.get(i), true)
-                + ofi_side(old.asks.get(i), new.asks.get(i), false)
-        })
-        .sum();
-    Ok(i64::try_from(value)?)
-}
 struct Trade {
     volume: i64,
     price: Option<i64>,
@@ -212,7 +176,6 @@ pub fn trade_aggressor(rows: &[(u64, char, bool)]) -> Option<char> {
     })
 }
 struct Accumulator {
-    depth_keys: [[Arc<str>; 2]; 10],
     book: Book,
     interval: i64,
     large_lots: i64,
@@ -234,23 +197,17 @@ struct Accumulator {
     last_aq: Option<i64>,
 }
 impl Accumulator {
+    #[cfg(test)]
     fn new(symbol: &str, interval: i64, large_lots: i64) -> Result<Self> {
         ensure!(interval > 0, "bar must be positive");
         Self::create(symbol, interval, large_lots)
     }
+    #[cfg(test)]
     fn new_event(symbol: &str, large_lots: i64) -> Result<Self> {
         Self::create(symbol, 0, large_lots)
     }
     fn create(symbol: &str, interval: i64, large_lots: i64) -> Result<Self> {
         Ok(Self {
-            depth_keys: std::array::from_fn(|i| {
-                let side = if i < 5 { "bid" } else { "ask" };
-                let level = i % 5 + 1;
-                [
-                    format!("{side}_px_{level}").into(),
-                    format!("{side}_qty_{level}").into(),
-                ]
-            }),
             book: Book::new(Options {
                 levels: 5,
                 snapshot_ns: i64::MAX,
@@ -292,7 +249,16 @@ impl Accumulator {
             .context("bar start overflow")?;
         start.checked_add(self.interval).context("bar end overflow")
     }
+    #[cfg(test)]
     fn apply(&mut self, event: &Event, phase: Phase) -> Result<Option<Row>> {
+        self.apply_in_segment(event, phase, 0)
+    }
+    fn apply_in_segment(
+        &mut self,
+        event: &Event,
+        phase: Phase,
+        segment: usize,
+    ) -> Result<Option<Row>> {
         let mut completed = None;
         if let Some(ts) = self.packet_ts {
             ensure!(
@@ -301,9 +267,17 @@ impl Accumulator {
                 self.row.symbol
             );
             if event.ts_ns != ts {
+                let reset = segment != self.row.calculation_segment;
                 self.packet()?;
                 if self.end(event.ts_ns)? != self.row.ts_ns {
                     completed = Some(self.take_row());
+                }
+                if reset {
+                    self.mid_sum = None;
+                    self.last_event_ts = None;
+                    self.last_trade_ev_ts = None;
+                    self.last_bq = None;
+                    self.last_aq = None;
                 }
             }
         }
@@ -311,6 +285,7 @@ impl Accumulator {
             self.row.ts_ns = self.end(event.ts_ns)?;
         }
         self.packet_ts = Some(event.ts_ns);
+        self.row.calculation_segment = segment;
         self.row.n_events += 1;
         self.packet_events += 1;
         match event.side {
@@ -493,18 +468,7 @@ impl Accumulator {
         self.touched.clear();
         let depth = self.book.depth(5);
         if self.interval == 0 {
-            for (offset, levels) in [(0, &depth.bids), (5, &depth.asks)] {
-                for level in 1..=5 {
-                    self.row.event.insert(
-                        self.depth_keys[offset + level - 1][0].clone(),
-                        levels.get(level - 1).map(|q| q.price as f64),
-                    );
-                    self.row.event.insert(
-                        self.depth_keys[offset + level - 1][1].clone(),
-                        levels.get(level - 1).map(|q| q.qty as f64),
-                    );
-                }
-            }
+            write_depth(&mut self.row, &depth);
         }
         add(&mut self.row.ofi, ofi(&self.previous, &depth, 1)?)?;
         add(&mut self.row.ofi_l5, ofi(&self.previous, &depth, 5)?)?;
@@ -625,6 +589,18 @@ struct Phases<'a> {
     warned: HashSet<(Section, i64)>,
 }
 impl Phases<'_> {
+    fn clearing_segment(&self, symbol: &str, ts: i64) -> Result<usize> {
+        let calendar = self
+            .config
+            .calendar
+            .as_ref()
+            .context("clearing reset requires a calendar")?;
+        let section = self
+            .config
+            .section_map
+            .section(&self.config.market, symbol)?;
+        Ok(calendar.clearing_segment(section, ts)?)
+    }
     fn phase(&mut self, symbol: &str, ts: i64) -> Result<Phase> {
         let Some(calendar) = &self.config.calendar else {
             return Ok(Phase::Unknown);
@@ -672,6 +648,14 @@ pub struct FeatureSpec {
     pub evbands: Vec<String>,
     pub labels: Vec<String>,
     pub tick: f64,
+    pub session_policy: FeatureSessionPolicy,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureSessionPolicy {
+    #[default]
+    Carry,
+    ResetAtClearing,
 }
 pub fn run_event_bands(
     config: &Config,
@@ -701,10 +685,6 @@ pub fn run_event_spec(config: &Config, spec: &FeatureSpec, threads: usize) -> Re
             || !spec.labels.is_empty(),
         "at least one window, band or label required"
     );
-    let mut unique = HashSet::new();
-    for window in &spec.windows {
-        ensure!(unique.insert(bar_ns(window)?), "duplicate window");
-    }
     run_inner(config, spec, threads)
 }
 fn run_inner(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summary> {
@@ -717,6 +697,12 @@ fn run_inner(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summ
     } else {
         bar_ns(&config.bar)?
     };
+    let plan = Arc::new(FeaturePlan::compile(interval, spec)?);
+    ensure!(
+        plan.session_policy != FeatureSessionPolicy::ResetAtClearing
+            || (interval == 0 && config.calendar.is_some()),
+        "reset_at_clearing requires event mode and a calendar"
+    );
     let partition = Path::new(&config.store)
         .join("raw_events")
         .join(format!("market={}", config.market))
@@ -747,14 +733,13 @@ fn run_inner(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summ
         Some(temp.path().join("labels.parquet"))
     };
     let mut summary = if threads > 1 {
-        match parallel::write(config, &days[0].files, &path, spec, threads)? {
+        match parallel::write(config, &days[0].files, &path, &plan, threads)? {
             Some(summary) => summary,
             None => write_serial(
                 config,
                 &days[0].files,
                 &path,
-                interval,
-                spec,
+                &plan,
                 label_path.as_deref(),
                 None,
             )?,
@@ -764,8 +749,7 @@ fn run_inner(config: &Config, spec: &FeatureSpec, threads: usize) -> Result<Summ
             config,
             &days[0].files,
             &path,
-            interval,
-            spec,
+            &plan,
             label_path.as_deref(),
             None,
         )?
@@ -787,28 +771,16 @@ fn write_serial(
     config: &Config,
     files: &[PathBuf],
     path: &Path,
-    interval: i64,
-    spec: &FeatureSpec,
+    plan: &Arc<FeaturePlan>,
     label_path: Option<&Path>,
     selected: Option<&str>,
 ) -> Result<Summary> {
-    let mut writer = output::Writer::new_event(
-        path,
-        interval,
-        &spec.windows,
-        &spec.bands,
-        &spec.evbands,
-    )?;
-    let mut labels = if interval == 0 && !spec.labels.is_empty() {
-        Some(labels::Labels::new(
-            &spec.labels,
-            config.spec_map.clone(),
-        )?)
-    } else {
-        None
-    };
-    let mut label_writer = match (labels.is_some(), label_path) {
-        (true, Some(p)) => Some(labels::LabelWriter::new(p, &labels::parse(&spec.labels)?)?),
+    let mut writer = output::Writer::new(path, plan)?;
+    let mut engine = FeatureEngine::new(plan);
+    let mut labels = (!plan.labels.is_empty())
+        .then(|| labels::Labels::from_plan(plan.labels.clone(), config.spec_map.clone()));
+    let mut label_writer = match (&plan.label_schema, label_path) {
+        (Some(schema), Some(path)) => Some(labels::LabelWriter::new(path, schema.clone())?),
         _ => None,
     };
     let mut state: Option<Accumulator> = None;
@@ -835,23 +807,33 @@ fn write_serial(
                 previous,
                 &mut phases,
                 &mut writer,
+                &mut engine,
                 &mut summary,
                 labels.as_mut(),
                 label_writer.as_mut(),
                 &pending_symbol,
             )?;
+            engine = FeatureEngine::new(plan);
         }
         if state.is_none() {
             pending_symbol = name.into();
-            state = Some(if interval == 0 {
-                Accumulator::new_event(name, config.large_order_lots)?
-            } else {
-                Accumulator::new(name, interval, config.large_order_lots)?
-            });
+            state = Some(Accumulator::create(
+                name,
+                plan.interval,
+                config.large_order_lots,
+            )?);
         }
         let phase = phases.phase(name, event.ts_ns)?;
-        if let Some(row) = state.as_mut().unwrap().apply(&event, phase)? {
-            if emit(row, &mut phases, &mut writer, labels.as_mut())? {
+        let segment = match plan.session_policy {
+            FeatureSessionPolicy::Carry => 0,
+            FeatureSessionPolicy::ResetAtClearing => phases.clearing_segment(name, event.ts_ns)?,
+        };
+        if let Some(row) = state
+            .as_mut()
+            .unwrap()
+            .apply_in_segment(&event, phase, segment)?
+        {
+            if emit(row, &mut phases, &mut writer, &mut engine, labels.as_mut())? {
                 summary.rows += 1;
             }
         }
@@ -862,6 +844,7 @@ fn write_serial(
             state,
             &mut phases,
             &mut writer,
+            &mut engine,
             &mut summary,
             labels.as_mut(),
             label_writer.as_mut(),
@@ -879,13 +862,14 @@ fn finish_symbol(
     mut state: Accumulator,
     phases: &mut Phases<'_>,
     writer: &mut output::Writer,
+    engine: &mut FeatureEngine,
     summary: &mut Summary,
     mut labels: Option<&mut labels::Labels>,
     label_writer: Option<&mut labels::LabelWriter>,
     symbol: &str,
 ) -> Result<()> {
     if let Some(row) = state.finish()? {
-        if emit(row, phases, writer, labels.as_deref_mut())? {
+        if emit(row, phases, writer, engine, labels.as_deref_mut())? {
             summary.rows += 1;
         }
     }
@@ -899,6 +883,7 @@ fn emit(
     mut row: Row,
     phases: &mut Phases<'_>,
     writer: &mut output::Writer,
+    engine: &mut FeatureEngine,
     labels: Option<&mut labels::Labels>,
 ) -> Result<bool> {
     let phase = phases.phase(
@@ -919,6 +904,9 @@ fn emit(
     if let Some(l) = labels {
         l.push(&row);
     }
+    let started = writer.measure();
+    engine.update(&mut row);
+    writer.record_windows(started);
     writer.push(row)?;
     Ok(true)
 }
