@@ -62,6 +62,114 @@ fn event_packets_complete_ties_and_preserve_mid_changes() {
     assert!(empty.is_none());
 }
 #[test]
+fn forts_event_parquet_packet_and_clearing_baseline() {
+    use arrow_array::{
+        Array, Float64Array, Int64Array, StringArray, TimestampNanosecondArray, UInt64Array,
+    };
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let root = tempfile::tempdir().unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2025, 11, 5).unwrap();
+    let t = qr_typea::time_ns(day, "100000000000").unwrap();
+    let mut symbols = Symbols::default();
+    let si = symbols.intern("SiZ5").unwrap();
+    let ri = symbols.intern("RIH6").unwrap();
+    let mut sorter = qr_store::Sorter::new(root.path()).unwrap();
+    let mut validator = qr_validate::Validator::new(false, "futures", "2025-11-05");
+    for (symbol, seq, line, mut e) in [
+        (si, 1, 1, event(t, 1, 'B', 1, 100, 10, None)),
+        (si, 2, 2, event(t, 2, 'S', 1, 102, 10, None)),
+        (si, 3, 4, event(t + 1_000_000, 1, 'B', 1, 101, 8, None)),
+        (si, 3, 3, event(t + 1_000_000, 1, 'B', 0, 100, 1, None)),
+        (si, 4, 5, event(t + 1_000_000, 3, 'B', 1, 0, 3, None)),
+        (si, 5, 6, event(t + 1_000_000, 3, 'B', 2, 0, 2, Some(7))),
+        (si, 6, 7, event(t + 1_000_000, 2, 'S', 2, 102, 2, Some(7))),
+        (si, 7, 8, event(t + 2_000_000_000, 2, 'S', 0, 102, 8, None)),
+        (si, 8, 9, event(t + 2_001_000_000, 4, 'S', 1, 104, 4, None)),
+        (ri, 1, 10, event(t, 1, 'B', 1, 200, 1, None)),
+    ] {
+        e.symbol = symbol;
+        e.seq = seq;
+        e.line = line;
+        validator.observe(&mut e, &symbols);
+        sorter.push(e, &symbols).unwrap();
+    }
+    validator.finish();
+    sorter
+        .write_day(root.path(), "futures", "2025-11-05", &symbols, &validator)
+        .unwrap();
+    let calendar = Calendar::from_reader(std::io::Cursor::new(
+        r#"{"meta":{},"days":{"2025-11-05":{"weekday":"Wed","day_type":"workday","sections":{
+        "futures":{"trading":true,"sessions":[
+        {"session":"main","start":"10:00:00","end":"10:00:01"},
+        {"session":"clearing","start":"10:00:01","end":"10:00:02"},
+        {"session":"evening","start":"10:00:02","end":"11:00:00"}]}}}}}"#,
+    ))
+    .unwrap();
+    let config = Config {
+        store: root.path().into(),
+        market: "futures".into(),
+        date: day,
+        bar: "event".into(),
+        symbols: None,
+        calendar: Some(Arc::new(calendar)),
+        section_map: Arc::new(InstrumentsMap::builtin()),
+        large_order_lots: 50,
+        main_session: false,
+        spec_map: Arc::new(SpecMap::uniform(1.0)),
+    };
+    let windows = ["3s".into()];
+    let serial = run_event_with_threads(&config, &windows, 1).unwrap();
+    assert_eq!((serial.events, serial.rows), (10, 5));
+    let bytes = std::fs::read(&serial.path).unwrap();
+    let parallel = run_event_with_threads(&config, &windows, 2).unwrap();
+    assert_eq!((parallel.events, parallel.rows), (10, 5));
+    assert_eq!(std::fs::read(&parallel.path).unwrap(), bytes);
+
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&serial.path).unwrap())
+            .unwrap();
+    assert_eq!(builder.schema().metadata()["bar_ns"], "0");
+    assert_eq!(builder.schema().metadata()["price_scale"], P.to_string());
+    assert_eq!(builder.metadata().num_row_groups(), 2);
+    let mut batches = builder.with_row_groups(vec![1]).build().unwrap();
+    let si = batches.next().unwrap().unwrap();
+    assert!(batches.next().is_none());
+    macro_rules! column {
+        ($name:literal, $ty:ty) => {
+            si.column_by_name($name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<$ty>()
+                .unwrap()
+        };
+    }
+    assert_eq!(column!("symbol", StringArray).value(0), "SiZ5");
+    assert_eq!(
+        column!("ts_ns", TimestampNanosecondArray).values().as_ref(),
+        &[t, t + 1_000_000, t + 2_000_000_000, t + 2_001_000_000]
+    );
+    assert_eq!(column!("phase", StringArray).value(0), "continuous:main");
+    assert_eq!(column!("phase", StringArray).value(2), "continuous:evening");
+    assert_eq!(
+        column!("n_events", UInt64Array).values().as_ref(),
+        &[2, 5, 1, 1]
+    );
+    assert_eq!(
+        column!("n_trades", UInt64Array).values().as_ref(),
+        &[0, 1, 0, 0]
+    );
+    assert_eq!(column!("buy_aggr_volume", Int64Array).value(1), 2);
+    assert_eq!(column!("bid_px", Int64Array).value(1), 101 * P);
+    assert_eq!(column!("bid_qty", Int64Array).value(1), 8);
+    assert_eq!(column!("ask_qty", Int64Array).value(1), 8);
+    assert_eq!(column!("bid_cancels_vol", Int64Array).value(1), 1);
+    assert!(column!("mid", Float64Array).is_null(2));
+    assert_eq!(column!("mid", Float64Array).value(3), 102.5);
+    assert_eq!(column!("trade_count_3s", Float64Array).value(2), 1.0);
+}
+
+#[test]
 fn hand_computed_book_flow_ofi_trades_and_returns() {
     let mut a = Accumulator::new("X", 1_000_000_000, 50).unwrap();
     let mut rows = Vec::new();
