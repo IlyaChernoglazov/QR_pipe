@@ -1,5 +1,21 @@
 # Native event time
 
+Use `--profile <path.toml>` to keep feature settings in a file. A profile
+defaults to `bar = "event"`; without a profile the CLI still defaults to
+`--bar 1s`. Explicit CLI flags override the corresponding TOML fields; other
+fields are inherited. For example:
+
+```toml
+bar = "event"
+windows = ["10ms", "100ms", "1s", "10s"]
+bands = ["10ms", "100ms", "1s"]
+evbands = ["50:10", "200:50"]
+large_lots = 50
+threads = 4
+```
+
+`--spec` remains the separate instrument specification.
+
 Use `qr features --store <store> --market futures --date 2025-01-09 --bar event --windows 10ms,100ms,1s,10s`.
 Output: features/bar=event/market=.../date=.../part-0.parquet.
 No resampling is performed: one row per symbol/timestamp after ALL its packet
