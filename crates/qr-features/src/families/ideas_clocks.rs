@@ -1,10 +1,10 @@
 use crate::{
     Row, bar_ns,
-    operators::{Ema, Rolling, TimeWindow},
+    operators::{AdaptiveEma, Ema, Rolling, TimeWindow},
 };
 use anyhow::{Result, ensure};
 use serde::Deserialize;
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, collections::VecDeque, sync::Arc};
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -13,6 +13,10 @@ pub struct IdeasClockSpec {
     pub trade_ema_half_lives: Vec<u64>,
     pub activity_ema_half_lives: Vec<u64>,
     pub time_windows: Vec<String>,
+    /// Activity edges "events:lots": each edge is an adaptive EMA clock whose
+    /// half-life is the number of packets covering >=events raw events and
+    /// >=lots traded lots ending at the current packet.
+    pub custom_edges: Vec<String>,
 }
 
 impl Default for IdeasClockSpec {
@@ -22,6 +26,7 @@ impl Default for IdeasClockSpec {
             trade_ema_half_lives: vec![8],
             activity_ema_half_lives: Vec::new(),
             time_windows: vec!["500ms".into(), "2s".into()],
+            custom_edges: Vec::new(),
         }
     }
 }
@@ -186,10 +191,22 @@ struct TimePlan {
 
 type TimeState = Rolling<(i64, Arc<[f64; SUMS]>), SUMS>;
 
+struct CustomEdgePlan {
+    events: u64,
+    lots: u64,
+    event_mean: [usize; EVENT.len()],
+    event_std: [usize; EVENT.len()],
+    trade_mean: [usize; TRADE.len() + 1],
+    trade_std: [usize; TRADE.len() + 1],
+    act_mean: [usize; ACTIVITY.len()],
+    act_std: [usize; ACTIVITY.len()],
+}
+
 pub(super) struct ClockPlan {
     event: EmaPlan<{ EVENT.len() }>,
     trade: EmaPlan<{ TRADE.len() + 1 }>,
     activity: EmaPlan<{ ACTIVITY.len() }>,
+    custom: Vec<CustomEdgePlan>,
     time: Vec<TimePlan>,
     output: Vec<Output>,
 }
@@ -246,6 +263,95 @@ impl ClockPlan {
                 }
             }
         }
+        // custom edges: each "events:lots" edge is an adaptive clock with
+        // half-life = current packet count of the minimal covering window.
+        let mut edges = Vec::with_capacity(spec.custom_edges.len());
+        for value in &spec.custom_edges {
+            let (e, v) = value
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("custom edge must be 'events:lots'"))?;
+            edges.push((e.parse::<u64>()?, v.parse::<u64>()?));
+        }
+        edges.sort_unstable();
+        ensure!(
+            edges.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1),
+            "custom edges must strictly increase in both events and lots"
+        );
+        let mut custom = Vec::with_capacity(edges.len());
+        let mut event_slots = Vec::with_capacity(edges.len());
+        let mut trade_slots = Vec::with_capacity(edges.len());
+        let mut act_slots = Vec::with_capacity(edges.len());
+        let mut edge_names = Vec::with_capacity(edges.len());
+        let trade_sources = [TRADE[0], TRADE[1], TRADE[2], "abs_signed_qty"];
+        for &(events, lots) in &edges {
+            let label = format!("e{events}v{lots}");
+            let event_mean =
+                EVENT.map(|s| column(names, format!("{label}_event_{s}_ema")));
+            let event_std =
+                EVENT.map(|s| column(names, format!("{label}_event_{s}_std")));
+            let trade_mean =
+                trade_sources.map(|s| column(names, format!("{label}_trade_{s}_ema")));
+            let trade_std =
+                trade_sources.map(|s| column(names, format!("{label}_trade_{s}_std")));
+            let act_mean =
+                ACTIVITY.map(|s| column(names, format!("{label}_activity_{s}_ema")));
+            let act_std =
+                ACTIVITY.map(|s| column(names, format!("{label}_activity_{s}_std")));
+            expr(
+                names,
+                &mut output,
+                format!("{label}_trade_signed_ema_ratio"),
+                Expr::AbsRatio(trade_mean[1], trade_mean[3]),
+            );
+            if context {
+                for (source, name) in TRADE.iter().enumerate() {
+                    expr(
+                        names,
+                        &mut output,
+                        format!("{label}_last_print_{name}_minus_trade_ema"),
+                        Expr::LastMinus(source, trade_mean[source]),
+                    );
+                }
+            }
+            event_slots.push(event_mean);
+            trade_slots.push(trade_mean);
+            act_slots.push(act_mean);
+            edge_names.push(label);
+            custom.push(CustomEdgePlan {
+                events,
+                lots,
+                event_mean,
+                event_std,
+                trade_mean,
+                trade_std,
+                act_mean,
+                act_std,
+            });
+        }
+        differences(
+            names,
+            &mut output,
+            "custom_event_ema",
+            &EVENT,
+            &edge_names,
+            &event_slots,
+        );
+        differences(
+            names,
+            &mut output,
+            "custom_trade_ema",
+            &trade_sources,
+            &edge_names,
+            &trade_slots,
+        );
+        differences(
+            names,
+            &mut output,
+            "custom_activity_ema",
+            &ACTIVITY,
+            &edge_names,
+            &act_slots,
+        );
         let sources: [&str; TIME] =
             std::array::from_fn(|i| EVENT.get(i).copied().unwrap_or(ACTIVITY[0]));
         let mut widths: Vec<_> = spec
@@ -286,6 +392,7 @@ impl ClockPlan {
             event,
             trade,
             activity,
+            custom,
             time,
             output,
         })
@@ -296,10 +403,56 @@ impl ClockPlan {
     }
 }
 
+struct CustomEdge {
+    events: u64,
+    lots: u64,
+    cum_events: u64,
+    cum_lots: u64,
+    history: VecDeque<(u64, u64)>,
+    event: [AdaptiveEma; EVENT.len()],
+    trade: [AdaptiveEma; TRADE.len() + 1],
+    activity: [AdaptiveEma; ACTIVITY.len()],
+}
+
+impl CustomEdge {
+    fn new(plan: &CustomEdgePlan) -> Self {
+        Self {
+            events: plan.events,
+            lots: plan.lots,
+            cum_events: 0,
+            cum_lots: 0,
+            history: VecDeque::new(),
+            event: std::array::from_fn(|_| AdaptiveEma::default()),
+            trade: std::array::from_fn(|_| AdaptiveEma::default()),
+            activity: std::array::from_fn(|_| AdaptiveEma::default()),
+        }
+    }
+
+    /// Push this packet's activity and return the packet count of the minimal
+    /// suffix covering both thresholds (the adaptive half-life in packets).
+    fn push(&mut self, n_events: u64, volume: u64) -> u64 {
+        self.cum_events += n_events;
+        self.cum_lots += volume;
+        self.history.push_back((n_events, volume));
+        while let Some(&(fe, fv)) = self.history.front() {
+            if self.cum_events - fe >= self.events && self.cum_lots - fv >= self.lots {
+                self.cum_events -= fe;
+                self.cum_lots -= fv;
+                self.history.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.history.len() as u64
+    }
+}
+
 pub(super) struct Clocks {
     event: Bank<{ EVENT.len() }>,
     trade: Bank<{ TRADE.len() + 1 }>,
     activity: Bank<{ ACTIVITY.len() }>,
+    custom: Vec<CustomEdge>,
+    pending: Vec<(f64, Option<f64>)>,
     time: Vec<TimeState>,
 }
 
@@ -309,6 +462,8 @@ impl Clocks {
             event: Bank::new(&plan.event),
             trade: Bank::new(&plan.trade),
             activity: Bank::new(&plan.activity),
+            custom: plan.custom.iter().map(CustomEdge::new).collect(),
+            pending: Vec::new(),
             time: plan.time.iter().map(|_| Rolling::default()).collect(),
         }
     }
@@ -317,6 +472,7 @@ impl Clocks {
         let signed = sign.map(|s| s * qty);
         self.trade
             .update([Some(qty), signed, sign, signed.map(f64::abs)]);
+        self.pending.push((qty, sign));
     }
 
     pub(super) fn write(
@@ -333,6 +489,49 @@ impl Clocks {
         self.event.write(row, &plan.event);
         self.trade.write(row, &plan.trade);
         self.activity.write(row, &plan.activity);
+        let pending = std::mem::take(&mut self.pending);
+        for (state, spec) in self.custom.iter_mut().zip(&plan.custom) {
+            let volume = row.volume.max(0) as u64;
+            let w = state.push(row.n_events, volume);
+            let n = w as f64;
+            for (ema, value) in state.event.iter_mut().zip(event) {
+                if let Some(value) = value {
+                    ema.update(value, n);
+                }
+            }
+            for &(qty, sign) in &pending {
+                let signed = sign.map(|s| s * qty);
+                let sample = [Some(qty), signed, sign, signed.map(f64::abs)];
+                for (ema, value) in state.trade.iter_mut().zip(sample) {
+                    if let Some(value) = value {
+                        ema.update(value, n);
+                    }
+                }
+            }
+            for (ema, value) in state.activity.iter_mut().zip([pressure]) {
+                if let Some(value) = value {
+                    ema.update(value, n);
+                }
+            }
+            for (i, ema) in state.event.iter().enumerate() {
+                if let Some((mean, std)) = ema.value(w) {
+                    row.event[spec.event_mean[i]] = Some(mean);
+                    row.event[spec.event_std[i]] = Some(std);
+                }
+            }
+            for (i, ema) in state.trade.iter().enumerate() {
+                if let Some((mean, std)) = ema.value(w) {
+                    row.event[spec.trade_mean[i]] = Some(mean);
+                    row.event[spec.trade_std[i]] = Some(std);
+                }
+            }
+            for (i, ema) in state.activity.iter().enumerate() {
+                if let Some((mean, std)) = ema.value(w) {
+                    row.event[spec.act_mean[i]] = Some(mean);
+                    row.event[spec.act_std[i]] = Some(std);
+                }
+            }
+        }
         if !self.time.is_empty() {
             let mut sample = [0.0; SUMS];
             for (i, value) in event.into_iter().chain([pressure]).enumerate() {

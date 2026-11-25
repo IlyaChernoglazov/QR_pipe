@@ -23,6 +23,7 @@ class Run:
     fills: pl.DataFrame
     positions: pl.DataFrame
     summary: dict
+    strategy_log: pl.DataFrame | None = None
 
 
 def _binary(value: str | Path | None) -> str:
@@ -87,6 +88,9 @@ def load_run(run_dir: str | Path, *, raw_int: bool = False) -> Run:
         fills=table("fills"),
         positions=table("positions"),
         summary=json.loads((path / "summary.json").read_text(encoding="utf-8")),
+        strategy_log=(
+            table("strategy_log") if (path / "strategy_log.parquet").exists() else None
+        ),
     )
 
 

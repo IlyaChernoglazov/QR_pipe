@@ -40,6 +40,39 @@ impl Ema {
     }
 }
 
+/// EMA whose half-life is re-read from the caller on every update.
+/// The caller supplies the current window size (e.g. packets inside the
+/// activity window); alpha is recomputed per observation.
+#[derive(Default)]
+pub struct AdaptiveEma {
+    mean: f64,
+    variance: f64,
+    count: u64,
+}
+
+impl AdaptiveEma {
+    pub fn update(&mut self, sample: f64, half_life: f64) {
+        if !(sample.is_finite() && half_life > 0.0) {
+            return;
+        }
+        let alpha = -((-std::f64::consts::LN_2 / half_life).exp_m1());
+        if self.count == 0 {
+            self.mean = sample;
+        } else {
+            let delta = sample - self.mean;
+            let step = alpha * delta;
+            self.mean += step;
+            self.variance = (1.0 - alpha) * (self.variance + step * delta);
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// Ready once more finite observations than the current window size.
+    pub(crate) fn value(&self, half_life: u64) -> Option<(f64, f64)> {
+        (self.count > half_life).then(|| (self.mean, self.variance.max(0.0).sqrt()))
+    }
+}
+
 pub(crate) struct LastMarker<T = i64>(Option<T>);
 
 impl<T> Default for LastMarker<T> {

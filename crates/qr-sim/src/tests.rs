@@ -371,7 +371,13 @@ fn replay_global_merge_determinism_empty_and_failure_preservation() {
         .unwrap()
         .remove(0)
         .files;
-    let mut replay = replay::Replay::new(&files, &["X".into(), "Y".into()]).unwrap();
+    let mut replay = replay::Replay::new(
+        &[files.clone(), files.clone()],
+        &["X".into(), "Y".into()],
+        &[0, 0],
+        false,
+    )
+    .unwrap();
     let mut events = Vec::new();
     while let Some(e) = replay.next().unwrap() {
         events.push((e.seq, e.symbol));
@@ -599,4 +605,260 @@ fn fees_lot_multiplier_and_flatten_at_last_tradable_nanosecond() {
     assert!(!s.phase("X", 6).unwrap().is_tradable());
     s.calendar=Some(Calendar::from_reader(std::io::Cursor::new(r#"{"meta":{},"days":{"1970-01-01":{"weekday":"Thu","day_type":"holiday","sections":{"shares":{"trading":false,"sessions":[]}}}}}"#)).unwrap());
     assert_eq!(s.phase("X", 0).unwrap(), Phase::Closed);
+}
+
+#[test]
+fn legacy_canonical_toml_omits_multi_market_keys() {
+    let text = toml::to_string(&config()).unwrap();
+    for key in [
+        "symbol_markets",
+        "symbol_max_position",
+        "symbol_max_order_qty",
+    ] {
+        assert!(!text.contains(key));
+    }
+}
+
+#[test]
+fn phase_closed_outside_symbol_market_window() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = state(root.path(), config());
+    s.windows.insert("X".into(), (10, 20));
+    assert_eq!(s.phase("X", 5).unwrap(), Phase::Closed);
+    assert_eq!(s.phase("X", 20).unwrap(), Phase::Closed);
+    assert!(s.phase("X", 10).unwrap().is_tradable());
+    assert!(s.phase("X", 19).unwrap().is_tradable());
+}
+
+fn write_partition(
+    root: &Path,
+    market: &str,
+    names: &[&str],
+    events: &[(u64, usize, char, i32, i64, i64)],
+) {
+    let mut symbols = qr_core::Symbols::default();
+    let mut ids = Vec::new();
+    for name in names {
+        ids.push(symbols.intern(name).unwrap());
+    }
+    let mut sorter = qr_store::Sorter::new(root).unwrap();
+    let mut validator = qr_validate::Validator::new(true, market, "2022-11-02");
+    for (seq, index, side, action, px, ts) in events {
+        let mut event = e(*ts, *seq, *side, *action, *px, 10);
+        event.symbol = ids[*index];
+        validator.observe(&mut event, &symbols);
+        sorter.push(event, &symbols).unwrap();
+    }
+    validator.finish();
+    sorter
+        .write_day(root, market, "2022-11-02", &symbols, &validator)
+        .unwrap();
+}
+
+#[test]
+fn multi_market_replay_merge_fees_limits_and_windows() {
+    let root = tempfile::tempdir().unwrap();
+    let t0 = midnight("2022-11-02".parse().unwrap()) + 10 * 3600 * SECOND;
+    write_partition(
+        root.path(),
+        "stock",
+        &["A"],
+        &[
+            (1, 0, 'B', 1, 100, t0),
+            (2, 0, 'S', 1, 102, t0),
+            (3, 0, 'B', 1, 99, t0 + 4 * SECOND),
+        ],
+    );
+    write_partition(
+        root.path(),
+        "fx",
+        &["B"],
+        &[
+            (5000, 0, 'B', 1, 50, t0),
+            (5001, 0, 'S', 1, 51, t0),
+            (5002, 0, 'S', 1, 51, t0 + SECOND),
+            (5003, 0, 'S', 1, 51, t0 + 3 * SECOND),
+        ],
+    );
+    let markets = ["fx", "stock"];
+    let files = |market: &str| {
+        qr_store::raw::discover(
+            &root
+                .path()
+                .join("raw_events")
+                .join(format!("market={market}"))
+                .join("date=2022-11-02"),
+        )
+        .unwrap()
+        .remove(0)
+        .files
+    };
+    let stock = files("stock");
+    let fx = files("fx");
+    let rank = |m: &str| markets.iter().position(|x| *x == m).unwrap();
+    let mut replay = replay::Replay::new(
+        &[stock.clone(), fx],
+        &["A".into(), "B".into()],
+        &[rank("stock"), rank("fx")],
+        true,
+    )
+    .unwrap();
+    let mut order = Vec::new();
+    while let Some(event) = replay.next().unwrap() {
+        order.push((event.ts_ns, event.symbol, event.seq));
+    }
+    assert_eq!(
+        order,
+        [
+            (t0, 1, 5000),
+            (t0, 1, 5001),
+            (t0, 0, 1),
+            (t0, 0, 2),
+            (t0 + SECOND, 1, 5002),
+            (t0 + 3 * SECOND, 1, 5003),
+            (t0 + 4 * SECOND, 0, 3)
+        ]
+    );
+
+    struct Buyer;
+    impl Strategy for Buyer {
+        fn on_packet(&mut self, ctx: &mut Ctx<'_>, symbol: &str, _: &BookView) -> Result<()> {
+            let _ = ctx.submit_market(symbol, Side::Buy, 1);
+            Ok(())
+        }
+    }
+    let mut registry = Registry::new();
+    registry.register("buyer", |_| Ok(Box::new(Buyer)));
+    let config = Config {
+        store: root.path().into(),
+        out: root.path().into(),
+        market: "stock".into(),
+        start: "2022-11-02".into(),
+        end: "2022-11-02".into(),
+        symbols: vec!["A".into(), "B".into()],
+        strategy: "buyer".into(),
+        fallback_continuous: [
+            ("stock".into(), vec!["00:00:00-23:59:59".into()]),
+            ("fx".into(), vec!["00:00:00-23:59:59".into()]),
+        ]
+        .into(),
+        fees: [(
+            "fx".into(),
+            Fees {
+                maker_bps: 0.0,
+                taker_bps: 10.0,
+            },
+        )]
+        .into(),
+        symbol_markets: [("B".into(), "fx".into())].into(),
+        symbol_max_position: [("A".into(), 1)].into(),
+        flatten: "none".into(),
+        ..Config::default()
+    };
+    let path = run_with_registry(config, &registry).unwrap();
+    let summary: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["model_version"], 3);
+    assert_eq!(summary["events"], 7);
+    assert!(summary["per_symbol"]["B"]["fees"].as_f64().unwrap() > 0.0);
+    assert_eq!(summary["per_symbol"]["A"]["fees"].as_f64().unwrap(), 0.0);
+    assert_eq!(summary["per_symbol"]["A"]["position"], 1);
+    assert_eq!(summary["per_symbol"]["B"]["position"], 3);
+    let text = std::fs::read_to_string(path.join("run.toml")).unwrap();
+    assert!(text.contains("[symbol_markets]"));
+}
+
+#[test]
+fn qty_step_fx_gating_and_usd_accounting() {
+    let root = tempfile::tempdir().unwrap();
+    let c = Config {
+        symbols: vec!["X".into(), "R".into()],
+        market: "futures".into(),
+        max_order_qty: 100,
+        max_position: 100,
+        fallback_continuous: [("futures".into(), vec!["00:00:00-23:59:59.999999999".into()])]
+            .into(),
+        symbol_qty_step: [("X".into(), 10)].into(),
+        symbol_currency: [("X".into(), "USD".into())].into(),
+        fx_rates: [(
+            "USD".into(),
+            FxRate {
+                symbol: Some("R".into()),
+                mult: 1.0,
+                constant: None,
+            },
+        )]
+        .into(),
+        ..Config::default()
+    };
+    let mut s = state(root.path(), c);
+    s.markets.insert(
+        "R".into(),
+        Market {
+            book: Book::new(Options::default()).unwrap(),
+            phase: Phase::Continuous("t".into()),
+        },
+    );
+    // qty step rejection
+    let err = Ctx { state: &mut s }
+        .submit_limit("X", Side::Buy, 100 * P, 15)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "qty step");
+    // rate symbol has no mark yet -> no fx rate
+    let err = Ctx { state: &mut s }
+        .submit_limit("X", Side::Buy, 100 * P, 10)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "no fx rate");
+    s.assets.get_mut("R").unwrap().mark = Some(90.0);
+    let id = Ctx { state: &mut s }
+        .submit_limit("X", Side::Buy, 100 * P, 10)
+        .unwrap();
+    let mut order = s.orders.remove(&id).unwrap();
+    s.fill(&mut order, 100 * P, 10, Execution::Taker(false))
+        .unwrap();
+    let asset = &s.assets["X"];
+    // cash in quote currency, notional/fees in RUB at rate 90
+    assert_eq!(asset.cash, -1000.0);
+    assert_eq!(asset.turnover, 90_000.0);
+    s.assets.get_mut("X").unwrap().mark = Some(101.0);
+    let summary = serde_json::to_value(s.summary("t".into(), 0)).unwrap();
+    let x = &summary["per_symbol"]["X"];
+    // (101 - 100) * 10 lots * 90 = 900 RUB gross
+    assert_eq!(x["pnl_gross"], 900.0);
+    assert_eq!(x["currency"], "USD");
+    assert_eq!(x["fx_rate"], 90.0);
+    // legacy config: no currency keys in summary
+    let root2 = tempfile::tempdir().unwrap();
+    let mut s2 = state(root2.path(), config());
+    s2.assets.get_mut("X").unwrap().mark = Some(100.0);
+    let summary = serde_json::to_value(s2.summary("t".into(), 0)).unwrap();
+    let x = &summary["per_symbol"]["X"];
+    assert!(x.get("currency").is_none());
+    assert!(x.get("fx_rate").is_none());
+}
+
+#[test]
+fn strategy_log_published_only_when_recorded() {
+    struct Recorder;
+    impl Strategy for Recorder {
+        fn on_packet(&mut self, ctx: &mut Ctx<'_>, _: &str, _: &BookView) -> Result<()> {
+            ctx.record("k", "v", 1.0, "t")
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut config = fixture(root.path());
+    config.strategy = "recorder".into();
+    let mut registry = Registry::new();
+    registry.register("recorder", |_| Ok(Box::new(Recorder)));
+    let path = run_with_registry(config.clone(), &registry).unwrap();
+    assert!(path.join("strategy_log.parquet").exists());
+    let mut registry = Registry::new();
+    registry.register("quiet", |_| {
+        struct Quiet;
+        impl Strategy for Quiet {}
+        Ok(Box::new(Quiet))
+    });
+    config.strategy = "quiet".into();
+    let path = run_with_registry(config, &registry).unwrap();
+    assert!(!path.join("strategy_log.parquet").exists());
 }

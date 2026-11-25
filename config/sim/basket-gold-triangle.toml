@@ -1,0 +1,59 @@
+# Run from the repository root: target\release\qr.exe sim --config config\sim\basket-gold-triangle.toml
+# Needs C:\QR_pipe\store (qr sync --book output) and C:\QR_pipe\moex_schedule.json.
+store = "C:/QR_pipe/store"
+out = "C:/QR_pipe/store"
+market = "futures"
+start = "2025-01-06"
+end = "2025-01-06"
+symbols = ["GLDRUB_TOM", "GDH5", "SiH5", "USDRUBF"]
+strategy = "basket"
+calendar = "C:/QR_pipe/moex_schedule.json"
+section_map = "config/instruments-map.toml"
+order_latency_ns = 1000000
+cancel_latency_ns = 1000000
+flatten = "none"
+bar = "1s"
+[symbol_markets]
+GLDRUB_TOM = "fx"
+[symbol_currency]
+GDH5 = "USD"
+[fx_rates.USD]
+symbol = "USDRUBF"
+[symbol_max_position]
+GLDRUB_TOM = 1000
+GDH5 = 40
+SiH5 = 100
+USDRUBF = 1
+[symbol_max_order_qty]
+GLDRUB_TOM = 200
+GDH5 = 40
+SiH5 = 100
+USDRUBF = 1
+[params]
+mode = "rolling"
+transform = "log"
+offset = 3.437320353045942
+size = 1000
+window_ns = 1800000000000
+entry_edge = 0.0015
+exit_edge = 0.0003
+trade_start = "10:30:00"
+trade_end = "18:30:00"
+cooldown_ns = 60000000000
+[[params.legs]]
+symbol = "GLDRUB_TOM"
+coef = 1.0
+role = "lead"
+style = "passive"
+clip = 200
+[[params.legs]]
+symbol = "GDH5"
+coef = -1.0
+role = "hedge"
+style = "market"
+[[params.legs]]
+symbol = "SiH5"
+coef = -1.0
+price_mult = 0.001
+role = "hedge"
+style = "market"

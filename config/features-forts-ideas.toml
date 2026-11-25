@@ -1,5 +1,18 @@
 bar = "event"
 session_policy = "reset_at_clearing"
+windows = ["10ms", "100ms", "1s", "10s"]
+bands = ["100ms", "500ms", "1s", "5s", "30s"]
+evbands = ["50:5", "200:20", "1000:100"]
+labels = [
+  "race1", "race2",
+  "tb:4:500ms", "tb:2:200ms",
+  "tb:4:100ms:500ms", "tb:4:500ms:1000ms",
+  "tb:4:1000ms:3000ms", "tb:4:3000ms:10000ms",
+  "tb:4:1000ms:mp",
+  "tb:1:act:50:5", "tb:2:act:200:20",
+  "tb:8:act:1000:100", "tb:20:act:5000:500",
+  "dir:100ms", "direv:50", "repl:500ms",
+]
 
 [l3]
 
@@ -14,5 +27,6 @@ event_ema_half_lives = [64, 256]
 trade_ema_half_lives = [8]
 activity_ema_half_lives = [64]
 time_windows = ["500ms", "2s"]
+custom_edges = ["10:1", "20:2", "50:5", "100:10", "200:20", "500:50", "1000:100", "5000:500"]
 
 [ideas.context]

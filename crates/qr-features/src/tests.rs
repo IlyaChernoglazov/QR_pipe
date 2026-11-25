@@ -104,7 +104,10 @@ fn clearing_resets_ofi_history_without_readding_resting_depth() {
         ),
         (event(2_000_000, 1, 'B', 2, 100, 3, None), evening, 2),
     ] {
-        if let Some(row) = book.apply_in_segment(&event, phase, segment).unwrap() {
+        if let Some(row) = book
+            .apply_in_segment(&event, phase, segment, true)
+            .unwrap()
+        {
             rows.push(row);
         }
     }
@@ -367,6 +370,7 @@ fn ideas_projection_clocks_and_context_golden() {
                     trade_ema_half_lives: vec![1],
                     activity_ema_half_lives: vec![1],
                     time_windows: vec!["5ms".into(), "10ms".into()],
+                    custom_edges: vec!["2:2".into()],
                 }),
                 context: Some(IdeasContextSpec::default()),
             }),

@@ -1,0 +1,14 @@
+bar = "event"
+session_policy = "reset_at_clearing"
+labels = ["seg:1:act:50:5:200:20:500:50"]
+
+[ideas.depth]
+mode = "tick_offsets"
+depths = [1, 4, 8]
+pressure_depth = 20
+decay = 0.8
+
+[ideas.clocks]
+custom_edges = ["50:5", "200:20", "500:50"]
+
+[ideas.context]

@@ -5,7 +5,11 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
 use serde_json::Value;
-use std::{fs::File, path::Path, sync::Arc};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub(crate) struct Table {
     writer: ArrowWriter<File>,
@@ -81,13 +85,28 @@ impl Table {
     }
 }
 pub(crate) struct Output {
+    dir: PathBuf,
     pub orders: Table,
     pub fills: Table,
     pub positions: Table,
+    strategy_log: Option<Table>,
 }
 impl Output {
-    pub(crate) fn new(dir: &Path) -> Result<Self> {
+    pub(crate) fn new(dir: &Path, fx: bool) -> Result<Self> {
         use DataType::*;
+        let mut position_fields = vec![
+            ("ts_ns", Int64),
+            ("symbol", Utf8),
+            ("position", Int64),
+            ("cash", Float64),
+            ("mid", Float64),
+            ("pnl_gross", Float64),
+            ("pnl_net", Float64),
+            ("fees", Float64),
+        ];
+        if fx {
+            position_fields.push(("fx_rate", Float64));
+        }
         Ok(Self {
             orders: Table::new(
                 &dir.join("orders.parquet"),
@@ -127,24 +146,44 @@ impl Output {
                     ("trade_through", Boolean),
                 ],
             )?,
-            positions: Table::new(
-                &dir.join("positions.parquet"),
+            positions: Table::new(&dir.join("positions.parquet"), &position_fields)?,
+            dir: dir.to_path_buf(),
+            strategy_log: None,
+        })
+    }
+    pub(crate) fn record(
+        &mut self,
+        ts_ns: i64,
+        kind: &str,
+        key: &str,
+        value: f64,
+        text: &str,
+    ) -> Result<()> {
+        if self.strategy_log.is_none() {
+            use DataType::*;
+            self.strategy_log = Some(Table::new(
+                &self.dir.join("strategy_log.parquet"),
                 &[
                     ("ts_ns", Int64),
-                    ("symbol", Utf8),
-                    ("position", Int64),
-                    ("cash", Float64),
-                    ("mid", Float64),
-                    ("pnl_gross", Float64),
-                    ("pnl_net", Float64),
-                    ("fees", Float64),
+                    ("kind", Utf8),
+                    ("key", Utf8),
+                    ("value", Float64),
+                    ("text", Utf8),
                 ],
-            )?,
-        })
+            )?);
+        }
+        self.strategy_log.as_mut().unwrap().push(
+            serde_json::json!({"ts_ns":ts_ns,"kind":kind,"key":key,"value":value,"text":text}),
+        )?;
+        Ok(())
     }
     pub(crate) fn close(self) -> Result<()> {
         self.orders.close()?;
         self.fills.close()?;
-        self.positions.close()
+        self.positions.close()?;
+        if let Some(log) = self.strategy_log {
+            log.close()?;
+        }
+        Ok(())
     }
 }

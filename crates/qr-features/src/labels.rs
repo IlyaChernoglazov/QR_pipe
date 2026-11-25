@@ -51,12 +51,27 @@ pub(crate) enum LabelKind {
         hi_ns: i64,
         mp: bool,
     },
+    TripleBarrierActivity {
+        ticks: f64,
+        events: i64,
+        lots: i64,
+        mp: bool,
+    },
     DirCal { ns: i64 },
     DirEv { n: i64 },
     Replenish { ns: i64 },
     MidAsOf {
         ns: i64,
         dead_zone: Option<f64>,
+    },
+    /// Chain of non-overlapping activity windows (i, j1], (j1, j2], ...
+    /// where j_k is the first packet accumulating edge_k's events+lots
+    /// after the origin packet i. Each window emits a binary "end mid moved
+    /// more than `ticks` from start mid" flag and that signed endpoint
+    /// difference in ticks (0 inside the dead zone).
+    ActivityChain {
+        ticks: f64,
+        edges: Arc<[(i64, i64)]>,
     },
 }
 
@@ -93,12 +108,41 @@ impl LabelKind {
                     (format!("{name}{sfx}_hit_ms"), DataType::Float64),
                 ]
             }
+            LabelKind::TripleBarrierActivity {
+                ticks,
+                events,
+                lots,
+                mp,
+            } => {
+                let t = *ticks as i64;
+                let name = format!("y_tb{t}t_e{events}v{lots}");
+                let sfx = if *mp { "_mp" } else { "" };
+                vec![
+                    (format!("{name}{sfx}"), DataType::Int16),
+                    (format!("{name}{sfx}_hit_ms"), DataType::Float64),
+                ]
+            }
             LabelKind::DirCal { ns } => vec![(format!("y_dir_{}ms", ns / 1_000_000), DataType::Int16)],
             LabelKind::DirEv { n } => vec![(format!("y_direv_{n}"), DataType::Int16)],
             LabelKind::Replenish { ns } => vec![
                 (format!("y_repl_bid_{}ms", ns / 1_000_000), DataType::Int16),
                 (format!("y_repl_ask_{}ms", ns / 1_000_000), DataType::Int16),
             ],
+            LabelKind::ActivityChain { ticks, edges } => {
+                let t = *ticks as i64;
+                let mut columns = Vec::with_capacity(edges.len() * 2);
+                for &(events, lots) in edges.iter() {
+                    columns.push((
+                        format!("y_move{t}t_e{events}v{lots}"),
+                        DataType::Int16,
+                    ));
+                    columns.push((
+                        format!("y_maxt_e{events}v{lots}"),
+                        DataType::Float64,
+                    ));
+                }
+                columns
+            }
         }
     }
 }
@@ -111,6 +155,11 @@ pub(crate) fn parse(specs: &[String]) -> Result<Vec<LabelKind>> {
             Ok(match parts.as_slice() {
                 ["race1"] => LabelKind::Race { level: 1 },
                 ["race2"] => LabelKind::Race { level: 2 },
+                ["tb", k, "act", e, v] => tb_act_kind(k, e, v, false)?,
+                ["tb", k, "act", e, v, flag] => {
+                    ensure!(*flag == "mp", "tb flag must be 'mp'");
+                    tb_act_kind(k, e, v, true)?
+                }
                 ["tb", k, t] => tb_kind(k, 0, t, false)?,
                 ["tb", k, a, b] if *b == "mp" => tb_kind(k, 0, a, true)?,
                 ["tb", k, a, b] => tb_kind(k, crate::bar_ns(a)?, b, false)?,
@@ -121,10 +170,55 @@ pub(crate) fn parse(specs: &[String]) -> Result<Vec<LabelKind>> {
                 ["dir", t] => LabelKind::DirCal { ns: crate::bar_ns(t)? },
                 ["direv", n] => LabelKind::DirEv { n: n.parse()? },
                 ["repl", t] => LabelKind::Replenish { ns: crate::bar_ns(t)? },
-                _ => anyhow::bail!("invalid label spec '{s}' (race1|race2|tb:k:T[:mp]|tb:k:LO:HI[:mp]|dir:T|direv:N|repl:T)"),
+                ["seg", k, "act", rest @ ..] => seg_kind(k, rest)?,
+                _ => anyhow::bail!("invalid label spec '{s}' (race1|race2|tb:k:T[:mp]|tb:k:LO:HI[:mp]|tb:k:act:E:V[:mp]|seg:k:act:E:V[:E:V]*|dir:T|direv:N|repl:T)"),
             })
         })
         .collect()
+}
+
+fn tb_act_kind(k: &str, e: &str, v: &str, mp: bool) -> Result<LabelKind> {
+    let events: i64 = e.parse()?;
+    let lots: i64 = v.parse()?;
+    ensure!(
+        events > 0 && lots > 0,
+        "tb activity edges must be positive"
+    );
+    Ok(LabelKind::TripleBarrierActivity {
+        ticks: k.parse()?,
+        events,
+        lots,
+        mp,
+    })
+}
+
+fn seg_kind(k: &str, rest: &[&str]) -> Result<LabelKind> {
+    ensure!(
+        rest.len() >= 2 && rest.len() % 2 == 0,
+        "seg needs one or more E:V edge pairs"
+    );
+    let ticks: f64 = k.parse()?;
+    ensure!(
+        ticks.is_finite() && ticks > 0.0,
+        "seg move threshold must be positive"
+    );
+    let mut edges = Vec::with_capacity(rest.len() / 2);
+    for pair in rest.chunks_exact(2) {
+        let events: i64 = pair[0].parse()?;
+        let lots: i64 = pair[1].parse()?;
+        ensure!(events > 0 && lots > 0, "seg activity edges must be positive");
+        edges.push((events, lots));
+    }
+    ensure!(
+        edges
+            .windows(2)
+            .all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1),
+        "seg edges must strictly increase in both events and lots"
+    );
+    Ok(LabelKind::ActivityChain {
+        ticks,
+        edges: edges.into(),
+    })
 }
 
 fn tb_kind(k: &str, lo_ns: i64, hi: &str, mp: bool) -> Result<LabelKind> {
@@ -154,6 +248,7 @@ struct Pkt {
     a2p: i64,
     a2q: i64,
     nev: i64,
+    vol: i64,
 }
 
 struct Sparse {
@@ -247,6 +342,7 @@ impl Labels {
             a2p: conv(row.ask2_px, i64::MIN),
             a2q: conv(row.ask2_qty, 0),
             nev: row.n_events as i64,
+            vol: row.volume,
         });
     }
     pub(crate) fn column_specs(kinds: &[LabelKind]) -> Vec<(String, DataType)> {
@@ -545,6 +641,73 @@ impl Labels {
                         Arc::new(Float64Array::from(hit)) as ArrayRef,
                     ));
                 }
+                LabelKind::TripleBarrierActivity {
+                    ticks,
+                    events,
+                    lots,
+                    mp,
+                } => {
+                    let (px, smin, smax) = if mp {
+                        (&mpv, &mp_min, &mp_max)
+                    } else {
+                        (&mid, &mid_min, &mid_max)
+                    };
+                    let b = ticks * self.specs.tick(&self.symbol);
+                    let mut cum_ev = Vec::with_capacity(n);
+                    let mut cum_vol = Vec::with_capacity(n);
+                    let (mut ae, mut av) = (0i64, 0i64);
+                    for p in &self.pkts {
+                        ae += p.nev;
+                        av += p.vol;
+                        cum_ev.push(ae);
+                        cum_vol.push(av);
+                    }
+                    let mut lbl = Vec::with_capacity(n);
+                    let mut hit = Vec::with_capacity(n);
+                    for i in 0..n {
+                        if !px[i].is_finite() {
+                            lbl.push(None);
+                            hit.push(None);
+                            continue;
+                        }
+                        // horizon: first packet where BOTH >= `events` raw events
+                        // and >= `lots` traded lots accumulated strictly after i
+                        let j_ev =
+                            cum_ev.partition_point(|&c| c < cum_ev[i] + events);
+                        let j_vl =
+                            cum_vol.partition_point(|&c| c < cum_vol[i] + lots);
+                        let j_t = j_ev.max(j_vl);
+                        let up = px[i] + b;
+                        let lo = px[i] - b;
+                        let j_up = smax.first_violation(i + 1, n, |m| m < up);
+                        let j_lo = smin.first_violation(i + 1, n, |m| m > lo);
+                        let (l, j) = if j_up <= j_lo && j_up < j_t {
+                            (Some(1), j_up)
+                        } else if j_lo < j_up && j_lo < j_t {
+                            (Some(-1), j_lo)
+                        } else if j_up == j_lo && j_up < j_t {
+                            let d = px[j_up] - px[i];
+                            (Some(if d > 0.0 { 1 } else { -1 }), j_up)
+                        } else if j_t < n {
+                            (Some(0), j_t)
+                        } else {
+                            (None, n)
+                        };
+                        lbl.push(l);
+                        hit.push((j < n).then(|| (ts[j] - ts[i]) as f64 / 1e6));
+                    }
+                    let t = ticks as i64;
+                    let name = format!("y_tb{t}t_e{events}v{lots}");
+                    let sfx = if mp { "_mp" } else { "" };
+                    label_cols.push((
+                        format!("{name}{sfx}"),
+                        Arc::new(Int16Array::from(lbl)) as ArrayRef,
+                    ));
+                    label_cols.push((
+                        format!("{name}{sfx}_hit_ms"),
+                        Arc::new(Float64Array::from(hit)) as ArrayRef,
+                    ));
+                }
                 LabelKind::DirCal { ns } => {
                     let mut lbl = Vec::with_capacity(n);
                     for i in 0..n {
@@ -639,6 +802,66 @@ impl Labels {
                             format!("y_repl_ask_{}ms", ns / 1_000_000)
                         };
                         label_cols.push((name, Arc::new(Int16Array::from(lbl)) as ArrayRef));
+                    }
+                }
+                LabelKind::ActivityChain {
+                    ticks,
+                    ref edges,
+                } => {
+                    let tick = self.specs.tick(&self.symbol);
+                    let barrier = ticks * tick;
+                    let eps = barrier.abs() * 1e-9;
+                    let mut cum_ev = Vec::with_capacity(n);
+                    let mut cum_vol = Vec::with_capacity(n);
+                    let (mut ae, mut av) = (0i64, 0i64);
+                    for p in &self.pkts {
+                        ae += p.nev;
+                        av += p.vol;
+                        cum_ev.push(ae);
+                        cum_vol.push(av);
+                    }
+                    let m = edges.len();
+                    let mut moves: Vec<Vec<Option<i16>>> =
+                        (0..m).map(|_| Vec::with_capacity(n)).collect();
+                    let mut maxts: Vec<Vec<Option<f64>>> =
+                        (0..m).map(|_| Vec::with_capacity(n)).collect();
+                    for i in 0..n {
+                        // window k covers packets (start, end], where `end` is
+                        // the first packet accumulating edge k's events+lots
+                        // after the origin i, and `start` is the previous
+                        // window's end (or i itself). The label is the mid
+                        // difference between the window's end and start.
+                        let mut start = i;
+                        for (k, &(events, lots)) in edges.iter().enumerate() {
+                            let j_ev =
+                                cum_ev.partition_point(|&c| c < cum_ev[i] + events);
+                            let j_vl =
+                                cum_vol.partition_point(|&c| c < cum_vol[i] + lots);
+                            let end = j_ev.max(j_vl);
+                            if end >= n || !mid[start].is_finite() || !mid[end].is_finite() {
+                                moves[k].push(None);
+                                maxts[k].push(None);
+                            } else {
+                                // endpoint difference only: anything that
+                                // happened inside the window is irrelevant
+                                let d = mid[end] - mid[start];
+                                let moved = d.abs() > barrier + eps;
+                                moves[k].push(Some(moved as i16));
+                                maxts[k].push(Some(if moved { d / tick } else { 0.0 }));
+                            }
+                            start = end;
+                        }
+                    }
+                    let t = ticks as i64;
+                    for (k, &(events, lots)) in edges.iter().enumerate() {
+                        label_cols.push((
+                            format!("y_move{t}t_e{events}v{lots}"),
+                            Arc::new(Int16Array::from(moves[k].clone())) as ArrayRef,
+                        ));
+                        label_cols.push((
+                            format!("y_maxt_e{events}v{lots}"),
+                            Arc::new(Float64Array::from(maxts[k].clone())) as ArrayRef,
+                        ));
                     }
                 }
             }
@@ -791,8 +1014,16 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(k.len(), 9);
+        let k = parse(&[
+            "tb:2:act:50:5".into(),
+            "tb:1:act:200:20:mp".into(),
+        ])
+        .unwrap();
+        assert_eq!(k.len(), 2);
         assert!(parse(&["tb:4".into()]).is_err());
         assert!(parse(&["tb:4:500ms:100ms".into()]).is_err());
+        assert!(parse(&["tb:2:act:0:5".into()]).is_err());
+        assert!(parse(&["tb:2:act:50".into()]).is_err());
         assert!(parse(&["race3".into()]).is_err());
     }
 
@@ -895,6 +1126,37 @@ mod tests {
     }
 
     #[test]
+    fn triple_barrier_activity_horizon() {
+        // tb:2:act:4:3 — horizon is the first packet where both >=4 raw events
+        // and >=3 lots accumulated after the origin (tick=1, barrier +/-2).
+        let mut l =
+            Labels::new(&["tb:2:act:4:3".into()], Arc::new(SpecMap::uniform(1.0)))
+                .unwrap();
+        for (r, nev, vol) in [
+            (row(0, 100.0, 100, 10, 101, 10), 1, 0),
+            (row(1, 102.0, 102, 10, 103, 10), 1, 0),
+            (row(2, 102.0, 102, 10, 103, 10), 1, 0),
+            (row(3, 100.0, 100, 10, 101, 10), 1, 0),
+            (row(4, 100.0, 100, 10, 101, 10), 1, 3),
+            (row(5, 100.0, 100, 10, 101, 10), 0, 0),
+        ] {
+            let mut r = r;
+            r.n_events = nev;
+            r.volume = vol;
+            l.push(&r);
+        }
+        let (_, cols) = l.resolve();
+        // row0: up=102 hit at row1, before horizon (row4: ev=4 at row3, lots=3 at row4) -> 1
+        assert_eq!(i16col(&cols, "y_tb2t_e4v3", 0), Some(1));
+        // row1: up=104 lo=100; mid stays 102/100: lo hit at row3? 100<=100 yes -> -1
+        assert_eq!(i16col(&cols, "y_tb2t_e4v3", 1), Some(-1));
+        // row3: barriers 102/98 never hit; horizon needs ev>=4 (rows4,5 give 1) -> None
+        assert_eq!(i16col(&cols, "y_tb2t_e4v3", 3), None);
+        // row4/5: horizon unreachable -> None
+        assert_eq!(i16col(&cols, "y_tb2t_e4v3", 5), None);
+    }
+
+    #[test]
     fn triple_barrier_semantics() {
         // mids: 0:+0, 1:+0, 2:+4 hits upper barrier(2 ticks*1=2? use ticks=2)
         // barrier: mid_i +/- 2. For i0 mid=100, up=102, lo=98.
@@ -913,5 +1175,61 @@ mod tests {
         // i0: j_up=2 (102>=102), j_lo=4 (98<=98), j_t=5 -> label 1 at j=2
         assert_eq!(smax.first_violation(1, 5, |m| m < 102.), 2);
         assert_eq!(smin.first_violation(1, 5, |m| m > 98.), 4);
+    }
+
+    fn f64col(cols: &[(String, ArrayRef)], name: &str, i: usize) -> Option<f64> {
+        let (_, arr) = cols.iter().find(|(n, _)| n == name).unwrap();
+        arr.as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .iter()
+            .nth(i)
+            .unwrap()
+    }
+
+    #[test]
+    fn activity_chain_segments() {
+        // seg:1:act:4:3:8:6 — one event and one lot per packet, so edge
+        // (4,3) resolves at i+4 and edge (8,6) at i+8. Windows are
+        // (i, i+4] and (i+4, i+8]; the label is the mid difference between
+        // each window's end and start, dead-zoned at +/-1 tick.
+        let mut l = Labels::new(
+            &["seg:1:act:4:3:8:6".into()],
+            Arc::new(SpecMap::uniform(1.0)),
+        )
+        .unwrap();
+        for (i, mid) in [100., 100., 105., 100., 100., 102., 102., 102., 102., 102.]
+            .into_iter()
+            .enumerate()
+        {
+            let mut r = row(i as i64, mid, 100, 10, 101, 10);
+            r.n_events = 1;
+            r.volume = 1;
+            l.push(&r);
+        }
+        let (_, cols) = l.resolve();
+        // row0: seg1 (0,4] spiked to 105 inside but ends at 100 -> 0/0
+        assert_eq!(i16col(&cols, "y_move1t_e4v3", 0), Some(0));
+        assert_eq!(f64col(&cols, "y_maxt_e4v3", 0), Some(0.0));
+        // row0: seg2 (4,8] ends 102 vs start 100 -> +2 ticks
+        assert_eq!(i16col(&cols, "y_move1t_e8v6", 0), Some(1));
+        assert_eq!(f64col(&cols, "y_maxt_e8v6", 0), Some(2.0));
+        // row1: seg1 (1,5] ends 102 vs start 100 -> +2
+        assert_eq!(i16col(&cols, "y_move1t_e4v3", 1), Some(1));
+        assert_eq!(f64col(&cols, "y_maxt_e4v3", 1), Some(2.0));
+        // row1: seg2 (5,9] ends 102 vs start 102 -> 0/0
+        assert_eq!(i16col(&cols, "y_move1t_e8v6", 1), Some(0));
+        assert_eq!(f64col(&cols, "y_maxt_e8v6", 1), Some(0.0));
+        // row2: seg1 (2,6] ends 102 vs start 105 -> -3 ticks
+        assert_eq!(i16col(&cols, "y_move1t_e4v3", 2), Some(1));
+        assert_eq!(f64col(&cols, "y_maxt_e4v3", 2), Some(-3.0));
+        // row2: seg2 horizon i+8=10 is past the day -> None
+        assert_eq!(i16col(&cols, "y_move1t_e8v6", 2), None);
+        // row5: seg1 (5,9] flat 102 -> 0/0
+        assert_eq!(i16col(&cols, "y_move1t_e4v3", 5), Some(0));
+        assert_eq!(f64col(&cols, "y_maxt_e4v3", 5), Some(0.0));
+        // row8: seg1 horizon i+4=12 unreachable -> None
+        assert_eq!(i16col(&cols, "y_move1t_e4v3", 8), None);
+        assert_eq!(f64col(&cols, "y_maxt_e4v3", 8), None);
     }
 }

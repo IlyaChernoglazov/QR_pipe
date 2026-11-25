@@ -4,6 +4,138 @@ Feature bars: [definitions, CLI and timestamp-aware Python returns](docs/FEATURE
 Event-driven simulation: [execution model, configuration and Python tools](docs/SIM.md).
 Incremental raw conversion: [qr sync, manifests, restart and Windows wrapper](docs/SYNC.md).
 ML research example: [Windows/Jupyter setup, walk-forward and signal-to-L3 workflow](docs/RESEARCH.md).
+N-leg arbitrage (`basket` strategy, multi-market, USD-quoted futures): [docs/SIM.md](docs/SIM.md).
+
+## Новый ПК (Windows): от сырых данных до ноутбуков
+
+Все пути ниже соответствуют рабочей раскладке. Ноутбуки и скрипты по умолчанию
+ожидают корень данных `C:\QR_pipe`; скрипты принимают другой корень через
+переменную `QR_ROOT`.
+
+```text
+C:\QR_pipe\
+  qr_pipe\                         <- этот репозиторий (git clone)
+  raw\futures\2025\202501_fut_log.7z
+  raw\fx\2025\OrderLog20250106.zip
+  raw\stock\2025\OrderLog20250106.zip
+  moex_schedule.json               <- создаёт scripts\setup_python.cmd
+  store\  store_test\  logs\       <- создаются шагами ниже
+```
+
+Рынок определяется **папкой** (`futures`/`fx`/`stock`), а не содержимым файла.
+Для stock/FX имя файла должно содержать `OrderLogYYYYMMDD` (в колонке TIME нет даты).
+Нужно около 80 ГБ свободного места: raw ≈ 9.5 ГБ, store ≈ 31 ГБ, store_test ≈ 12 ГБ,
+плюс временное место под внешнюю сортировку текущего дня.
+
+### 0. Установить один раз
+
+1. **Git**.
+2. **Visual Studio Build Tools 2022** с нагрузкой «Desktop development with C++»
+   (MSVC + Windows SDK), затем **Rust** через rustup: toolchain `stable-x86_64-pc-windows-msvc`.
+3. **Python 3.12 x64** с python.org (с Python Launcher `py`).
+4. **7-Zip**. `7z.exe` должен быть в `PATH`, иначе на шаге 3 добавьте
+   `--sevenzip "C:\Program Files\7-Zip\7z.exe"`. Нужен для фьючерсного архива `.7z`.
+
+Проверка: `git --version`, `cargo --version`, `py -3.12 --version`, `7z`.
+
+### 1. Код и сборка
+
+```bat
+git clone https://github.com/IlyaChernoglazov/QR_pipe.git C:\QR_pipe\qr_pipe
+cd /d C:\QR_pipe\qr_pipe
+cargo build --release
+target\release\qr.exe --help
+```
+
+Результат: `C:\QR_pipe\qr_pipe\target\release\qr.exe`. Его используют скрипты,
+Python (`qr_pipe.sim`) и ноутбуки. После каждого `git pull` повторите `cargo build --release`.
+
+### 2. Python-окружение, Jupyter kernel и календарь
+
+```bat
+scripts\setup_python.cmd
+```
+
+Скрипт создаёт `python\.venv` (Python 3.12) и ставит `qr_pipe` в editable-режиме
+вместе с extras `research,dev` (polars, pandas, catboost, scikit-learn, jupyterlab…).
+Затем регистрирует kernel `qr_pipe (Python 3.12)`. Если календаря
+`C:\QR_pipe\moex_schedule.json` нет, скрипт восстанавливает его из
+`tests\fixtures\moex_schedule.json.gz` (это тот же файл).
+
+### 3. Конвертация сырых данных: raw → store
+
+```bat
+scripts\sync.cmd --dry-run --book --features 1s
+scripts\sync.cmd --book --features 1s
+```
+
+`--dry-run` только печатает план: на новом ПК все три источника должны быть в статусе `new`.
+Флаги `--book --features 1s` входят в отпечаток манифеста, поэтому в dry-run
+указывайте те же флаги, что и в настоящем прогоне. Без них готовые источники
+покажутся как `changed`.
+Полный прогон для каждого торгового дня строит:
+- `raw_events` и `reports`;
+- L3-книги: `top_of_book`, `lob_snapshots`;
+- `features/bar=1s`.
+
+Ожидаемое покрытие: futures — 20 торговых дней 2025-01-03…2025-01-31, fx и stock — 2025-01-06.
+На текущей машине фьючерсный месяц занял около 5 часов, fx/stock — минуты.
+Лог пишется в `C:\QR_pipe\logs\sync_*.log`.
+
+Прогон можно прерывать: при повторном запуске готовые дни пропускаются, источники
+со статусом `done` не открываются. В конце напечатайте план ещё раз
+(`scripts\sync.cmd --dry-run --book --features 1s`) — все источники должны быть `done`. Подробнее: [docs/SYNC.md](docs/SYNC.md).
+
+### 4. Исследовательский store_test (SiH5, 2025-01-22/23)
+
+```bat
+scripts\build_store_test.cmd
+```
+
+Скрипт выполняет три действия:
+1. копирует `raw_events` двух дней из `store`;
+2. строит ideas-признаки и seg-метки по `config\features-forts-custom.toml`
+   (`--symbols SiH5 --main-session`);
+3. экспортирует ML-датасет `store_test\ml_datasets\ideas_custom_v2`
+   (`python\notebooks\examples\export_ml_dataset.py`).
+
+### 5. Проверка
+
+```bat
+cargo test --workspace
+python\.venv\Scripts\python.exe -m pytest python\tests -q
+```
+
+Python-тесты сами собирают временный store из `tests\fixtures`, реальные данные им не нужны.
+Сейчас на Windows 4 теста известны как падающие, остальные должны проходить:
+- 2 теста в `test_research.py`/`test_features.py` сравнивают пути с `/`;
+- 2 сценария `test_event_notebook_backfills_labels…` устарели после добавления `labels`
+  в `config\features-forts-ideas.toml`.
+
+### 6. Ноутбуки
+
+```bat
+cd /d C:\QR_pipe\qr_pipe\python
+.venv\Scripts\jupyter.exe lab
+```
+
+Выберите kernel `qr_pipe (Python 3.12)`. В VS Code выберите интерпретатор
+`python\.venv\Scripts\python.exe`. Ноутбуки хранятся без outputs — выполните Run All.
+
+| Ноутбук (`python/notebooks/…`) | Нужные данные | Примечание |
+|---|---|---|
+| `examples/funding_arb_cnyrubf.ipynb` | store: futures + fx 2025-01-06 (`top_of_book`, `raw_events`) | сам запускает `qr sim` (basket, N=2) |
+| `examples/basket_gold_triangle.ipynb` | то же (GLDRUB_TOM, GDH5, SiH5, USDRUBF) | 3 ноги, log-спред, USD-фьючерс, около 3 минут |
+| `examples/clocks_forts.ipynb` | store: futures `raw_events` | сам строит `features/bar=event` |
+| `examples/clocks_si_month.ipynb`, `clocks_rolling_si*.ipynb` | store: futures `raw_events` | |
+| `examples/ml_forts_event.ipynb` | store (futures) | сам строит features + labels (`features-forts-targets.toml`), долгий |
+| `examples/validate_dataset.ipynb`, `validate_ideas_dataset.ipynb` | store_test (шаг 4) | |
+| `examples/ml_ideas_dataset.ipynb` | `store_test\ml_datasets\ideas_custom_v2` | CatBoost |
+| `templates/01–03_*.ipynb` | переменная `QR_STORE` | шаблоны качества данных/OFI/LOB |
+
+Симуляции без ноутбука (из корня репозитория):
+`target\release\qr.exe sim --config config\sim\funding-cnyrubf.toml` и `config\sim\basket-gold-triangle.toml`.
+Результаты пишутся в `C:\QR_pipe\store\runs\sim-v1-<id>\`.
 
 Rust research pipeline for MOEX Full Orders Log **Type A** (stock, FX,
 FORTS), with L3 order-book reconstruction and optional calendar phase labels.

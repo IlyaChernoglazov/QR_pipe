@@ -5,7 +5,12 @@ use arrow_array::{
 };
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use qr_core::Event;
-use std::{cmp::Reverse, collections::BinaryHeap, fs::File, path::PathBuf};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap},
+    fs::File,
+    path::PathBuf,
+};
 
 fn string(array: &dyn Array, row: usize) -> Result<&str> {
     if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
@@ -122,25 +127,47 @@ impl Stream {
         }
     }
 }
+fn key(event: &Event, rank: usize, stream: usize, multi: bool) -> (u64, u64, u64, usize) {
+    if multi {
+        (
+            (event.ts_ns as u64) ^ (1u64 << 63),
+            rank as u64,
+            event.seq,
+            stream,
+        )
+    } else {
+        (event.seq, 0, 0, stream)
+    }
+}
 pub(crate) struct Replay {
     streams: Vec<Stream>,
     heads: Vec<Option<Event>>,
-    heap: BinaryHeap<Reverse<(u64, usize)>>,
-    last: Option<u64>,
+    ranks: Vec<usize>,
+    multi: bool,
+    heap: BinaryHeap<Reverse<(u64, u64, u64, usize)>>,
+    last: BTreeMap<usize, u64>,
 }
 impl Replay {
-    pub(crate) fn new(files: &[PathBuf], symbols: &[String]) -> Result<Self> {
+    pub(crate) fn new(
+        files: &[Vec<PathBuf>],
+        symbols: &[String],
+        ranks: &[usize],
+        multi: bool,
+    ) -> Result<Self> {
+        ensure!(files.len() == symbols.len() && ranks.len() == symbols.len());
         let mut result = Self {
             streams: Vec::new(),
             heads: Vec::new(),
+            ranks: Vec::from(ranks),
+            multi,
             heap: BinaryHeap::new(),
-            last: None,
+            last: BTreeMap::new(),
         };
         for (i, symbol) in symbols.iter().enumerate() {
             let mut stream = Stream {
                 symbol: symbol.clone(),
                 id: i.try_into()?,
-                files: Vec::from(files).into_iter(),
+                files: files[i].clone().into_iter(),
                 reader: None,
                 batch: None,
                 row: 0,
@@ -148,26 +175,37 @@ impl Replay {
             };
             let event = stream.next()?;
             if let Some(e) = &event {
-                result.heap.push(Reverse((e.seq, i)));
+                result.heap.push(Reverse(key(e, result.ranks[i], i, multi)));
             }
             result.heads.push(event);
             result.streams.push(stream);
         }
         Ok(result)
     }
+    pub(crate) fn head(&self, stream: usize) -> Option<&Event> {
+        self.heads[stream].as_ref()
+    }
     pub(crate) fn next(&mut self) -> Result<Option<Event>> {
-        let Some(Reverse((seq, i))) = self.heap.pop() else {
+        let Some(Reverse((_, _, _, i))) = self.heap.pop() else {
             return Ok(None);
         };
-        ensure!(
-            self.last.is_none_or(|last| seq > last),
-            "duplicate/backwards global seq"
-        );
-        self.last = Some(seq);
         let event = self.heads[i].take();
+        let rank = self.ranks[i];
+        if let Some(e) = &event {
+            let ok = self.last.get(&rank).is_none_or(|last| e.seq > *last);
+            ensure!(
+                ok,
+                if self.multi {
+                    "duplicate/backwards seq within market emission order"
+                } else {
+                    "duplicate/backwards global seq"
+                }
+            );
+            self.last.insert(rank, e.seq);
+        }
         self.heads[i] = self.streams[i].next()?;
         if let Some(e) = &self.heads[i] {
-            self.heap.push(Reverse((e.seq, i)));
+            self.heap.push(Reverse(key(e, rank, i, self.multi)));
         }
         Ok(event)
     }

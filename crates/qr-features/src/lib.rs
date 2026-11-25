@@ -191,6 +191,7 @@ struct Accumulator {
     interval: i64,
     large_lots: i64,
     packet_ts: Option<i64>,
+    packet_main: bool,
     previous: Depth,
     touched: HashMap<u64, bool>,
     trades: HashMap<u64, Trade>,
@@ -235,6 +236,7 @@ impl Accumulator {
             interval,
             large_lots,
             packet_ts: None,
+            packet_main: false,
             previous: Depth {
                 bids: Vec::new(),
                 asks: Vec::new(),
@@ -270,13 +272,14 @@ impl Accumulator {
     }
     #[cfg(test)]
     fn apply(&mut self, event: &Event, phase: Phase) -> Result<Option<Row>> {
-        self.apply_in_segment(event, phase, 0)
+        self.apply_in_segment(event, phase, 0, true)
     }
     fn apply_in_segment(
         &mut self,
         event: &Event,
         phase: Phase,
         segment: usize,
+        main: bool,
     ) -> Result<Option<Row>> {
         let mut completed = None;
         if let Some(ts) = self.packet_ts {
@@ -310,6 +313,7 @@ impl Accumulator {
             self.row.ts_ns = self.end(event.ts_ns)?;
         }
         self.packet_ts = Some(event.ts_ns);
+        self.packet_main = main;
         self.row.calculation_segment = segment;
         self.row.packet_seq = event.seq;
         self.row.n_events += 1;
@@ -454,7 +458,9 @@ impl Accumulator {
             self.row.mid_hi = Some(self.row.mid_hi.map_or(mid, |h| h.max(mid)));
             self.row.mid_lo = Some(self.row.mid_lo.map_or(mid, |l| l.min(mid)));
         }
-        if let Some(ideas) = &mut self.ideas {
+        if self.packet_main
+            && let Some(ideas) = &mut self.ideas
+        {
             ideas.raw(event, mid_sum);
         }
         self.last_event_ts = Some(event.ts_ns);
@@ -496,6 +502,7 @@ impl Accumulator {
                 Some(trade.rows[0].1)
             };
             if let Some(ideas) = &mut self.ideas
+                && self.packet_main
                 && trade.last_index != 0
             {
                 ideas.print(IdeasPrint {
@@ -519,12 +526,16 @@ impl Accumulator {
         if self.interval == 0 {
             write_depth(&mut self.row, &depth);
         }
-        if let Some(l3) = &mut self.l3 {
+        if self.packet_main
+            && let Some(l3) = &mut self.l3
+        {
             l3.close_packet(&mut self.row, &self.book, &depth);
         }
         add(&mut self.row.ofi, ofi(&self.previous, &depth, 1)?)?;
         add(&mut self.row.ofi_l5, ofi(&self.previous, &depth, 5)?)?;
-        if let Some(ideas) = &mut self.ideas {
+        if self.packet_main
+            && let Some(ideas) = &mut self.ideas
+        {
             ideas.close_packet(&mut self.row, &self.book, &depth);
         }
         self.row.bid_px = depth.bids.first().map(|q| q.price);
@@ -940,10 +951,12 @@ fn write_serial(
             FeatureSessionPolicy::Carry => 0,
             FeatureSessionPolicy::ResetAtClearing => phases.clearing_segment(name, event.ts_ns)?,
         };
+        let main = !phases.config.main_session
+            || matches!(&phase, Phase::Continuous(name) if name.as_ref() == "main");
         if let Some(row) = state
             .as_mut()
             .unwrap()
-            .apply_in_segment(&event, phase, segment)?
+            .apply_in_segment(&event, phase, segment, main)?
         {
             if emit(row, &mut phases, &mut writer, &mut engine, labels.as_mut())? {
                 summary.rows += 1;

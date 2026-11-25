@@ -79,6 +79,131 @@ is logged to stderr and `summary.phase_rules`. The phase label is
 `continuous:fallback:<window>`. Both submission and activation require a
 tradable phase, and every fill asserts this invariant.
 
+## Multi-market runs
+
+One run can replay symbols from different markets so cross-market strategies
+(for example a future against its underlying) share one clock and one strategy
+instance. `market` remains the default; `[symbol_markets]` overrides it per
+symbol:
+
+```toml
+market = "futures"
+symbols = ["CNYRUBF", "CNYRUB_TOM"]
+[symbol_markets]
+CNYRUB_TOM = "fx"
+[symbol_max_position]
+CNYRUBF = 10
+CNYRUB_TOM = 10000
+[symbol_max_order_qty]
+CNYRUBF = 10
+CNYRUB_TOM = 10000
+```
+
+Rules:
+
+- `symbol_markets` maps a configured symbol to `stock`/`fx`/`futures`;
+  unlisted symbols use `market`. `symbol_max_position`/`symbol_max_order_qty`
+  similarly override the global risk limits per symbol. All three maps are
+  omitted from `run.toml` when empty, so single-market configs keep identical
+  canonical fingerprints. A calendar is required whenever **any** symbol is
+  futures.
+- Each day loads `raw_events/market=M/date=D` for every distinct market used;
+  each partition must exist and contributes its files to `data_versions.json`.
+  Every symbol streams only files of its own market.
+- Single-market merge order is unchanged (global `seq`). With more than one
+  market, heads merge by `(ts_ns, market_rank, seq)` where `market_rank` is the
+  market's index in the sorted distinct market list; equal-timestamp events
+  from all markets still complete into the same packet before callbacks. The
+  seq monotonicity check is enforced per market in emitted order; the global
+  timestamp-regression check is unchanged.
+- The replay window is computed per market exactly as for a single-market run
+  (futures: first event floored to seconds through the earliest boundary that
+  belongs to the next trading day; others: the civil day). The global loop
+  spans `[min start, max end)` and each symbol's phase resolves to `Closed`
+  outside its own market's window, so e.g. a spot leg is not tradable during
+  the previous evening's futures session and a futures leg is not tradable
+  after its trading day ends. Session-end flattening therefore only touches
+  the symbol whose session ended — pair strategies that hold overnight risk
+  should use `flatten = "none"`.
+- Fees are looked up by the fill's symbol market in `[fees]`; lot multipliers
+  stay per symbol.
+- `data_versions.json` reports `model-3` and `summary.json` `model_version` 3
+  for multi-market runs.
+
+## Quantity steps and foreign quote currencies
+
+`symbol_qty_step` maps a symbol to its minimum lot step (>0); submissions are
+rejected with `qty step` when `qty % step != 0`. `symbol_currency` maps a
+symbol to its quote currency (default `RUB`); a non-RUB currency is allowed
+only for `futures` symbols. Every non-RUB currency in use needs an entry in
+`fx_rates`:
+
+```toml
+[symbol_currency]
+GDH5 = "USD"
+[fx_rates.USD]
+symbol = "USDRUBF"   # or: constant = 90.0
+mult = 1.0           # optional, default 1.0
+```
+
+Exactly one of `symbol`/`constant` per currency; a `symbol` source must itself
+be in `symbols` and contributes its latest mark times `mult`. Submissions are
+rejected with `no fx rate` until the rate symbol has a mark. Fill notionals,
+fees and turnover are in RUB at the fill-time rate; the asset cash ledger stays
+in quote currency and PnL is converted at the **current** rate each snapshot
+(the exchange converts variation margin at each clearing's rate: identical
+intraday, an approximation across days). When `symbol_currency` is non-empty,
+`positions.parquet` gains an `fx_rate` column and `summary.json` per-symbol
+entries gain `currency`/`fx_rate` keys; when empty the schema is unchanged.
+All of `symbol_qty_step`, `symbol_currency` and `fx_rates` are omitted from
+`run.toml` when empty.
+
+## Strategy log
+
+`Ctx::record(kind, key, value, text)` appends a row to `strategy_log.parquet`
+(`ts_ns`, `kind`, `key`, `value`, `text`). The file is created lazily and
+published only when at least one row was recorded, so runs of strategies that
+never record keep the original artifact set. Python `load_run` exposes it as
+`Run.strategy_log` (`None` when absent). The `basket` strategy records its
+decisions, rolling deviations and hedge targets there.
+
+## `basket`: N-leg spread arbitrage
+
+`basket` trades an arbitrary linear or log spread over `[[params.legs]]`
+(2+ distinct symbols, exactly one `role = "lead"`). With `x_i =
+price_mult_i * mid_i` (or `ln(price_mult_i * mid_i)` under
+`transform = "log"`), the spread is `S = offset + Σ coef_i * x_i` and the
+basket is sold when the spread is rich. Execution per leg: `style = "passive"`
+joins the best own-side price and requotes on moves (clip per order, `clip`
+defaults to the leg's `max_order_qty`); `style = "market"` sends clipped
+market orders. A passive hedge leg that stays off target longer than
+`max_unhedged_ns` (default 1 s) is finished with market orders. The hedge
+vector `q_i` — signed source lots per basket unit — is frozen at each entry
+using the current mids and FX rates (`coef_i*price_mult_i/(lot_i*rate_i)`
+linear, `coef_i/(p_i*price_mult_i*lot_i*rate_i)` log) and hedge targets are
+`round_half_away(q_i * filled_baskets / step_i) * step_i`. Lead orders are
+gated on every leg being tradable with a valid book and all FX rates
+available; hedges act on their own leg's validity. `size` is the absolute lead
+target in lead source lots at full signal.
+
+Modes (`params.mode`):
+
+- `once`: accumulates an independent mid TWAP per leg over
+  `[twap_start, entry_time)` MSK, trades at `entry_time` when `|S| >= min_edge`
+  and `S != 0`, cancels the lead at `entry_deadline` and optionally finishes
+  it with market orders (`finish_with_market`, default true), then holds.
+- `rolling`: keeps an exact time-weighted average of `S` over `window_ns`
+  between callbacks; enters when `dev = S_now − avg` exceeds `entry_edge`
+  (sign `−sign(dev)`), exits to flat when `|dev| <= exit_edge` or `dev` flips
+  sign. Entries only inside `[trade_start, trade_end)` MSK; at `trade_end` the
+  position is unwound with the lead forced to market. `cooldown_ns` applies
+  after every target change.
+- `file`: replays a parquet signal (`known_at_ns` Int64, `target` Float64,
+  strictly increasing; targets clipped to `[-1, 1]`) that becomes active
+  `signal_latency_ns` after `known_at_ns`; lead target =
+  `round(target * size) * sign(q_lead)`. The signal file digest is added to
+  `data_versions.json`.
+
 ## Strategy API and latency
 
 `Strategy` provides `on_start_day`, `on_packet`, `on_trade`, `on_fill`,
@@ -189,6 +314,13 @@ rolling event-time window, enters by market when absolute OFI exceeds threshold,
 then requests a market exit after the hold timer. Only one exposure/working order
 per symbol is allowed by this strategy. The first packet has zero strategy OFI.
 Both examples are intended to exercise execution, not demonstrate profitability.
+
+`signal`: trades a precomputed per-symbol score parquet with entry/exit
+thresholds, latency and expiry.
+
+`basket`: see the dedicated section above — universal N-leg spread arbitrage
+with linear/log transforms, per-leg passive/market execution and
+foreign-currency-quoted legs.
 
 ## Python
 

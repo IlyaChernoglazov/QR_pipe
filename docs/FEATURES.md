@@ -207,6 +207,28 @@ falls back to an older mid. Label censoring is independent of the feature
 `session_policy`. For intraday training splits, purge origins whose
 `ts_ns + H` reaches the held-out interval.
 
+### Chained activity-window labels (`seg`)
+
+`labels = ["seg:k:act:E1:V1[:E2:V2]*"]` emits a chain of non-overlapping
+activity windows per packet at `t`. Edge `(E,V)` resolves at the first packet
+where both `>=E` raw events and `>=V` traded lots have accumulated strictly
+after `t` (the same horizon rule as `tb:k:act:E:V`). Edges must strictly
+increase in both thresholds. Window 1 covers packets `(t, j1]`, window 2
+`(j1, j2]`, and so on, where `j_k` is edge `k`'s resolution index. Each window
+emits two columns named after its closing edge `e{E}v{V}`:
+
+- `y_move{k}t_e{E}v{V}` (Int16) — 1 if `|mid[j_k] - mid[j_{k-1}]| > k` ticks
+  (the endpoint difference only; anything inside the window is ignored), else 0.
+- `y_maxt_e{E}v{V}` (Float64) — that signed endpoint difference in ticks,
+  or 0 inside the `±k`-tick dead zone.
+
+Each window is measured between the mid at **its own start** (`t` for window 1,
+the previous window's closing packet otherwise) and the mid at its close, so
+`y_moveKt == (|y_maxt| > K)` and `y_moveKt == 0` implies `y_maxt == 0`.
+Windows whose resolution falls past the end of the observed packets are null,
+and all later windows in the chain are null as well. A window that opens and
+closes on the same packet resolves to `0`/`0.0`.
+
 Labels are written separately to `labels/bar=event/market=…/date=…/part-0.parquet`.
 Use `qr features --labels-only` with an event label configuration to publish
 only that dataset without replacing the existing feature file.

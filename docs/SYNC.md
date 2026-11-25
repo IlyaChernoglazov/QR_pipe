@@ -66,9 +66,9 @@ flags and calendar phases as normal ingest. Each completed day is finalized
 before processing the next. Optional `--features <bar>` generates that day's
 feature partition from staged raw data before publication. Runtime event
 memory is bounded by one day's validator/book/sort state, not a month's rows.
-Futures data with trading-date partitions can already be replayed by
-`qr book` and features; `qr sim` currently assumes civil-date partitions and
-needs a separate clock/partition adaptation before use on these futures runs.
+Futures data with trading-date partitions is replayed by `qr book`, features
+and `qr sim` (which requires `--calendar` for futures and builds the trading-day
+window from the first event; see docs/SIM.md, including multi-market runs).
 
 ## Manifests, restart and ownership
 
@@ -117,10 +117,12 @@ failure produces a nonzero exit. Unknown/missing raw markets yield an empty plan
 
 ## Windows wrapper and capacity
 
-`scripts/sync.cmd` defaults to C:\QR_pipe paths, finds
-`target\release\qr.exe` or `qr.exe`, and preserves the command exit code.
-Extra arguments (e.g. --book --features 1s --sevenzip ...) are forwarded.
-Logs go to `C:\QR_pipe\logs\sync_<timestamp>.log`.
+`scripts/sync.cmd` reads data from `%QR_ROOT%` (default `C:\QR_pipe`):
+`raw`, `store`, `moex_schedule.json`, `logs`. The executable and section map come
+from the repository containing the script (`target\release\qr.exe`,
+`config\instruments-map.toml`), so the repo can live anywhere. The command exit
+code is preserved and extra arguments (e.g. --book --features 1s --sevenzip ...)
+are forwarded. Logs go to `%QR_ROOT%\logs\sync_<timestamp>.log`.
 
 No 93 GB plaintext monthly extraction is needed. Allow working space for the
 current day's external sort, staged Parquet/book/features, old published data

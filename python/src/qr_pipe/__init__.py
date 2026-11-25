@@ -1,12 +1,13 @@
 """Lazy, partition-aware research access to qr_pipe stores."""
 
-from . import ml, sim
+from . import arb, ml, sim
 from .research import MissingDataError, add_forward_returns, catalog, load, quality
 from .sim import load_run, metrics, vector_backtest
 
 __all__ = [
     "MissingDataError",
     "add_forward_returns",
+    "arb",
     "catalog",
     "load",
     "load_run",

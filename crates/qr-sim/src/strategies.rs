@@ -24,6 +24,7 @@ impl Registry {
         registry.register("passive_mm", |c| Ok(Box::new(Passive::new(c)?)));
         registry.register("ofi_taker", |c| Ok(Box::new(Taker::new(c)?)));
         registry.register("signal", |c| Ok(Box::new(crate::signal::Signal::new(c)?)));
+        registry.register("basket", |c| Ok(Box::new(crate::basket::Basket::new(c)?)));
         registry
     }
     pub fn create(&self, config: &Config) -> Result<Box<dyn Strategy>> {
@@ -32,7 +33,7 @@ impl Registry {
             .context("unregistered strategy")?(config)
     }
 }
-fn parameter(c: &Config, name: &str, default: i64) -> Result<i64> {
+pub(super) fn parameter(c: &Config, name: &str, default: i64) -> Result<i64> {
     c.params
         .get(name)
         .map(|v| {
@@ -41,7 +42,7 @@ fn parameter(c: &Config, name: &str, default: i64) -> Result<i64> {
         })
         .unwrap_or(Ok(default))
 }
-fn keys(c: &Config, allowed: &[&str]) -> Result<()> {
+pub(super) fn keys(c: &Config, allowed: &[&str]) -> Result<()> {
     ensure!(
         c.params.keys().all(|k| allowed.contains(&k.as_str())),
         "unknown strategy parameter"
