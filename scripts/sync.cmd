@@ -1,7 +1,7 @@
 @echo off
-rem Incremental raw -> store conversion (raw events, reports, L3 books, features).
+rem Incremental raw -> store conversion (raw events, reports, optional L3 books/bar features).
 rem Data root (raw, store, logs, moex_schedule.json): %QR_ROOT%, default C:\QR_pipe.
-rem Usage: scripts\sync.cmd --book --features 1s   (extra args go to qr sync)
+rem Usage: scripts\sync.cmd --book   (extra args go to qr sync)
 setlocal
 if not defined QR_ROOT set "QR_ROOT=C:\QR_pipe"
 set "REPO=%~dp0.."

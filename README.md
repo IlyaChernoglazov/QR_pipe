@@ -65,26 +65,36 @@ scripts\setup_python.cmd
 ### 3. Конвертация сырых данных: raw → store
 
 ```bat
-scripts\sync.cmd --dry-run --book --features 1s
-scripts\sync.cmd --book --features 1s
+scripts\sync.cmd --dry-run --book
+scripts\sync.cmd --book
 ```
 
 `--dry-run` только печатает план: на новом ПК все три источника должны быть в статусе `new`.
-Флаги `--book --features 1s` входят в отпечаток манифеста, поэтому в dry-run
-указывайте те же флаги, что и в настоящем прогоне. Без них готовые источники
-покажутся как `changed`.
-Полный прогон для каждого торгового дня строит:
-- `raw_events` и `reports`;
-- L3-книги: `top_of_book`, `lob_snapshots`;
-- `features/bar=1s`.
+Флаги входят в отпечаток манифеста, поэтому в dry-run указывайте те же флаги,
+что и в настоящем прогоне. Иначе готовые источники покажутся как `changed`
+и при запуске будут сконвертированы заново.
+
+Прогон для каждого торгового дня строит:
+- `raw_events` — нормализованные сырые события L3 (основа всего дальнейшего);
+- `reports`;
+- L3-книги `top_of_book` и `lob_snapshots`.
+
+Признаки на фиксированных барах (`--features 1s`) не нужны: все исследования идут
+в event time. Признаки по событиям (`features/bar=event`, `labels/bar=event`) строит
+`qr features --bar event` с нужным профилем из `config\` прямо по `raw_events`:
+- `ml_forts_event` и `clocks_forts` делают это сами при первом запуске;
+- `store_test` строит шаг 4.
+
+Вручную, для любого дня и профиля:
+`target\release\qr.exe features --store C:\QR_pipe\store --market futures --date 2025-01-22 --symbols SiH5 --main-session --profile config\features-forts-custom.toml --calendar C:\QR_pipe\moex_schedule.json --section-map config\instruments-map.toml`.
 
 Ожидаемое покрытие: futures — 20 торговых дней 2025-01-03…2025-01-31, fx и stock — 2025-01-06.
-На текущей машине фьючерсный месяц занял около 5 часов, fx/stock — минуты.
+На прежней машине фьючерсный месяц занял около 5 часов (вместе с секундными признаками), fx/stock — минуты.
 Лог пишется в `C:\QR_pipe\logs\sync_*.log`.
 
 Прогон можно прерывать: при повторном запуске готовые дни пропускаются, источники
 со статусом `done` не открываются. В конце напечатайте план ещё раз
-(`scripts\sync.cmd --dry-run --book --features 1s`) — все источники должны быть `done`. Подробнее: [docs/SYNC.md](docs/SYNC.md).
+(`scripts\sync.cmd --dry-run --book`) — все источники должны быть `done`. Подробнее: [docs/SYNC.md](docs/SYNC.md).
 
 ### 4. Исследовательский store_test (SiH5, 2025-01-22/23)
 
