@@ -49,18 +49,30 @@ target\release\qr.exe --help
 
 **Если на ПК сборка не проходит** (например, корпоративный антивирус блокирует
 build-скрипты cargo: `could not execute process …build_script_build (never executed)`,
-`os error 5`), соберите бинарь на другой машине со статическим CRT,
-чтобы не требовался Visual C++ Redistributable:
+`os error 5`), используйте готовый бинарь из репозитория:
+`dist\windows-x64\qr.exe`. Он собран со статическим CRT, поэтому Visual C++
+Redistributable, Rust и Build Tools не нужны.
+
+```powershell
+cd C:\QR_pipe\qr_pipe
+git pull
+New-Item -ItemType Directory -Force target\release | Out-Null
+Copy-Item dist\windows-x64\qr.exe target\release\qr.exe
+(Get-FileHash target\release\qr.exe -Algorithm SHA256).Hash   # сверить с dist\windows-x64\qr.exe.sha256
+target\release\qr.exe --help
+```
+
+Дальше выполняйте шаги 2–6 как обычно.
+
+Бинарь в `dist\` должен соответствовать коду. После изменений в Rust пересоберите
+его на машине, где сборка работает, и закоммитьте вместе с хешем:
 
 ```powershell
 $env:RUSTFLAGS = "-C target-feature=+crt-static"
 cargo build --release --target-dir target\dist-static
+Copy-Item target\dist-static\release\qr.exe dist\windows-x64\qr.exe
+(Get-FileHash dist\windows-x64\qr.exe -Algorithm SHA256).Hash.ToLower() + "  qr.exe" | Set-Content dist\windows-x64\qr.exe.sha256
 ```
-
-Скопируйте `target\dist-static\release\qr.exe` на целевой ПК в
-`C:\QR_pipe\qr_pipe\target\release\qr.exe`. Бинарь должен быть собран из того же
-коммита, что и checkout. Rust и Build Tools на целевом ПК тогда не нужны,
-а шаги 2–6 выполняются как обычно.
 
 Результат: `C:\QR_pipe\qr_pipe\target\release\qr.exe`. Его используют скрипты,
 Python (`qr_pipe.sim`) и ноутбуки. После каждого `git pull` повторите `cargo build --release`.
