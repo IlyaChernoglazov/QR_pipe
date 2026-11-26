@@ -504,17 +504,19 @@ fn process(
             match context.calendar.trading_day(section, event.ts_ns) {
                 Ok(Some(day)) => Some(day),
                 Ok(None) => Some(processor.date.map_or(civil, |d| d.max(civil))),
-                Err(LookupError::OutsideCoverage { .. }) => {
+                Err(LookupError::OutsideCoverage { date, max, .. }) => {
                     if !warned {
                         eprintln!(
-                            "{}: outside coverage; fallback evening >=18:45 -> next observed civil date; unresolved EOF is partial",
+                            "{}: outside coverage; pre-coverage evening >=18:45 -> next observed civil date, post-coverage keeps civil date; unresolved EOF is partial",
                             source.relative
                         );
                         warned = true;
                     }
                     let local = chrono::DateTime::<Utc>::from_timestamp_nanos(event.ts_ns)
                         + chrono::Duration::hours(3);
-                    if local.num_seconds_from_midnight() >= 18 * 3600 + 45 * 60 {
+                    if date <= max
+                        && local.num_seconds_from_midnight() >= 18 * 3600 + 45 * 60
+                    {
                         None
                     } else {
                         Some(civil)

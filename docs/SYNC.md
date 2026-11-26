@@ -27,9 +27,12 @@ used, not a hardcoded instrument list. For futures, attribution switches to the
 next trading day at the earliest of the main session's end, evening clearing's
 start, and evening session's start. This includes clearing preload orders,
 the main-to-evening break and post-session cleanup, independently of tradability.
-The rule also applies to schedules without clearing (including calendars whose
-evening note says current trading day). Other sections retain note-based
-attribution. The next trading day skips holidays and weekend sessions. The underlying
+The rule also applies to schedules without clearing, except when the day's
+evening session is explicitly assigned to the current trading day by its note
+(the 2026-03-23 unified session regime): such evenings stay on their civil
+date, so a trading-day partition runs morning through evening. Other sections
+retain note-based attribution. The next trading day skips holidays and weekend
+sessions. The underlying
 timestamp is **not** shifted. Thus a trading-date partition may contain
 timestamps from an earlier civil date.
 
@@ -40,9 +43,11 @@ no-next-trading-day errors fail rather than silently substituting a weekday.
 Assignments must remain contiguous/nondecreasing. Civil-date regressions fail;
 within-day timestamp regressions retain the normal validator anomaly behavior.
 
-Only **outside calendar coverage**, daytime events keep their civil date and
-evening events >=18:45 MSK belong to the next civil date actually present in
-the source, even across a multi-day gap. This rule is logged. A bounded 8192-row
+Only **outside calendar coverage**, dates before the coverage start keep their
+civil date while evening events >=18:45 MSK belong to the next civil date
+actually present in the source, even across a multi-day gap; dates after the
+coverage end keep their civil date unconditionally (the unified session keeps
+the evening on the same day). This rule is logged. A bounded 8192-row
 buffer spills *normalized binary events* for an unresolved evening to a
 temporary file, not raw/archive text. The evening is replayed into the next
 day's validator/sorter/book when its target date is observed. This is one pass

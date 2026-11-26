@@ -215,6 +215,9 @@ fn session_rank(session: &Session) -> (std::cmp::Reverse<u8>, &str) {
 fn next_day_note(note: Option<&str>) -> bool {
     note.is_some_and(|s| s.contains("следующ") && s.contains("торгов"))
 }
+fn current_day_note(note: Option<&str>) -> bool {
+    note.is_some_and(|s| s.contains("текущ") && s.contains("торгов"))
+}
 impl Calendar {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_reader(BufReader::new(
@@ -416,6 +419,9 @@ impl Calendar {
         let sec = local.num_seconds_from_midnight();
         let futures_next = section == Section::Futures
             && sessions.trading
+            && !sessions.sessions.iter().any(|s| {
+                s.session == "evening" && current_day_note(s.note.as_deref())
+            })
             && sessions
                 .sessions
                 .iter()
@@ -595,9 +601,12 @@ mod tests {
             ("2025-11-05", "23:59:00", "2025-11-06"),
             ("2025-11-07", "20:00:00", "2025-11-10"),
             ("2025-11-08", "12:00:00", "2025-11-10"),
+            ("2026-03-20", "18:50:00", "2026-03-23"),
+            ("2026-03-20", "19:05:00", "2026-03-23"),
             ("2026-03-23", "18:59:59", "2026-03-23"),
-            ("2026-03-23", "19:00:00", "2026-03-24"),
-            ("2026-03-23", "20:00:00", "2026-03-24"),
+            ("2026-03-23", "19:00:00", "2026-03-23"),
+            ("2026-03-23", "20:00:00", "2026-03-23"),
+            ("2026-03-28", "12:00:00", "2026-03-30"),
         ] {
             assert_eq!(
                 c.trading_day(Section::Futures, ts(day, time)).unwrap(),
