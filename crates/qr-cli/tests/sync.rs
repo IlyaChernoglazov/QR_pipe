@@ -258,6 +258,176 @@ fn fallback_sevenzip_partial_resume_and_continue_after_failure() {
         .contains("PLAN\tdone\t")
     );
 }
+fn forts_ids(events: &[(&str, u64)]) -> String {
+    let mut text = format!("#{}\n", qr_typea::FORTS_HEADER);
+    for (i, (ts, id)) in events.iter().enumerate() {
+        text += &format!(
+            "SiZ5,F,{},{},{},1,100,1,,\n",
+            if i % 2 == 0 { 'B' } else { 'S' },
+            ts,
+            id
+        );
+    }
+    text
+}
+fn boundary_manifests(root: &Path) -> (Value, Value) {
+    let out = success(invoke(root, &[]));
+    assert!(out.contains("SUMMARY\tfutures/2025/a.csv\tdone"), "{out}");
+    assert!(out.contains("SUMMARY\tfutures/2025/b.csv\tdone"), "{out}");
+    (
+        manifest(root, "futures/2025/a.csv"),
+        manifest(root, "futures/2025/b.csv"),
+    )
+}
+fn date_rows(m: &Value) -> Vec<(String, u64)> {
+    m["partitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["date"].as_str().unwrap().to_owned(),
+                p["rows"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+/// The evening of the last trading day stored in the previous month's file is
+/// attributed to the next trading day. The following source adopts the stored
+/// partition fragment and merges it instead of failing on ownership.
+#[test]
+fn month_boundary_partition_is_adopted_and_merged() {
+    let root = tempfile::tempdir().unwrap();
+    setup(root.path());
+    let year = root.path().join("raw/futures/2025");
+    fs::create_dir_all(&year).unwrap();
+    fs::write(
+        year.join("a.csv"),
+        forts_ids(&[
+            ("20251105100000000", 1),
+            ("20251105120000000", 2),
+            ("20251105190000000", 3),
+            ("20251105230000000", 4),
+        ]),
+    )
+    .unwrap();
+    fs::write(
+        year.join("b.csv"),
+        forts_ids(&[
+            ("20251106100000000", 5),
+            ("20251106110000000", 6),
+            ("20251106190000000", 7),
+            ("20251107100000000", 8),
+        ]),
+    )
+    .unwrap();
+    let (a, b) = boundary_manifests(root.path());
+    assert_eq!(date_rows(&a), [("2025-11-05".into(), 2)]);
+    assert_eq!(
+        date_rows(&b),
+        [("2025-11-06".into(), 4), ("2025-11-07".into(), 2)]
+    );
+    // Merged events stay in original order: the adopted evening precedes the
+    // new source's stream even though its stored sequence values are higher.
+    let file = fs::File::open(
+        root.path()
+            .join("store/raw_events/market=futures/date=2025-11-06/part-0.parquet"),
+    )
+    .unwrap();
+    let batches = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let ts: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column_by_name("ts_ns")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::TimestampNanosecondArray>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ts.len(), 4);
+    assert!(
+        ts.windows(2).all(|w| w[0] <= w[1]),
+        "merged partition is not chronological: {ts:?}"
+    );
+    // An unchanged rerun keeps both sources done and neither manifest
+    // duplicates the adopted partition.
+    let out = success(invoke(root.path(), &[]));
+    assert!(out.contains("PLAN\tdone\tfutures/2025/a.csv"));
+    assert!(out.contains("PLAN\tdone\tfutures/2025/b.csv"));
+    assert_eq!(
+        date_rows(&manifest(root.path(), "futures/2025/a.csv")),
+        [("2025-11-05".into(), 2)]
+    );
+    // A forced rerun reproduces the same merged partition without duplicates.
+    success(invoke(root.path(), &["--force"]));
+    assert_eq!(
+        date_rows(&manifest(root.path(), "futures/2025/b.csv")),
+        [("2025-11-06".into(), 4), ("2025-11-07".into(), 2)]
+    );
+}
+/// When archives overlap at the boundary evening, duplicated events are
+/// skipped so the merged partition is still written once.
+#[test]
+fn overlapping_month_boundary_archives_deduplicate() {
+    let root = tempfile::tempdir().unwrap();
+    setup(root.path());
+    let year = root.path().join("raw/futures/2025");
+    fs::create_dir_all(&year).unwrap();
+    fs::write(
+        year.join("a.csv"),
+        forts_ids(&[
+            ("20251105100000000", 1),
+            ("20251105120000000", 2),
+            ("20251105190000000", 3),
+            ("20251105230000000", 4),
+        ]),
+    )
+    .unwrap();
+    // The same boundary evening (ids 3,4) also appears in this archive.
+    fs::write(
+        year.join("b.csv"),
+        forts_ids(&[
+            ("20251105190000000", 3),
+            ("20251105230000000", 4),
+            ("20251106100000000", 5),
+            ("20251106110000000", 6),
+            ("20251106190000000", 7),
+            ("20251107100000000", 8),
+        ]),
+    )
+    .unwrap();
+    let (a, b) = boundary_manifests(root.path());
+    assert_eq!(date_rows(&a), [("2025-11-05".into(), 2)]);
+    assert_eq!(
+        date_rows(&b),
+        [("2025-11-06".into(), 4), ("2025-11-07".into(), 2)]
+    );
+}
+#[test]
+fn only_filter_restricts_scanned_sources() {
+    let root = tempfile::tempdir().unwrap();
+    setup(root.path());
+    let year = root.path().join("raw/futures/2025");
+    fs::create_dir_all(&year).unwrap();
+    fs::write(year.join("a.csv"), forts(&["20251105100000000"])).unwrap();
+    fs::write(year.join("b.csv"), forts(&["20251106100000000"])).unwrap();
+    let out = success(invoke(root.path(), &["--only", "b.csv", "--dry-run"]));
+    assert!(out.contains("PLAN\tnew\tfutures/2025/b.csv"), "{out}");
+    assert!(!out.contains("a.csv"), "{out}");
+    success(invoke(root.path(), &["--only", "b.csv"]));
+    assert_eq!(
+        date_rows(&manifest(root.path(), "futures/2025/b.csv")),
+        [("2025-11-06".into(), 1)]
+    );
+}
 #[test]
 fn unresolved_fallback_eof_retains_completed_days() {
     let root = tempfile::tempdir().unwrap();

@@ -134,28 +134,15 @@ impl Writer {
             n_events,
             events_bid_n,
             events_ask_n,
-
             fill_bid_n,
             fill_ask_n,
             cancels_after_trade_n,
             clust_events
         );
         columns!(
-            Int64Array,
-            large_vol,
-            bid_depl,
-            bid_repl,
-            ask_depl,
-            ask_repl
+            Int64Array, large_vol, bid_depl, bid_repl, ask_depl, ask_repl
         );
-        columns!(
-            Float64Array,
-            gap_ns_sum,
-            gap_ns_sq,
-            prem,
-            mid_hi,
-            mid_lo
-        );
+        columns!(Float64Array, gap_ns_sum, gap_ns_sq, prem, mid_hi, mid_lo);
         columns!(Float64Array, realized_var);
         for index in 0..self.extra_columns {
             columns.push(Arc::new(Float64Array::from_iter(

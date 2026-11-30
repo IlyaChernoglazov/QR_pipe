@@ -44,7 +44,9 @@ impl MidAsOfSpec {
 
 #[derive(Clone)]
 pub(crate) enum LabelKind {
-    Race { level: usize },
+    Race {
+        level: usize,
+    },
     TripleBarrier {
         ticks: f64,
         lo_ns: i64,
@@ -57,9 +59,15 @@ pub(crate) enum LabelKind {
         lots: i64,
         mp: bool,
     },
-    DirCal { ns: i64 },
-    DirEv { n: i64 },
-    Replenish { ns: i64 },
+    DirCal {
+        ns: i64,
+    },
+    DirEv {
+        n: i64,
+    },
+    Replenish {
+        ns: i64,
+    },
     MidAsOf {
         ns: i64,
         dead_zone: Option<f64>,
@@ -122,7 +130,9 @@ impl LabelKind {
                     (format!("{name}{sfx}_hit_ms"), DataType::Float64),
                 ]
             }
-            LabelKind::DirCal { ns } => vec![(format!("y_dir_{}ms", ns / 1_000_000), DataType::Int16)],
+            LabelKind::DirCal { ns } => {
+                vec![(format!("y_dir_{}ms", ns / 1_000_000), DataType::Int16)]
+            }
             LabelKind::DirEv { n } => vec![(format!("y_direv_{n}"), DataType::Int16)],
             LabelKind::Replenish { ns } => vec![
                 (format!("y_repl_bid_{}ms", ns / 1_000_000), DataType::Int16),
@@ -132,14 +142,8 @@ impl LabelKind {
                 let t = *ticks as i64;
                 let mut columns = Vec::with_capacity(edges.len() * 2);
                 for &(events, lots) in edges.iter() {
-                    columns.push((
-                        format!("y_move{t}t_e{events}v{lots}"),
-                        DataType::Int16,
-                    ));
-                    columns.push((
-                        format!("y_maxt_e{events}v{lots}"),
-                        DataType::Float64,
-                    ));
+                    columns.push((format!("y_move{t}t_e{events}v{lots}"), DataType::Int16));
+                    columns.push((format!("y_maxt_e{events}v{lots}"), DataType::Float64));
                 }
                 columns
             }
@@ -180,10 +184,7 @@ pub(crate) fn parse(specs: &[String]) -> Result<Vec<LabelKind>> {
 fn tb_act_kind(k: &str, e: &str, v: &str, mp: bool) -> Result<LabelKind> {
     let events: i64 = e.parse()?;
     let lots: i64 = v.parse()?;
-    ensure!(
-        events > 0 && lots > 0,
-        "tb activity edges must be positive"
-    );
+    ensure!(events > 0 && lots > 0, "tb activity edges must be positive");
     Ok(LabelKind::TripleBarrierActivity {
         ticks: k.parse()?,
         events,
@@ -194,7 +195,7 @@ fn tb_act_kind(k: &str, e: &str, v: &str, mp: bool) -> Result<LabelKind> {
 
 fn seg_kind(k: &str, rest: &[&str]) -> Result<LabelKind> {
     ensure!(
-        rest.len() >= 2 && rest.len() % 2 == 0,
+        rest.len() >= 2 && rest.len().is_multiple_of(2),
         "seg needs one or more E:V edge pairs"
     );
     let ticks: f64 = k.parse()?;
@@ -203,16 +204,17 @@ fn seg_kind(k: &str, rest: &[&str]) -> Result<LabelKind> {
         "seg move threshold must be positive"
     );
     let mut edges = Vec::with_capacity(rest.len() / 2);
-    for pair in rest.chunks_exact(2) {
+    for pair in rest.as_chunks::<2>().0 {
         let events: i64 = pair[0].parse()?;
         let lots: i64 = pair[1].parse()?;
-        ensure!(events > 0 && lots > 0, "seg activity edges must be positive");
+        ensure!(
+            events > 0 && lots > 0,
+            "seg activity edges must be positive"
+        );
         edges.push((events, lots));
     }
     ensure!(
-        edges
-            .windows(2)
-            .all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1),
+        edges.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1),
         "seg edges must strictly increase in both events and lots"
     );
     Ok(LabelKind::ActivityChain {
@@ -456,12 +458,24 @@ impl Labels {
         let bp: Vec<f64> = self
             .pkts
             .iter()
-            .map(|p| if p.bp == i64::MAX { f64::INFINITY } else { p.bp as f64 })
+            .map(|p| {
+                if p.bp == i64::MAX {
+                    f64::INFINITY
+                } else {
+                    p.bp as f64
+                }
+            })
             .collect();
         let ap: Vec<f64> = self
             .pkts
             .iter()
-            .map(|p| if p.ap == i64::MIN { f64::NEG_INFINITY } else { p.ap as f64 })
+            .map(|p| {
+                if p.ap == i64::MIN {
+                    f64::NEG_INFINITY
+                } else {
+                    p.ap as f64
+                }
+            })
             .collect();
         let mid_min = Sparse::build(&mid, false);
         let mid_max = Sparse::build(&mid, true);
@@ -672,10 +686,8 @@ impl Labels {
                         }
                         // horizon: first packet where BOTH >= `events` raw events
                         // and >= `lots` traded lots accumulated strictly after i
-                        let j_ev =
-                            cum_ev.partition_point(|&c| c < cum_ev[i] + events);
-                        let j_vl =
-                            cum_vol.partition_point(|&c| c < cum_vol[i] + lots);
+                        let j_ev = cum_ev.partition_point(|&c| c < cum_ev[i] + events);
+                        let j_vl = cum_vol.partition_point(|&c| c < cum_vol[i] + lots);
                         let j_t = j_ev.max(j_vl);
                         let up = px[i] + b;
                         let lo = px[i] - b;
@@ -804,10 +816,7 @@ impl Labels {
                         label_cols.push((name, Arc::new(Int16Array::from(lbl)) as ArrayRef));
                     }
                 }
-                LabelKind::ActivityChain {
-                    ticks,
-                    ref edges,
-                } => {
+                LabelKind::ActivityChain { ticks, ref edges } => {
                     let tick = self.specs.tick(&self.symbol);
                     let barrier = ticks * tick;
                     let eps = barrier.abs() * 1e-9;
@@ -833,10 +842,8 @@ impl Labels {
                         // difference between the window's end and start.
                         let mut start = i;
                         for (k, &(events, lots)) in edges.iter().enumerate() {
-                            let j_ev =
-                                cum_ev.partition_point(|&c| c < cum_ev[i] + events);
-                            let j_vl =
-                                cum_vol.partition_point(|&c| c < cum_vol[i] + lots);
+                            let j_ev = cum_ev.partition_point(|&c| c < cum_ev[i] + events);
+                            let j_vl = cum_vol.partition_point(|&c| c < cum_vol[i] + lots);
                             let end = j_ev.max(j_vl);
                             if end >= n || !mid[start].is_finite() || !mid[end].is_finite() {
                                 moves[k].push(None);
@@ -911,10 +918,11 @@ impl LabelWriter {
     ) -> Result<()> {
         let n = ts.len();
         let mut arrays: Vec<ArrayRef> = vec![
-            Arc::new(StringArray::from_iter_values(std::iter::repeat(symbol).take(n))),
+            Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                symbol, n,
+            ))),
             Arc::new(
-                TimestampNanosecondArray::from_iter_values(ts.iter().copied())
-                    .with_timezone("UTC"),
+                TimestampNanosecondArray::from_iter_values(ts.iter().copied()).with_timezone("UTC"),
             ),
         ];
         let expected = &self.schema.fields()[2..];
@@ -1014,11 +1022,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(k.len(), 9);
-        let k = parse(&[
-            "tb:2:act:50:5".into(),
-            "tb:1:act:200:20:mp".into(),
-        ])
-        .unwrap();
+        let k = parse(&["tb:2:act:50:5".into(), "tb:1:act:200:20:mp".into()]).unwrap();
         assert_eq!(k.len(), 2);
         assert!(parse(&["tb:4".into()]).is_err());
         assert!(parse(&["tb:4:500ms:100ms".into()]).is_err());
@@ -1076,8 +1080,7 @@ mod tests {
     #[test]
     fn dir_cal_flat_is_zero() {
         // mids flat for 4ms then jump: dir:2ms must give 0 for flat segments.
-        let mut l =
-            Labels::new(&["dir:2ms".into()], Arc::new(SpecMap::uniform(1.0))).unwrap();
+        let mut l = Labels::new(&["dir:2ms".into()], Arc::new(SpecMap::uniform(1.0))).unwrap();
         for r in [
             row(0, 100.0, 100, 10, 101, 10),
             row(1, 100.0, 100, 10, 101, 10),
@@ -1103,8 +1106,7 @@ mod tests {
     fn triple_barrier_deferred_window() {
         // tb:2:2ms:4ms — hits before t+2ms are ignored.
         // mids: 100,102,102,100,98 at ms 0..4 (tick=1, barrier +/-2).
-        let mut l =
-            Labels::new(&["tb:2:2ms:4ms".into()], Arc::new(SpecMap::uniform(1.0))).unwrap();
+        let mut l = Labels::new(&["tb:2:2ms:4ms".into()], Arc::new(SpecMap::uniform(1.0))).unwrap();
         for r in [
             row(0, 100.0, 100, 10, 101, 10),
             row(1, 102.0, 102, 10, 103, 10),
@@ -1129,9 +1131,7 @@ mod tests {
     fn triple_barrier_activity_horizon() {
         // tb:2:act:4:3 — horizon is the first packet where both >=4 raw events
         // and >=3 lots accumulated after the origin (tick=1, barrier +/-2).
-        let mut l =
-            Labels::new(&["tb:2:act:4:3".into()], Arc::new(SpecMap::uniform(1.0)))
-                .unwrap();
+        let mut l = Labels::new(&["tb:2:act:4:3".into()], Arc::new(SpecMap::uniform(1.0))).unwrap();
         for (r, nev, vol) in [
             (row(0, 100.0, 100, 10, 101, 10), 1, 0),
             (row(1, 102.0, 102, 10, 103, 10), 1, 0),

@@ -104,10 +104,7 @@ fn clearing_resets_ofi_history_without_readding_resting_depth() {
         ),
         (event(2_000_000, 1, 'B', 2, 100, 3, None), evening, 2),
     ] {
-        if let Some(row) = book
-            .apply_in_segment(&event, phase, segment, true)
-            .unwrap()
-        {
+        if let Some(row) = book.apply_in_segment(&event, phase, segment, true).unwrap() {
             rows.push(row);
         }
     }

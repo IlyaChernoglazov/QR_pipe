@@ -876,15 +876,18 @@ name = "qr-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrow-array",
  "bincode",
  "chrono",
  "clap",
  "flate2",
  "fs2",
+ "parquet",
  "qr-calendar",
  "qr-core",
  "qr-features",
  "qr-lob",
+ "qr-mm",
  "qr-sim",
  "qr-store",
  "qr-typea",
@@ -934,6 +937,23 @@ dependencies = [
  "qr-calendar",
  "qr-core",
  "serde",
+]
+
+[[package]]
+name = "qr-mm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-cast",
+ "arrow-schema",
+ "arrow-select",
+ "parquet",
+ "qr-core",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

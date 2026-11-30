@@ -370,9 +370,9 @@ impl Accumulator {
             }
         } else if event.action == 2 && event.volume > 0 {
             self.last_trade_ev_ts = Some(event.ts_ns);
-            let first_leg = event.trade_id.is_none_or(|id| {
-                !self.seen_trades.contains(&id) && !self.trades.contains_key(&id)
-            });
+            let first_leg = event
+                .trade_id
+                .is_none_or(|id| !self.seen_trades.contains(&id) && !self.trades.contains_key(&id));
             if first_leg {
                 match event.side {
                     'B' => self.row.fill_bid_n += 1,
@@ -385,11 +385,10 @@ impl Accumulator {
                     .zip(self.book.best_ask())
                     .filter(|(b, a)| b.price < a.price)
                     .map(|(b, a)| (b.price + a.price) as f64 / 2.0);
-                if let (Some(mid), Some(px)) = (mid, event.trade_price.filter(|p| *p > 0)) {
-                    if mid > 0.0 {
-                        self.row.prem +=
-                            (px as f64 - mid).signum() * (px as f64 - mid) / mid * 1e4;
-                    }
+                if let (Some(mid), Some(px)) = (mid, event.trade_price.filter(|p| *p > 0))
+                    && mid > 0.0
+                {
+                    self.row.prem += (px as f64 - mid).signum() * (px as f64 - mid) / mid * 1e4;
                 }
             }
             let remaining = self.book.remaining(event.order_id).unwrap_or(0);
@@ -957,10 +956,9 @@ fn write_serial(
             .as_mut()
             .unwrap()
             .apply_in_segment(&event, phase, segment, main)?
+            && emit(row, &mut phases, &mut writer, &mut engine, labels.as_mut())?
         {
-            if emit(row, &mut phases, &mut writer, &mut engine, labels.as_mut())? {
-                summary.rows += 1;
-            }
+            summary.rows += 1;
         }
         Ok(())
     })?;
@@ -993,10 +991,10 @@ fn finish_symbol(
     label_writer: Option<&mut labels::LabelWriter>,
     symbol: &str,
 ) -> Result<()> {
-    if let Some(row) = state.finish()? {
-        if emit(row, phases, writer, engine, labels.as_deref_mut())? {
-            summary.rows += 1;
-        }
+    if let Some(row) = state.finish()?
+        && emit(row, phases, writer, engine, labels.as_deref_mut())?
+    {
+        summary.rows += 1;
     }
     if let (Some(l), Some(w)) = (labels, label_writer) {
         l.finish_symbol(symbol, w)?;

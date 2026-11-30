@@ -285,18 +285,12 @@ impl ClockPlan {
         let trade_sources = [TRADE[0], TRADE[1], TRADE[2], "abs_signed_qty"];
         for &(events, lots) in &edges {
             let label = format!("e{events}v{lots}");
-            let event_mean =
-                EVENT.map(|s| column(names, format!("{label}_event_{s}_ema")));
-            let event_std =
-                EVENT.map(|s| column(names, format!("{label}_event_{s}_std")));
-            let trade_mean =
-                trade_sources.map(|s| column(names, format!("{label}_trade_{s}_ema")));
-            let trade_std =
-                trade_sources.map(|s| column(names, format!("{label}_trade_{s}_std")));
-            let act_mean =
-                ACTIVITY.map(|s| column(names, format!("{label}_activity_{s}_ema")));
-            let act_std =
-                ACTIVITY.map(|s| column(names, format!("{label}_activity_{s}_std")));
+            let event_mean = EVENT.map(|s| column(names, format!("{label}_event_{s}_ema")));
+            let event_std = EVENT.map(|s| column(names, format!("{label}_event_{s}_std")));
+            let trade_mean = trade_sources.map(|s| column(names, format!("{label}_trade_{s}_ema")));
+            let trade_std = trade_sources.map(|s| column(names, format!("{label}_trade_{s}_std")));
+            let act_mean = ACTIVITY.map(|s| column(names, format!("{label}_activity_{s}_ema")));
+            let act_std = ACTIVITY.map(|s| column(names, format!("{label}_activity_{s}_std")));
             expr(
                 names,
                 &mut output,

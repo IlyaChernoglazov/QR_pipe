@@ -3,10 +3,11 @@ use arrow_array::{
     Array, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray,
     TimestampNanosecondArray, UInt64Array, types::Int32Type,
 };
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use qr_core::{Event, Symbols};
 use std::{
-    collections::BTreeMap,
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, VecDeque},
     fs::{self, File},
     path::{Path, PathBuf},
 };
@@ -150,45 +151,112 @@ pub fn replay_symbol(
             .with_batch_size(65536)
             .build()?;
         for batch in reader {
-            let batch = batch?;
-            let seq = column::<UInt64Array>(&batch, "seq")?;
-            let ts = column::<TimestampNanosecondArray>(&batch, "ts_ns")?;
-            let id = column::<UInt64Array>(&batch, "order_id")?;
-            let action = column::<Int32Array>(&batch, "action")?;
-            let price = column::<Int64Array>(&batch, "price")?;
-            let volume = column::<Int64Array>(&batch, "volume")?;
-            let trade = column::<UInt64Array>(&batch, "trade_id")?;
-            let trade_price = column::<Int64Array>(&batch, "trade_price")?;
-            let flags = column::<UInt64Array>(&batch, "flags")?;
-            let symbol = batch.column_by_name("symbol").context("missing symbol")?;
-            let side = batch.column_by_name("side").context("missing side")?;
-            let system = batch.column_by_name("system").context("missing system")?;
-            for row in 0..batch.num_rows() {
-                let name = text(symbol.as_ref(), row)?.context("null symbol")?;
-                if selected.is_some_and(|wanted| wanted != name) {
+            let mut events = VecDeque::new();
+            decode(&batch?, symbols, &mut events)?;
+            for e in events {
+                if selected.is_some_and(|wanted| wanted != symbols.name(e.symbol)) {
                     continue;
                 }
-                let symbol = symbols.intern(name)?;
-                let e = Event {
-                    seq: seq.value(row),
-                    symbol,
-                    side: text(side.as_ref(), row)?
-                        .and_then(|s| s.chars().next())
-                        .unwrap_or('\0'),
-                    ts_ns: ts.value(row),
-                    order_id: id.value(row),
-                    action: action.value(row),
-                    price: price.value(row),
-                    volume: volume.value(row),
-                    trade_id: (!trade.is_null(row)).then(|| trade.value(row)),
-                    trade_price: (!trade_price.is_null(row)).then(|| trade_price.value(row)),
-                    flags: flags.value(row),
-                    system: text(system.as_ref(), row)?.and_then(|s| s.chars().next()),
-                    line: seq.value(row),
-                };
                 apply(e, symbols)?;
                 rows += 1;
             }
+        }
+    }
+    Ok(rows)
+}
+fn decode(batch: &RecordBatch, symbols: &mut Symbols, out: &mut VecDeque<Event>) -> Result<()> {
+    let seq = column::<UInt64Array>(batch, "seq")?;
+    let ts = column::<TimestampNanosecondArray>(batch, "ts_ns")?;
+    let id = column::<UInt64Array>(batch, "order_id")?;
+    let action = column::<Int32Array>(batch, "action")?;
+    let price = column::<Int64Array>(batch, "price")?;
+    let volume = column::<Int64Array>(batch, "volume")?;
+    let trade = column::<UInt64Array>(batch, "trade_id")?;
+    let trade_price = column::<Int64Array>(batch, "trade_price")?;
+    let flags = column::<UInt64Array>(batch, "flags")?;
+    let symbol = batch.column_by_name("symbol").context("missing symbol")?;
+    let side = batch.column_by_name("side").context("missing side")?;
+    let system = batch.column_by_name("system").context("missing system")?;
+    for row in 0..batch.num_rows() {
+        let name = text(symbol.as_ref(), row)?.context("null symbol")?;
+        let symbol = symbols.intern(name)?;
+        out.push_back(Event {
+            seq: seq.value(row),
+            symbol,
+            side: text(side.as_ref(), row)?
+                .and_then(|s| s.chars().next())
+                .unwrap_or('\0'),
+            ts_ns: ts.value(row),
+            order_id: id.value(row),
+            action: action.value(row),
+            price: price.value(row),
+            volume: volume.value(row),
+            trade_id: (!trade.is_null(row)).then(|| trade.value(row)),
+            trade_price: (!trade_price.is_null(row)).then(|| trade_price.value(row)),
+            flags: flags.value(row),
+            system: text(system.as_ref(), row)?.and_then(|s| s.chars().next()),
+            line: seq.value(row),
+        });
+    }
+    Ok(())
+}
+/// Replays stored raw Parquet in the original cross-symbol sequence order.
+/// Each row group holds one symbol and is sequence-ordered by construction,
+/// so a k-way merge across row groups restores the order events were
+/// observed in. Memory is bounded by one decoded batch per row group.
+pub fn replay_ordered(
+    files: &[PathBuf],
+    symbols: &mut Symbols,
+    mut apply: impl FnMut(Event, &Symbols) -> Result<()>,
+) -> Result<u64> {
+    struct Cursor {
+        batches: ParquetRecordBatchReader,
+        queue: VecDeque<Event>,
+    }
+    fn fill(cursor: &mut Cursor, symbols: &mut Symbols) -> Result<()> {
+        while cursor.queue.is_empty() {
+            let Some(batch) = cursor.batches.next() else {
+                return Ok(());
+            };
+            decode(&batch?, symbols, &mut cursor.queue)?;
+        }
+        Ok(())
+    }
+    let mut cursors = Vec::new();
+    for file in files {
+        let groups = ParquetRecordBatchReaderBuilder::try_new(File::open(file)?)?
+            .metadata()
+            .num_row_groups();
+        for group in 0..groups {
+            let batches = ParquetRecordBatchReaderBuilder::try_new(File::open(file)?)?
+                .with_row_groups(vec![group])
+                .with_batch_size(65_536)
+                .build()?;
+            cursors.push(Cursor {
+                batches,
+                queue: VecDeque::new(),
+            });
+        }
+    }
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+    for (i, cursor) in cursors.iter_mut().enumerate() {
+        fill(cursor, symbols)?;
+        if let Some(e) = cursor.queue.front() {
+            heap.push(Reverse((e.seq, i)));
+        }
+    }
+    let mut rows = 0;
+    while let Some(Reverse((_, i))) = heap.pop() {
+        let event = cursors[i]
+            .queue
+            .pop_front()
+            .context("missing cursor head")?;
+        apply(event, symbols)?;
+        rows += 1;
+        let cursor = &mut cursors[i];
+        fill(cursor, symbols)?;
+        if let Some(e) = cursor.queue.front() {
+            heap.push(Reverse((e.seq, i)));
         }
     }
     Ok(rows)

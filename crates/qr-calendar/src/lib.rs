@@ -419,9 +419,10 @@ impl Calendar {
         let sec = local.num_seconds_from_midnight();
         let futures_next = section == Section::Futures
             && sessions.trading
-            && !sessions.sessions.iter().any(|s| {
-                s.session == "evening" && current_day_note(s.note.as_deref())
-            })
+            && !sessions
+                .sessions
+                .iter()
+                .any(|s| s.session == "evening" && current_day_note(s.note.as_deref()))
             && sessions
                 .sessions
                 .iter()

@@ -1,0 +1,18 @@
+[package]
+name = "qr-mm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+qr-core.workspace = true
+toml = "0.9"
+arrow-array = "57"
+arrow-buffer = "57"
+arrow-schema = "57"
+arrow-select = "57"
+arrow-cast = "57"
+parquet = { version = "57", default-features = false, features = ["arrow", "zstd"] }

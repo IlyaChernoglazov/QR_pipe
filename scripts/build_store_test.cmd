@@ -23,5 +23,5 @@ for %%D in (2025-01-22 2025-01-23) do (
   echo features %%D
   "%QR%" features --store "%QR_TEST_STORE%" --market futures --date %%D --symbols SiH5 --main-session --profile "%REPO%\config\features-forts-custom.toml" --calendar "%QR_ROOT%\moex_schedule.json" --section-map "%REPO%\config\instruments-map.toml" || exit /b 1
 )
-"%PY%" "%REPO%\python\notebooks\examples\export_ml_dataset.py" || exit /b 1
+"%PY%" "%REPO%\python\notebooks\_archive\examples\export_ml_dataset.py" || exit /b 1
 echo store_test ready: "%QR_TEST_STORE%"

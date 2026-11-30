@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod feature_profile;
+mod mm;
 mod sync;
 
 use feature_profile::FeatureOptions;
@@ -131,6 +132,7 @@ enum Command {
     Report {
         report: PathBuf,
     },
+    Mm(mm::MmArgs),
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum Market {
@@ -489,6 +491,7 @@ fn main() -> Result<()> {
             );
         }
         Command::Report { report } => summary(&qr_store::read_report(&report)?),
+        Command::Mm(args) => args.command.run()?,
         Command::Ingest {
             input,
             out,

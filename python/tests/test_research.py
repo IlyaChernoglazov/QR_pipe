@@ -209,7 +209,7 @@ def test_errors_and_custom_universe(store, tmp_path):
 )
 def test_notebook_templates(store, monkeypatch, name):
     monkeypatch.setenv("QR_STORE", str(store))
-    path = Path(__file__).resolve().parents[1] / "notebooks/templates" / f"{name}.ipynb"
+    path = Path(__file__).resolve().parents[1] / "notebooks/_archive/templates" / f"{name}.ipynb"
     notebook = nbformat.read(path, as_version=4)
     nbformat.validate(notebook)
     executed = NotebookClient(notebook, timeout=120, kernel_name="python3").execute()

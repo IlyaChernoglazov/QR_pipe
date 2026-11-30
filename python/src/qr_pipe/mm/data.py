@@ -1,0 +1,169 @@
+"""Store access: trading days, feature ensuring, packet loading, front contract."""
+from __future__ import annotations
+
+import re
+import subprocess
+import time
+from pathlib import Path
+
+import polars as pl
+
+from .config import MMConfig
+
+LABEL_SENTINEL = "y_mid_asof_ticks_1000ms"
+
+
+def trading_days(cfg: MMConfig) -> list[str]:
+    """All raw_events days in the store for cfg.market (or cfg.dates/range)."""
+    if cfg.dates:
+        return sorted(cfg.dates)
+    base = cfg.store / "raw_events" / f"market={cfg.market}"
+    days = sorted(
+        p.name.split("=", 1)[1] for p in base.glob("date=*") if p.is_dir()
+    )
+    if cfg.start:
+        days = [d for d in days if d >= cfg.start]
+    if cfg.end:
+        days = [d for d in days if d <= cfg.end]
+    return days
+
+
+def raw_symbols(cfg: MMConfig, day: str) -> list[str]:
+    """Symbols present in the day's raw_events partition (intersected with cfg.symbols)."""
+    p = cfg.store / "raw_events" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
+    if not p.exists():
+        return []
+    syms = (
+        pl.scan_parquet(p)
+        .select("symbol")
+        .unique()
+        .collect()["symbol"]
+        .to_list()
+    )
+    want = set(cfg.symbols)
+    return sorted(s for s in syms if s in want)
+
+
+def _partition_ok(cfg: MMConfig, day: str, present: list[str]) -> bool:
+    """Features+labels exist, cover every cfg symbol present in raw_events, and
+    carry the MM sentinel columns (l3_/ideas_ in features, label col in labels)."""
+    fp = cfg.store / "features" / "bar=event" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
+    lp = cfg.store / "labels" / "bar=event" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
+    if not (fp.exists() and lp.exists()):
+        return False
+    fcols = set(pl.read_parquet_schema(fp).names())
+    lcols = set(pl.read_parquet_schema(lp).names())
+    if not (any(c.startswith("l3_") for c in fcols) and any(c.startswith("ideas_") for c in fcols)):
+        return False
+    if LABEL_SENTINEL not in lcols:
+        return False
+    have = set(pl.scan_parquet(fp).select("symbol").unique().collect()["symbol"].to_list())
+    return all(s in have for s in present)
+
+
+def ensure_features(cfg: MMConfig, day: str) -> bool:
+    """Build features+labels for the day if missing or incomplete.
+
+    Returns True if a qr features run happened. The run replaces the whole
+    day's features/labels partitions and includes all cfg.symbols that are
+    present in that day's raw_events (absent ones are simply skipped).
+    """
+    present = raw_symbols(cfg, day)
+    if _partition_ok(cfg, day, present):
+        return False
+    if not present:
+        return False
+    cmd = [
+        str(cfg.qr_bin), "features",
+        "--store", str(cfg.store),
+        "--market", cfg.market,
+        "--date", day,
+        "--symbols", ",".join(present),
+        "--profile", str(cfg.profile),
+        "--calendar", str(cfg.calendar),
+        "--section-map", str(cfg.section_map),
+        "--spec", str(cfg.spec),
+    ]
+    t0 = time.monotonic()
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    wall = time.monotonic() - t0
+    if result.returncode != 0:
+        raise RuntimeError(f"qr features failed for {day} ({wall:.0f}s):\n{result.stdout}\n{result.stderr}")
+    print(f"[ensure_features] {day}: built {','.join(present)} in {wall:.0f}s")
+    return True
+
+
+def load_packets(cfg: MMConfig, day: str, symbol: str, columns: list[str] | None = None) -> pl.DataFrame:
+    """One symbol's packet features for the day (symbol-filtered, column-pruned)."""
+    import pyarrow.dataset as ds
+    import pyarrow.compute as pc
+
+    fp = cfg.store / "features" / "bar=event" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
+    if not fp.exists():
+        raise FileNotFoundError(f"features missing: {fp}")
+    table = ds.dataset(str(fp), format="parquet").to_table(
+        columns=columns,
+        filter=pc.field("symbol") == symbol,
+    )
+    df = pl.from_arrow(table)
+    return df.sort("ts_ns")
+
+
+def load_labels(cfg: MMConfig, day: str, symbol: str) -> pl.DataFrame:
+    import pyarrow.dataset as ds
+    import pyarrow.compute as pc
+
+    lp = cfg.store / "labels" / "bar=event" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
+    if not lp.exists():
+        raise FileNotFoundError(f"labels missing: {lp}")
+    table = ds.dataset(str(lp), format="parquet").to_table(
+        filter=pc.field("symbol") == symbol,
+    )
+    return pl.from_arrow(table).sort("ts_ns")
+
+
+def load_report(cfg: MMConfig, day: str) -> dict:
+    import json
+
+    rp = cfg.store / "reports" / f"market={cfg.market}" / f"date={day}" / "report.json"
+    if not rp.exists():
+        return {}
+    return json.loads(rp.read_text(encoding="utf-8"))
+
+
+def load_raw_tape(cfg: MMConfig, day: str, symbol: str):
+    """RawTape for one symbol-day (seq-ordered raw events)."""
+    import pyarrow.dataset as ds
+    import pyarrow.compute as pc
+
+    from .tape import RawTape
+
+    rp = cfg.store / "raw_events" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
+    if not rp.exists():
+        raise FileNotFoundError(f"raw_events missing: {rp}")
+    table = ds.dataset(str(rp), format="parquet").to_table(
+        columns=["seq", "ts_ns", "action", "side", "order_id", "price", "volume", "trade_id", "trade_price"],
+        filter=pc.field("symbol") == symbol,
+    ).sort_by("seq")
+    return RawTape.from_arrow(table)
+
+
+def select_symbol_days(cfg: MMConfig, quality: pl.DataFrame) -> pl.DataFrame:
+    """Per family per day pick the front contract: most unique trades among
+    quality-passing symbols (so SiH6 -> SiM6 -> SiU6 rolls automatically).
+
+    ``quality``: quick_check output with columns [date, symbol, n_trades, pass].
+    Returns [date, family, symbol, n_trades] sorted by (family, date).
+    """
+    q = quality.filter(pl.col("pass"))
+    fam = pl.col("symbol").map_elements(MMConfig.family, return_dtype=pl.String)
+    q = q.with_columns(fam.alias("family"))
+    idx = q.group_by(["date", "family"]).agg(pl.col("n_trades").max().alias("_m"))
+    out = (
+        q.join(idx, on=["date", "family"])
+        .filter(pl.col("n_trades") == pl.col("_m"))
+        .select(["date", "family", "symbol", "n_trades"])
+        .unique(subset=["date", "family"], keep="first")
+        .sort(["family", "date"])
+    )
+    return out

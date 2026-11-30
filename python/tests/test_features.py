@@ -183,7 +183,7 @@ def test_event_notebook_backfills_labels_without_replacing_features(store, tmp_p
             raise PermissionError(1314, "A required privilege is not held by the client")
 
         monkeypatch.setattr(Path, "symlink_to", deny_symlink)
-    notebook = REPO / "python/notebooks/examples/ml_forts_event.ipynb"
+    notebook = REPO / "python/notebooks/_archive/examples/ml_forts_event.ipynb"
     cell = next(c for c in json.loads(notebook.read_text(encoding="utf-8"))["cells"]
                 if c["id"] == "event-5")
     namespace = {

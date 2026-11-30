@@ -161,14 +161,23 @@ cd /d C:\QR_pipe\qr_pipe\python
 
 | Ноутбук (`python/notebooks/…`) | Нужные данные | Примечание |
 |---|---|---|
-| `examples/funding_arb_cnyrubf.ipynb` | store: futures + fx 2025-01-06 (`top_of_book`, `raw_events`) | сам запускает `qr sim` (basket, N=2) |
-| `examples/basket_gold_triangle.ipynb` | то же (GLDRUB_TOM, GDH5, SiH5, USDRUBF) | 3 ноги, log-спред, USD-фьючерс, около 3 минут |
-| `examples/clocks_forts.ipynb` | store: futures `raw_events` | сам строит `features/bar=event` |
-| `examples/clocks_si_month.ipynb`, `clocks_rolling_si*.ipynb` | store: futures `raw_events` | |
-| `examples/ml_forts_event.ipynb` | store (futures) | сам строит features + labels (`features-forts-targets.toml`), долгий |
-| `examples/validate_dataset.ipynb`, `validate_ideas_dataset.ipynb` | store_test (шаг 4) | |
-| `examples/ml_ideas_dataset.ipynb` | `store_test\ml_datasets\ideas_custom_v2` | CatBoost |
-| `templates/01–03_*.ipynb` | переменная `QR_STORE` | шаблоны качества данных/OFI/LOB |
+| `mm/00_data_check.ipynb` | store: futures `raw_events` + features по `config/features-forts-mm.toml` (строит сам) | проверка качества, validate_day, `build_range` |
+| `mm/01_microprice_baseline.ipynb` | кэши `mm/` из 00 | walk-forward Mid/WeightedMid/Stoikov, маркауты |
+| `mm/02_alpha_zoo.ipynb` | кэши `mm/` | каталог альф, IC, `screen_alphas` |
+| `mm/03_selection.ipynb` | screen-таблица из 02 | `greedy_select`, lasso, сохраняет `selection/*.json` |
+| `mm/04_fair_value_fit.ipynb` | HOLDOUT-дни, selection из 03 | сравнение FV, fitted FV JSON + signals |
+| `mm/05_monitoring.ipynb` | fitted FV из 04 | маркауты в эксплуатации, дрейф, алерты |
+
+См. `docs/MM_RESEARCH.md`. Старые ноутбуки — в `_archive/`:
+
+| `_archive/examples/funding_arb_cnyrubf.ipynb` | store: futures + fx 2025-01-06 (`top_of_book`, `raw_events`) | сам запускает `qr sim` (basket, N=2) |
+| `_archive/examples/basket_gold_triangle.ipynb` | то же (GLDRUB_TOM, GDH5, SiH5, USDRUBF) | 3 ноги, log-спред, USD-фьючерс, около 3 минут |
+| `_archive/examples/clocks_forts.ipynb` | store: futures `raw_events` | сам строит `features/bar=event` |
+| `_archive/examples/clocks_si_month.ipynb`, `clocks_rolling_si*.ipynb` | store: futures `raw_events` | |
+| `_archive/examples/ml_forts_event.ipynb` | store (futures) | сам строит features + labels (`features-forts-targets.toml`), долгий |
+| `_archive/examples/validate_dataset.ipynb`, `validate_ideas_dataset.ipynb` | store_test (шаг 4) | |
+| `_archive/examples/ml_ideas_dataset.ipynb` | `store_test\ml_datasets\ideas_custom_v2` | CatBoost |
+| `_archive/templates/01–03_*.ipynb` | переменная `QR_STORE` | шаблоны качества данных/OFI/LOB |
 
 Симуляции без ноутбука (из корня репозитория):
 `target\release\qr.exe sim --config config\sim\funding-cnyrubf.toml` и `config\sim\basket-gold-triangle.toml`.
@@ -476,7 +485,7 @@ df = query.collect()   # or pass lazy=False
   its schema supplies the empty result instead. Selected files must have
   compatible schemas (in particular the same snapshot depth).
 
-Notebook templates in python/notebooks/templates:
+Notebook templates in python/notebooks/_archive/templates:
 01_data_quality, 02_order_flow_ofi (BBO OFI), 03_lob_imbalance (visible L1).
 Set QR_STORE, optionally QR_START/QR_END, QR_MARKET and QR_UNIVERSE (preset).
 Defaults target fixture_stock on 2022-11-02, so they run directly on a fixture

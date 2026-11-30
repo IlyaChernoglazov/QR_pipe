@@ -1,0 +1,28 @@
+# Market-making research profile (fair value + alphas). Short windows only:
+# every column updates per closed timestamp packet; history resets at clearing.
+bar = "event"
+session_policy = "reset_at_clearing"
+windows = ["100ms", "1s", "10s"]
+
+[l3]
+queue_depths = [1, 2, 3]
+flow_windows = ["100ms", "1s", "10s"]
+packet_ema_half_lives = [16, 64]
+fleeting_threshold = "10ms"
+
+[ideas.depth]
+mode = "tick_offsets"
+depths = [1, 2, 4, 8]
+pressure_depth = 20
+decay = 0.8
+
+[ideas.clocks]
+event_ema_half_lives = [16, 64, 256]
+trade_ema_half_lives = [8, 32]
+activity_ema_half_lives = [64]
+time_windows = ["500ms", "2s"]
+
+[ideas.context]
+
+[labels]
+asof_horizons = ["100ms", "500ms", "1s", "2s", "5s", "10s"]

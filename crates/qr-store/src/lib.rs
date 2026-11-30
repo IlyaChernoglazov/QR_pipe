@@ -34,7 +34,7 @@ const ROW_GROUP_ROWS: usize = 1_000_000;
 /// Bounded event buffer, on-disk sorted runs and bounded fan-in merge.
 pub struct Sorter {
     temp: TempDir,
-    buffer: Vec<Event>,
+    buffer: Vec<(u32, Event)>,
     runs: Vec<PathBuf>,
     next_run: u64,
     limit: usize,
@@ -53,7 +53,13 @@ impl Sorter {
         })
     }
     pub fn push(&mut self, e: Event, symbols: &Symbols) -> Result<()> {
-        self.buffer.push(e);
+        self.push_ranked(e, 0, symbols)
+    }
+    /// Rank orders event chunks from different origins inside one day:
+    /// a partition adopted from another source is pushed at rank 0 and the
+    /// current source's own stream at rank 1, preserving chronological order.
+    pub fn push_ranked(&mut self, e: Event, rank: u32, symbols: &Symbols) -> Result<()> {
+        self.buffer.push((rank, e));
         if self.buffer.len() >= self.limit {
             self.flush(symbols)?;
         }
@@ -69,7 +75,12 @@ impl Sorter {
             return Ok(());
         }
         self.buffer.sort_unstable_by(|a, b| {
-            (symbols.name(a.symbol), a.seq, a.line).cmp(&(symbols.name(b.symbol), b.seq, b.line))
+            (symbols.name(a.1.symbol), a.0, a.1.seq, a.1.line).cmp(&(
+                symbols.name(b.1.symbol),
+                b.0,
+                b.1.seq,
+                b.1.line,
+            ))
         });
         let path = self.path();
         let mut writer = BufWriter::new(File::create(&path)?);
@@ -151,7 +162,7 @@ impl Sorter {
         let mut buffer = Vec::with_capacity(BATCH_ROWS);
         let mut current_symbol = None;
         let mut group_rows = 0;
-        while let Some(mut e) = merge.next()? {
+        while let Some((_, mut e)) = merge.next()? {
             if current_symbol.is_some_and(|s| s != e.symbol) || group_rows == ROW_GROUP_ROWS {
                 write_batch(&mut writer, &mut buffer, symbols, schema.clone())?;
                 writer.flush()?;
@@ -179,8 +190,8 @@ impl Sorter {
         Ok(report_path)
     }
 }
-type MergeKey = Reverse<(Arc<str>, u64, u64, usize)>;
-fn write_run_block(writer: &mut impl Write, events: &[Event]) -> Result<()> {
+type MergeKey = Reverse<(Arc<str>, u32, u64, u64, usize)>;
+fn write_run_block(writer: &mut impl Write, events: &[(u32, Event)]) -> Result<()> {
     let bytes = bincode::serialize(events)?;
     writer.write_all(&(bytes.len() as u64).to_le_bytes())?;
     writer.write_all(&bytes)?;
@@ -188,11 +199,11 @@ fn write_run_block(writer: &mut impl Write, events: &[Event]) -> Result<()> {
 }
 struct RunReader {
     reader: BufReader<File>,
-    events: std::vec::IntoIter<Event>,
+    events: std::vec::IntoIter<(u32, Event)>,
     bytes: Vec<u8>,
 }
 impl RunReader {
-    fn next(&mut self) -> Result<Option<Event>> {
+    fn next(&mut self) -> Result<Option<(u32, Event)>> {
         if let Some(event) = self.events.next() {
             return Ok(Some(event));
         }
@@ -208,7 +219,8 @@ impl RunReader {
         );
         self.bytes.resize(size, 0);
         self.reader.read_exact(&mut self.bytes)?;
-        let events: Vec<Event> = bincode::deserialize(&self.bytes).context("read sorted block")?;
+        let events: Vec<(u32, Event)> =
+            bincode::deserialize(&self.bytes).context("read sorted block")?;
         ensure!(
             !events.is_empty() && events.len() <= RUN_BLOCK_ROWS,
             "invalid sorted-run block"
@@ -219,7 +231,7 @@ impl RunReader {
 }
 struct Merge {
     readers: Vec<RunReader>,
-    heads: Vec<Option<Event>>,
+    heads: Vec<Option<(u32, Event)>>,
     names: Vec<Arc<str>>,
     heap: BinaryHeap<MergeKey>,
 }
@@ -255,16 +267,17 @@ impl Merge {
             return Ok(());
         };
         self.heap.push(Reverse((
-            self.names[e.symbol as usize].clone(),
-            e.seq,
-            e.line,
+            self.names[e.1.symbol as usize].clone(),
+            e.0,
+            e.1.seq,
+            e.1.line,
             i,
         )));
         self.heads[i] = Some(e);
         Ok(())
     }
-    fn next(&mut self) -> Result<Option<Event>> {
-        let Some(Reverse((_, _, _, i))) = self.heap.pop() else {
+    fn next(&mut self) -> Result<Option<(u32, Event)>> {
+        let Some(Reverse((_, _, _, _, i))) = self.heap.pop() else {
             return Ok(None);
         };
         let e = self.heads[i].take();
@@ -383,7 +396,7 @@ mod tests {
             line: 2,
         };
         let mut bytes = Vec::new();
-        let events = vec![event; RUN_BLOCK_ROWS + 1];
+        let events = vec![(0u32, event); RUN_BLOCK_ROWS + 1];
         for chunk in events.chunks(RUN_BLOCK_ROWS) {
             write_run_block(&mut bytes, chunk).unwrap();
         }

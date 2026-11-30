@@ -114,7 +114,10 @@ pub(super) fn write(
     }
     merge_files(
         path,
-        &parts.iter().map(|(_, p, _, _)| p.clone()).collect::<Vec<_>>(),
+        &parts
+            .iter()
+            .map(|(_, p, _, _)| p.clone())
+            .collect::<Vec<_>>(),
     )?;
     if !label_parts.is_empty() {
         let label_out = path.with_file_name("labels.parquet");

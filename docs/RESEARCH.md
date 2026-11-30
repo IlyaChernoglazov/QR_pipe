@@ -2,7 +2,7 @@
 
 ## Native event-time пример
 
-Откройте python/notebooks/examples/ml_forts_event.ipynb в том же QR research
+Откройте python/notebooks/_archive/examples/ml_forts_event.ipynb в том же QR research
 kernel. По умолчанию выбраны первые три good trading dates из диапазона,
 SiH5/RIH5, train 2 дня → test 1. SYMBOLS=["ALL"] включает все инструменты
 трёх дат; TRAIN_EVERY ограничивает только обучение, а OOS прогноз/экспорт
@@ -46,7 +46,7 @@ Latency sweep и vector estimate не следует подбирать по о�
 PnL остаётся price points × contracts, bps fees — proxy. Повторённые VM
 данные проверяют работоспособность, не доходность стратегии.
 
-Пример: python/notebooks/examples/ml_forts_research.ipynb. Пояснения на русском,
+Пример: C:/QR_pipe/_archive/logs_notebooks/ml_forts_research.ipynb. Пояснения на русском,
 код на английском. Это исследование без обещаний доходности.
 
 ## Windows: установка
@@ -71,7 +71,7 @@ Python Launcher. Пакет сохраняет поддержку Python >=3.10.
 (MSVC toolchain + Visual Studio Build Tools). Ожидаемый путь:
 **C:\QR_pipe\qr_pipe\target\release\qr.exe**.
 
-Откройте notebook examples/ml_forts_research.ipynb, выберите kernel QR research
+Откройте notebook C:/QR_pipe/_archive/logs_notebooks/ml_forts_research.ipynb, выберите kernel QR research
 и выполните Restart Kernel and Run All. В верхней ячейке задаются ROOT,
 SYMBOLS (SiH5/RIH5 по умолчанию), MARKET, даты, BAR, HORIZON, COST_BPS,
 ENTRY_BPS, календарь, instrument map, latency и risk.
@@ -170,6 +170,6 @@ Seed фиксирован, sim сохраняет config и data_versions. Со�
 свой notebook с выводом, версии Python dependencies и параметры эксперимента;
 в git пример поставляется без outputs и VM paths.
 Headless: jupyter nbconvert --to notebook --execute --ExecutePreprocessor.timeout=1200
---output executed.ipynb python/notebooks/examples/ml_forts_research.ipynb.
+--output executed.ipynb C:/QR_pipe/_archive/logs_notebooks/ml_forts_research.ipynb.
 Можно переопределить QR_STORE, QR_SYMBOLS, QR_START/QR_END, QR_CALENDAR,
 QR_SECTION_MAP, QR_BIN, QR_TRAIN_DAYS и QR_ENTRY_BPS через environment.

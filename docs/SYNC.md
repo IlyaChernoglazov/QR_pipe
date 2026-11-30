@@ -91,7 +91,9 @@ The plan table prints new / changed / done / partial. Matching size, mtime,
 version and options plus a done manifest and all required files means done:
 no source is opened/decompressed. `--force` plans changed. Removed output files
 or an unfinished/failed manifest plan partial. `--market` restricts scanning;
-`--dry-run` prints a read-only plan without creating the store or manifests.
+`--only <substr>` (repeatable) keeps only sources whose raw-relative path
+contains a match, e.g. `--only 202603 --only 202605`. `--dry-run` prints a
+read-only plan without creating the store or manifests.
 
 A manifest is saved atomically before work and after **each** successful day,
 using the shared Windows-safe publication helper. Days are staged privately;
@@ -100,8 +102,19 @@ identity, complete recorded days are skipped (parsing/streaming is still
 necessary; unresolved fallback evenings may still need binary staging).
 Validation, book, sort and feature work are skipped for those completed days.
 Changed sources restart conversion; after success, obsolete outputs previously
-owned by that source are removed. Different sources claiming the same partition
-fail instead of silently overwriting each other's data.
+owned by that source are removed.
+
+A trading-day partition can span an archive boundary: the tail evening stored
+in one month's file belongs to the next month's first trading day. When a
+source reaches a day that a different source's manifest already owns, it
+**adopts** the stored fragment instead of failing: the previous raw events are
+replayed through that day's validator/book/sorter in original order, events the
+current archive also carries are deduplicated by content, and the merged
+partition is published under the new owner. The claim is then removed from the
+previous owner's manifest, deleting files the merged partition did not
+reproduce, so reruns and `--force` stay idempotent. Two manifests recorded as
+owning the same partition are still reported at startup rather than silently
+overwriting each other's data.
 
 A cross-platform exclusive store lock rejects concurrent sync writers and is
 released by the OS after interruption; its .lock file may persist harmlessly.

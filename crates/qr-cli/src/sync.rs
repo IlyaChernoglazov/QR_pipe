@@ -35,6 +35,8 @@ pub(super) struct Args {
     #[arg(long, value_enum)]
     market: Option<Market>,
     #[arg(long)]
+    only: Vec<String>,
+    #[arg(long)]
     force: bool,
     #[arg(long, default_value = "7z")]
     sevenzip: PathBuf,
@@ -172,6 +174,10 @@ fn scan(args: &Args, options: &str) -> Result<Vec<Source>> {
                     .to_str()
                     .context("non-Unicode source path")?
                     .replace('\\', "/");
+                if !args.only.is_empty() && !args.only.iter().any(|m| relative.contains(m.as_str()))
+                {
+                    continue;
+                }
                 let manifest = args
                     .store
                     .join("_manifest")
@@ -218,6 +224,7 @@ struct Day {
     books: Option<BookWriter>,
     date: NaiveDate,
     stage: TempDir,
+    rank: u32,
 }
 impl Day {
     fn new(
@@ -255,6 +262,7 @@ impl Day {
             books,
             date,
             stage,
+            rank: 0,
         })
     }
     fn push(&mut self, mut event: Event, symbols: &Symbols) -> Result<()> {
@@ -262,7 +270,10 @@ impl Day {
         if let Some(books) = &mut self.books {
             event.flags |= books.apply(&event, symbols)?;
         }
-        self.sorter.as_mut().unwrap().push(event, symbols)
+        self.sorter
+            .as_mut()
+            .unwrap()
+            .push_ranked(event, self.rank, symbols)
     }
     fn finish(
         mut self,
@@ -388,20 +399,58 @@ struct Processor<'a> {
     date: Option<NaiveDate>,
     day: Option<Day>,
     has_seq: bool,
+    foreign: Option<Foreign>,
+}
+/// A partition this source is adopting from another source's manifest.
+/// Trading-day partitions cross archive boundaries (the evening of the last
+/// trading day of a month is stored in that month's file but belongs to the
+/// next month), so the previously written fragment is replayed and merged
+/// instead of failing on the ownership conflict.
+struct Foreign {
+    owner: String,
+    keys: Vec<u64>,
+    merged: u64,
+}
+/// Identity of an event across source files. seq/line differ between files
+/// and flags depend on run options, so they are excluded.
+fn merge_key(e: &Event) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        e.symbol,
+        e.side,
+        e.ts_ns,
+        e.order_id,
+        e.action,
+        e.price,
+        e.volume,
+        e.trade_id,
+        e.trade_price,
+        e.system,
+    )
+        .hash(&mut h);
+    h.finish()
 }
 impl Processor<'_> {
     fn finish(&mut self, symbols: &Symbols) -> Result<()> {
         if let Some(day) = self.day.take() {
             let key = (self.source.market.clone(), day.date);
+            let foreign = self.foreign.take();
             ensure!(
-                self.owners
-                    .get(&key)
-                    .is_none_or(|s| s == &self.source.relative),
+                foreign.is_some()
+                    || self
+                        .owners
+                        .get(&key)
+                        .is_none_or(|s| s == &self.source.relative),
                 "partition {:?} already owned by another source",
                 key
             );
             let partition = day.finish(self.context, &self.source.market, symbols)?;
-            self.owners.insert(key, self.source.relative.clone());
+            self.owners
+                .insert(key.clone(), self.source.relative.clone());
+            if let Some(foreign) = foreign {
+                self.relinquish(&key, &foreign, &partition)?;
+            }
             self.manifest
                 .partitions
                 .retain(|p| p.date != partition.date);
@@ -411,7 +460,102 @@ impl Processor<'_> {
         }
         Ok(())
     }
-    fn switch(&mut self, date: NaiveDate, symbols: &Symbols) -> Result<()> {
+    /// Merges the stored fragment of a foreign-owned partition into this day.
+    /// Stored events precede this source's own stream chronologically and are
+    /// replayed at sorter rank 0; overlapping streams are deduplicated via
+    /// merge keys so repeated runs stay idempotent.
+    fn adopt(
+        &self,
+        day: &mut Day,
+        date: NaiveDate,
+        owner: &str,
+        symbols: &mut Symbols,
+    ) -> Result<Foreign> {
+        let path = self.context.manifest_root.join(format!("{owner}.json"));
+        let manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)
+            .with_context(|| format!("read manifest {}", path.display()))?;
+        ensure!(manifest.source == owner, "manifest {owner} owner mismatch");
+        // Only current partitions carry authoritative data; previous_partitions
+        // hold stale outputs awaiting deletion and are stripped in relinquish.
+        let files: Vec<PathBuf> = manifest
+            .partitions
+            .iter()
+            .filter(|p| p.market == self.source.market && p.date == date)
+            .flat_map(|p| p.files.iter())
+            .filter(|f| f.starts_with("raw_events/") && f.ends_with(".parquet"))
+            .map(|f| self.context.args.store.join(f))
+            .filter(|f| f.is_file())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut foreign = Foreign {
+            owner: owner.into(),
+            keys: Vec::new(),
+            merged: 0,
+        };
+        if !files.is_empty() {
+            qr_store::raw::replay_ordered(&files, symbols, |e, s| {
+                foreign.keys.push(merge_key(&e));
+                foreign.merged += 1;
+                day.push(e, s)
+            })?;
+            foreign.keys.sort_unstable();
+            foreign.keys.dedup();
+        }
+        day.rank = 1;
+        eprintln!(
+            "adopt {} {date} from {owner}: merged {} events",
+            self.source.market, foreign.merged
+        );
+        Ok(foreign)
+    }
+    /// Drops the adopted partition from the previous owner's manifest and
+    /// removes files the merged partition did not reproduce.
+    fn relinquish(
+        &self,
+        key: &(String, NaiveDate),
+        foreign: &Foreign,
+        partition: &Partition,
+    ) -> Result<()> {
+        let path = self
+            .context
+            .manifest_root
+            .join(format!("{}.json", foreign.owner));
+        let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)
+            .with_context(|| format!("read manifest {}", path.display()))?;
+        ensure!(
+            manifest.source == foreign.owner,
+            "manifest {} owner mismatch",
+            foreign.owner
+        );
+        let current: std::collections::BTreeSet<&String> = partition.files.iter().collect();
+        for p in manifest
+            .partitions
+            .iter()
+            .chain(&manifest.previous_partitions)
+            .filter(|p| p.market == key.0 && p.date == key.1)
+        {
+            for file in &p.files {
+                ensure!(
+                    Path::new(file)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                    "unsafe manifest file path"
+                );
+                if !current.contains(file) && self.context.args.store.join(file).is_file() {
+                    fs::remove_file(self.context.args.store.join(file))?;
+                }
+            }
+        }
+        manifest
+            .partitions
+            .retain(|p| !(p.market == key.0 && p.date == key.1));
+        manifest
+            .previous_partitions
+            .retain(|p| !(p.market == key.0 && p.date == key.1));
+        save(&path, &mut manifest)
+    }
+    fn switch(&mut self, date: NaiveDate, symbols: &mut Symbols) -> Result<()> {
         if self.date == Some(date) {
             return Ok(());
         }
@@ -428,12 +572,15 @@ impl Processor<'_> {
             .iter()
             .any(|p| p.date == date && p.exists(&self.context.args.store));
         if !complete {
-            self.day = Some(Day::new(
-                self.context,
-                &self.source.market,
-                date,
-                self.has_seq,
-            )?);
+            let mut day = Day::new(self.context, &self.source.market, date, self.has_seq)?;
+            let owner = self
+                .owners
+                .get(&(self.source.market.clone(), date))
+                .cloned();
+            if let Some(owner) = owner.filter(|o| o != &self.source.relative) {
+                self.foreign = Some(self.adopt(&mut day, date, &owner, symbols)?);
+            }
+            self.day = Some(day);
         } else {
             eprintln!("resume skip {} {date}", self.source.market);
         }
@@ -441,6 +588,13 @@ impl Processor<'_> {
     }
     fn push(&mut self, event: Event, symbols: &Symbols) -> Result<()> {
         if let Some(day) = &mut self.day {
+            if self
+                .foreign
+                .as_ref()
+                .is_some_and(|f| f.keys.binary_search(&merge_key(&event)).is_ok())
+            {
+                return Ok(());
+            }
             day.push(event, symbols)?;
         }
         Ok(())
@@ -466,6 +620,7 @@ fn process(
         date: None,
         day: None,
         has_seq,
+        foreign: None,
     };
     let mut pending: Option<Pending> = None;
     let mut last_civil = None;
@@ -489,7 +644,7 @@ fn process(
         );
         last_civil = Some(civil);
         if pending.as_ref().is_some_and(|p| p.civil < civil) {
-            processor.switch(civil, &parser.symbols)?;
+            processor.switch(civil, &mut parser.symbols)?;
             pending
                 .take()
                 .unwrap()
@@ -514,9 +669,7 @@ fn process(
                     }
                     let local = chrono::DateTime::<Utc>::from_timestamp_nanos(event.ts_ns)
                         + chrono::Duration::hours(3);
-                    if date <= max
-                        && local.num_seconds_from_midnight() >= 18 * 3600 + 45 * 60
-                    {
+                    if date <= max && local.num_seconds_from_midnight() >= 18 * 3600 + 45 * 60 {
                         None
                     } else {
                         Some(civil)
@@ -526,7 +679,7 @@ fn process(
             }
         };
         if let Some(day) = day {
-            processor.switch(day, &parser.symbols)?;
+            processor.switch(day, &mut parser.symbols)?;
             processor.push(event, &parser.symbols)?;
         } else {
             if pending.is_none() {

@@ -16,6 +16,7 @@ qr-store.workspace = true
 qr-lob.workspace = true
 qr-calendar.workspace = true
 qr-features = { path = "../qr-features" }
+qr-mm = { path = "../qr-mm" }
 qr-sim = { path = "../qr-sim" }
 serde_json.workspace = true
 serde.workspace = true
@@ -27,3 +28,5 @@ clap = { version = "4", features = ["derive"] }
 [dev-dependencies]
 flate2 = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+arrow-array = "57"
+parquet = { version = "57", default-features = false, features = ["arrow"] }
