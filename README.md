@@ -170,6 +170,8 @@ cd /d C:\QR_pipe\qr_pipe\python
 
 См. `docs/MM_RESEARCH.md`. Старые ноутбуки — в `_archive/`:
 
+| Архив (`python/notebooks/…`) | Нужные данные | Примечание |
+|---|---|---|
 | `_archive/examples/funding_arb_cnyrubf.ipynb` | store: futures + fx 2025-01-06 (`top_of_book`, `raw_events`) | сам запускает `qr sim` (basket, N=2) |
 | `_archive/examples/basket_gold_triangle.ipynb` | то же (GLDRUB_TOM, GDH5, SiH5, USDRUBF) | 3 ноги, log-спред, USD-фьючерс, около 3 минут |
 | `_archive/examples/clocks_forts.ipynb` | store: futures `raw_events` | сам строит `features/bar=event` |
