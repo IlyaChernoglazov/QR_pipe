@@ -266,8 +266,15 @@ impl Merge {
         let Some(e) = self.readers[i].next()? else {
             return Ok(());
         };
+        let name = self.names.get(e.1.symbol as usize).with_context(|| {
+            format!(
+                "event symbol id {} missing from symbol table ({} known); corrupt sorted run",
+                e.1.symbol,
+                self.names.len()
+            )
+        })?;
         self.heap.push(Reverse((
-            self.names[e.1.symbol as usize].clone(),
+            name.clone(),
             e.0,
             e.1.seq,
             e.1.line,
