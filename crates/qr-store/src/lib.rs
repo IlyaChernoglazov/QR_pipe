@@ -273,13 +273,8 @@ impl Merge {
                 self.names.len()
             )
         })?;
-        self.heap.push(Reverse((
-            name.clone(),
-            e.0,
-            e.1.seq,
-            e.1.line,
-            i,
-        )));
+        self.heap
+            .push(Reverse((name.clone(), e.0, e.1.seq, e.1.line, i)));
         self.heads[i] = Some(e);
         Ok(())
     }
