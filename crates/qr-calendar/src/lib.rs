@@ -417,20 +417,21 @@ impl Calendar {
         let sessions = self.sessions(date, section)?;
         let local = DateTime::<Utc>::from_timestamp_nanos(ts_ns) + chrono::Duration::hours(3);
         let sec = local.num_seconds_from_midnight();
+        let ets = sessions
+            .sessions
+            .iter()
+            .any(|s| s.session == "evening" && current_day_note(s.note.as_deref()));
         let futures_next = section == Section::Futures
             && sessions.trading
-            && !sessions
-                .sessions
-                .iter()
-                .any(|s| s.session == "evening" && current_day_note(s.note.as_deref()))
             && sessions
                 .sessions
                 .iter()
                 .filter_map(|s| {
                     let (start, end) = s.range?;
-                    match s.session.as_str() {
-                        "main" => Some(end),
-                        "evening_clearing" | "evening" => Some(start),
+                    match (ets, s.session.as_str()) {
+                        (true, "evening") => Some(end),
+                        (false, "main") => Some(end),
+                        (false, "evening_clearing" | "evening") => Some(start),
                         _ => None,
                     }
                 })
@@ -608,6 +609,11 @@ mod tests {
             ("2026-03-23", "19:00:00", "2026-03-23"),
             ("2026-03-23", "20:00:00", "2026-03-23"),
             ("2026-03-28", "12:00:00", "2026-03-30"),
+            ("2026-03-23", "23:49:59", "2026-03-23"),
+            ("2026-03-23", "23:50:00", "2026-03-24"),
+            ("2026-04-01", "23:49:59", "2026-04-01"),
+            ("2026-04-01", "23:50:00", "2026-04-02"),
+            ("2026-04-01", "23:59:59", "2026-04-02"),
         ] {
             assert_eq!(
                 c.trading_day(Section::Futures, ts(day, time)).unwrap(),
@@ -621,6 +627,11 @@ mod tests {
         );
         assert_eq!(
             c.trading_day(Section::Futures, ts("2024-01-06", "12:00:00"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            c.trading_day(Section::Futures, ts("2026-04-02", "00:30:00"))
                 .unwrap(),
             None
         );

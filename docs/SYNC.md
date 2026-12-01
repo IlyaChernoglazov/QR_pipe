@@ -27,12 +27,14 @@ used, not a hardcoded instrument list. For futures, attribution switches to the
 next trading day at the earliest of the main session's end, evening clearing's
 start, and evening session's start. This includes clearing preload orders,
 the main-to-evening break and post-session cleanup, independently of tradability.
-The rule also applies to schedules without clearing, except when the day's
-evening session is explicitly assigned to the current trading day by its note
-(the 2026-03-23 unified session regime): such evenings stay on their civil
-date, so a trading-day partition runs morning through evening. Other sections
-retain note-based attribution. The next trading day skips holidays and weekend
-sessions. The underlying
+The rule also applies to schedules without clearing. When the day's evening
+session is explicitly assigned to the current trading day by its note (the
+2026-03-23 unified session regime), the futures cutoff is the evening
+session's end (23:50 MSK) instead of the earliest of the main session's end,
+evening clearing's start and evening session's start (≈18:50 MSK), so a
+trading-day partition runs from the previous day's 23:50 through 23:50 of
+its own day. Other sections retain note-based attribution. The next trading
+day skips holidays and weekend sessions. The underlying
 timestamp is **not** shifted. Thus a trading-date partition may contain
 timestamps from an earlier civil date.
 
