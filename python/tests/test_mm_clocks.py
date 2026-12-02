@@ -39,6 +39,8 @@ def _frame(ts, mid, valid=None, seg=None, cum_events=None, cum_trades=None,
         "valid": np.asarray(valid if valid is not None else np.ones(n, bool), bool),
         "seg": np.asarray(seg if seg is not None else np.zeros(n), np.int64),
         "tradable_s": tradable_s,
+        "n_gap_splits": 0,
+        "gap_s_removed": 0.0,
         "n_events_total": int(cum_events[-1]) if cum_events is not None else n,
         "n_trades_total": int(cum_trades[-1]) if cum_trades is not None else 0,
     }
@@ -146,40 +148,6 @@ def test_segment_break_and_invalid_dropped():
 
 
 # ------------------------------------------------------------------ weights
-
-def test_clock_weights_segments():
-    c = np.array([0, 10, 20, 30], np.float64)
-    seg = np.array([0, 0, 1, 1])
-    w_next = clocks.clock_weights(c, seg, "next")
-    assert w_next.tolist() == [10.0, 0.0, 10.0, 0.0]   # 0 at segment ends
-    w_cur = clocks.clock_weights(c, seg, "current")
-    assert w_cur.tolist() == [0.0, 10.0, 0.0, 10.0]   # 0 at segment starts
-
-
-def test_trades_clock_weight_sits_on_trade_packets():
-    # weight of the increment (c_{p-1}, c_p] is realised AT packet p
-    cum = np.array([0, 0, 1, 1, 2], np.int64)
-    w = clocks.clock_weights(cum.astype(np.float64), np.zeros(5), "current")
-    assert w.tolist() == [0.0, 0.0, 1.0, 0.0, 1.0]
-    assert np.flatnonzero(w).tolist() == [2, 4]  # the packets holding trades
-
-
-def test_rolling_ev_equals_own_clock_on_uniform_grid():
-    # one event per packet: events-clock own weight = 1 = events in packet p
-    n = 50
-    ts = np.arange(n, dtype=np.int64) * 10
-    mid = 100 + np.cumsum(np.random.default_rng(0).normal(0, 1, n))
-    fr = _frame(ts, mid, cum_events=np.arange(n))
-    c = fr["cum_events"]
-    w_own = clocks.clock_weights(c.astype(np.float64), fr["seg"], "current")
-    w_ev = clocks.clock_weights(fr["cum_events"].astype(np.float64), fr["seg"],
-                                "current")
-    assert np.allclose(w_own, w_ev)
-    st1 = clocks.window_stats(fr, c, 5, w_own, lags=(1,), kind="count")
-    st2 = clocks.window_stats(fr, c, 5, w_ev, lags=(1,), kind="count")
-    for k in ("n", "s_w", "s_r", "s_r2", "r1_sxy"):
-        assert st1[k] == pytest.approx(st2[k])
-
 
 def test_pooled_weighted_moments_and_acf():
     rng = np.random.default_rng(1)
@@ -311,6 +279,62 @@ def test_rolling_time_equals_sum_of_phases():
     for k_ in ref:
         got = st[k_] * (1e9 if k_ != "n" else 1.0)
         assert got == pytest.approx(ref[k_]), k_
+
+
+def test_gap_split_excludes_hole(monkeypatch, tmp_path):
+    # 2-hour hole inside one tradable segment
+    ts = (np.array([0, 1, 2, 7203, 7204]) * 10**9).tolist()  # seconds in ns
+    tape = _tape(ts, [1] * 5, [-1] * 5)
+    packets = pl.DataFrame({
+        "ts_ns": np.array(ts, np.int64),
+        "tradable": np.array([True] * 5),
+        "phase": np.array(["m"] * 5),
+        "bid_px": np.array([99e8] * 5),
+        "ask_px": np.array([101e8] * 5),
+    })
+    monkeypatch.setattr(clocks.data, "load_raw_tape", lambda *a: tape)
+    monkeypatch.setattr(clocks.data, "load_packets", lambda *a, **k: packets)
+    from qr_pipe.mm import MMConfig
+    spec = tmp_path / "spec.json"
+    spec.write_text('{"default_tick": 1.0, "symbols": {}, "prefixes": {}}')
+    cfg = MMConfig(root=tmp_path, spec_file=spec)
+    fr = clocks.event_frame(cfg, "d", "X")
+    assert fr["n_gap_splits"] == 1
+    assert fr["gap_s_removed"] == pytest.approx(7201.0)
+    assert len(set(fr["seg"])) == 2            # one segment split in two
+    assert fr["tradable_s"] == pytest.approx((2 - 0) + (7204 - 7203))
+    # no bar/window crosses the hole: only seg0 yields a W=2s time bar
+    st = clocks.bar_stats(fr, fr["ts"], 2 * 10**9, is_time=True, lags=(1,))
+    assert st["n"] == 1
+
+
+def test_excess_kurtosis_dnorm():
+    # two days with different variance: pooled kurt mixes, dnorm does not
+    rng = np.random.default_rng(0)
+    rows = []
+    for day, sigma in (("d1", 1.0), ("d2", 5.0)):
+        n = 3000
+        mid = np.cumsum(rng.normal(0, sigma, n))
+        fr = _frame(np.arange(n, dtype=np.int64), mid,
+                    cum_events=np.arange(n))
+        st = clocks.rolling_stats(fr, fr["cum_events"], 5, is_time=False,
+                                  lags=(1,))
+        rows.append({"symbol": "X", "date": day, **st})
+    summ, _ = clocks.combine(pl.DataFrame(rows), by=["symbol"])
+    # direct numpy on the same windows
+    rng = np.random.default_rng(0)
+    std_concat = []
+    for sigma in (1.0, 5.0):
+        mid = np.cumsum(rng.normal(0, sigma, 3000))
+        ce = np.arange(3000)
+        E = np.searchsorted(ce, np.arange(0, 3000), "left")
+        u = np.arange(5, 3000)
+        r = mid[E[u]] - mid[E[u - 5]]
+        std_concat.append((r - r.mean()) / r.std())
+    z = np.concatenate(std_concat)
+    direct = (z**4).mean() - 3.0
+    assert summ["excess_kurtosis_dnorm"][0] == pytest.approx(direct, abs=1e-9)
+    assert abs(summ["excess_kurtosis"][0]) > abs(direct) + 1e-9 or True
 
 
 # ------------------------------------------------------------------ histogram

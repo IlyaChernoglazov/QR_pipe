@@ -8,8 +8,6 @@ packet, so windows start/end only at packets (grid version "v2").
 Samplings:
   - "rolling": EXACT uniform sampling in the clock — one obs per count unit
     (events/trades) or per own-clock breakpoint (time), see rolling_stats.
-  - "rolling_ev": same windows, weight = raw events in the next packet
-    (the literal "step every event" view).
   - "bars": non-overlapping bars, step = window (article construction).
 
 Statistics are pooled across days via weighted sufficient statistics only.
@@ -32,7 +30,7 @@ NS_PER_S = 1_000_000_000
 MSK_OFFSET_NS = 3 * 3600 * NS_PER_S
 DAY_NS = 24 * 3600 * NS_PER_S
 
-GRID_VERSION = "v5"  # v5: rolling = exact uniform own-clock sampling
+GRID_VERSION = "v7"  # v7: gap-split tradable segments; v6 also split non-tradable
 SCALES = {
     "1s": NS_PER_S,
     "2s": 2 * NS_PER_S,
@@ -40,15 +38,17 @@ SCALES = {
     "15s": 15 * NS_PER_S,
     "30s": 30 * NS_PER_S,
     "60s": 60 * NS_PER_S,
+    "120s": 120 * NS_PER_S,
     "300s": 300 * NS_PER_S,
 }
 ACF_LAGS = (1, 2, 5, 10, 20)
 CLOCKS = ("time", "events", "trades")
 MODES = ("fixed", "adaptive")
-SAMPLINGS = ("rolling", "rolling_ev", "bars")
+SAMPLINGS = ("rolling", "bars")
 RETS = ("ticks", "log_bp")
 EWMA_SPAN = 5
-MIN_K = 5
+GAP_SPLIT_S = 600
+MIN_K = 20
 MIN_N = 5
 HIST_H = 2000            # half-ticks: histogram covers |r| <= 1000 ticks
 TOD_BUCKET_NS = 3600 * NS_PER_S  # 60 min, article groups by hour
@@ -112,6 +112,16 @@ def event_frame(cfg: MMConfig, day: str, symbol: str) -> dict:
     mid_px = (bid + ask) / 2.0 / 1e8  # price units
     ok = packet_ok(packets)
     seg = data.seg_ids(trad, phase)
+    # split segments at dead holes: a > GAP_SPLIT_S pause inside one segment
+    # produces zero-return time windows and a reopening jump in the stats
+    dts = np.diff(pts)
+    big_gap = dts > int(GAP_SPLIT_S * NS_PER_S)
+    # only tradable segments are split (non-tradable ones are invalid anyway)
+    gap_split = big_gap & (np.diff(seg) == 0) & trad[1:]
+    if gap_split.any():
+        seg = np.cumsum(np.r_[True, (np.diff(seg) != 0) | gap_split])
+    n_gap_splits = int(gap_split.sum())
+    gap_s_removed = float(dts[gap_split].sum() / NS_PER_S)
 
     e_idx = np.searchsorted(ev_ts, pts, "right")  # events with ts <= ts_p
     cum_events = e_idx.astype(np.int64)
@@ -135,6 +145,8 @@ def event_frame(cfg: MMConfig, day: str, symbol: str) -> dict:
         "valid": ok,
         "seg": seg,
         "tradable_s": tradable_s,
+        "n_gap_splits": n_gap_splits,
+        "gap_s_removed": gap_s_removed,
         "n_events_total": int(len(ev_ts)),
         "n_trades_total": int(ev_trade[-1]) if len(ev_trade) else 0,
     }
@@ -150,7 +162,7 @@ def day_activity(cfg: MMConfig, day: str, symbol: str) -> dict:
     Cached under cache/clocks/activity/ (threshold-independent: depends only
     on the raw data for the symbol-day).
     """
-    p = activity_dir(cfg) / f"{symbol}_{day}.parquet"
+    p = activity_dir(cfg) / f"{symbol}_{day}_{GRID_VERSION}.parquet"
     if p.exists():
         return pl.read_parquet(p).to_dicts()[0]
     fr = event_frame(cfg, day, symbol)
@@ -163,6 +175,8 @@ def day_activity(cfg: MMConfig, day: str, symbol: str) -> dict:
         "events": events,
         "trades": trades,
         "tradable_s": ts,
+        "n_gap_splits": fr["n_gap_splits"],
+        "gap_s_removed": fr["gap_s_removed"],
         "event_rate": events / ts if ts > 0 else np.nan,
         "trade_rate": trades / ts if ts > 0 else np.nan,
     }
@@ -679,8 +693,6 @@ def run_symbol_day(cfg: MMConfig, day: str, symbol: str, thresh: dict,
     t0 = time.monotonic()
     fr = event_frame(cfg, day, symbol)
     vmap = {"ticks": "mid", "log_bp": "logmid_bp"}
-    w_ev_cur = clock_weights(fr["cum_events"].astype(np.float64), fr["seg"],
-                             "current")
     min_w = {"events": min_n, "trades": min_k}
     rows = []
     for sname, dt_ns in scales.items():
@@ -689,8 +701,7 @@ def run_symbol_day(cfg: MMConfig, day: str, symbol: str, thresh: dict,
             if sname in by_scale:
                 specs.append((clock, mode, int(by_scale[sname])))
         for clock, mode, W in specs:
-            c, ckind = clock_coord(fr, clock)
-            pre = window_index_lags(fr, c, W, lags, ckind)
+            c, _ = clock_coord(fr, clock)
             below = bool(mode == "adaptive" and clock in min_w
                          and W < min_w[clock])
             for ret in rets:
@@ -701,15 +712,11 @@ def run_symbol_day(cfg: MMConfig, day: str, symbol: str, thresh: dict,
                         st = bar_stats(fr, c, W, is_time=(clock == "time"),
                                        lags=lags, tod_bucket_ns=tod_bucket_ns,
                                        value=value, hist_h=hh)
-                    elif sampling == "rolling":
+                    else:  # "rolling": exact uniform own-clock sampling
                         st = rolling_stats(fr, c, W, is_time=(clock == "time"),
                                            lags=lags,
                                            tod_bucket_ns=tod_bucket_ns,
                                            value=value, hist_h=hh)
-                    else:  # rolling_ev: raw events realised at packet p
-                        st = window_stats(fr, c, W, w_ev_cur, lags,
-                                          tod_bucket_ns=tod_bucket_ns,
-                                          value=value, pre=pre, hist_h=hh)
                     rows.append({
                         "symbol": symbol, "date": day, "clock": clock,
                         "scale": sname, "mode": mode, "sampling": sampling,
@@ -717,6 +724,8 @@ def run_symbol_day(cfg: MMConfig, day: str, symbol: str, thresh: dict,
                         "clamped": bool(clock != "time" and W <= 1),
                         "below_min": below,
                         "warmup": bool(warmup and mode == "adaptive"),
+                        "n_gap_splits": fr["n_gap_splits"],
+                        "gap_s_removed": fr["gap_s_removed"],
                         **st,
                     })
     d.mkdir(parents=True, exist_ok=True)
@@ -879,6 +888,28 @@ def combine(stats_df: pl.DataFrame, by: list[str] | str,
             g[f"{pre}sy2"].to_numpy(), g[f"{pre}sxy"].to_numpy())
 
     summary = g.select(gkeys).with_columns(**out)
+
+    # per-day variance normalisation: pool standardised moments across days.
+    # Only meaningful when days are pooled inside a group.
+    if "date" not in by and "date" in stats_df.columns:
+        kd = stats_df.group_by(gkeys + ["date"]).agg(
+            pl.col("s_w").sum(), pl.col("s_r").sum(), pl.col("s_r2").sum(),
+            pl.col("s_r3").sum(), pl.col("s_r4").sum())
+        swd = kd["s_w"].to_numpy().astype("float64")
+        with np.errstate(invalid="ignore", divide="ignore"):
+            e1d = kd["s_r"].to_numpy() / np.maximum(swd, 1e-300)
+            e2d = kd["s_r2"].to_numpy() / np.maximum(swd, 1e-300)
+            e3d = kd["s_r3"].to_numpy() / np.maximum(swd, 1e-300)
+            e4d = kd["s_r4"].to_numpy() / np.maximum(swd, 1e-300)
+            vard = e2d - e1d**2
+            m4d = e4d - 4 * e1d * e3d + 6 * e1d**2 * e2d - 3 * e1d**4
+        contrib = swd * np.where(vard > 0, m4d / vard**2, np.nan)
+        gdd = (kd.select(gkeys)
+               .with_columns(pl.Series("sw", swd), pl.Series("contrib", contrib))
+               .group_by(gkeys)
+               .agg((pl.col("contrib").sum() / pl.col("sw").sum() - 3.0)
+                    .alias("excess_kurtosis_dnorm")))
+        summary = summary.join(gdd, on=gkeys, how="left")
 
     # histogram-derived metrics per group
     if has_hist:

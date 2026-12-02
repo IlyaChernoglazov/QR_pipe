@@ -163,3 +163,29 @@ def test_midpath_at_segment_bounds():
     assert np.isnan(mp.at(ts[0], midpath.duration_ns("1m")))
     assert midpath.duration_ns("250ms") == 250_000_000
     assert midpath.duration_ns("0") == 0
+
+
+def test_quick_check_gap_warn(tmp_path):
+    cfg = mk_cfg(tmp_path, symbols=("XX",), min_trades=0)
+    day = "2025-01-13"
+    raw = cfg.store / "raw_events" / f"market={cfg.market}" / f"date={day}"
+    raw.mkdir(parents=True)
+    pl.DataFrame({"symbol": ["XX"]}).write_parquet(raw / "part-0.parquet")
+    pk = mk_packets(n=10, start_s=1)
+    # 2-hour hole inside the tradable segment
+    ts = pk["ts_ns"].to_numpy().copy()
+    ts[5:] += 7200 * S
+    pk = pk.with_columns(pl.Series("ts_ns", ts), pl.lit("XX").alias("symbol"))
+    feat = cfg.store / "features" / "bar=event" / f"market={cfg.market}" / f"date={day}"
+    lab = cfg.store / "labels" / "bar=event" / f"market={cfg.market}" / f"date={day}"
+    feat.mkdir(parents=True); lab.mkdir(parents=True)
+    pk.write_parquet(feat / "part-0.parquet")
+    pl.DataFrame({"symbol": ["XX"]}).write_parquet(lab / "part-0.parquet")
+    q = checks.quick_check(cfg, [day])
+    assert q.height == 1 and bool(q["gap_warn"][0]) and bool(q["pass"][0])
+    # a normal day (no big gap) must not warn
+    (cfg.cache / "quality.parquet").unlink()
+    pk2 = mk_packets(n=10, start_s=1).with_columns(pl.lit("XX").alias("symbol"))
+    pk2.write_parquet(feat / "part-0.parquet")
+    q2 = checks.quick_check(cfg, [day])
+    assert not bool(q2["gap_warn"][0])

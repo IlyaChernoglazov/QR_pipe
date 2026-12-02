@@ -220,6 +220,9 @@ def quick_check(cfg: MMConfig, days: list[str]) -> pl.DataFrame:
     sel = sel.with_columns(
         pl.Series("pass", [v[0] for v in verdicts]),
         pl.Series("reason", [v[1] for v in verdicts]),
+        # dead-hole warning (e.g. morning gap inside a "tradable" segment);
+        # informational only, does not affect `pass`
+        (pl.col("max_gap_s") > 600).fill_null(False).alias("gap_warn"),
     )
     return sel
 
