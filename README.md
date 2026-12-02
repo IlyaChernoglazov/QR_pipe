@@ -161,12 +161,9 @@ cd /d C:\QR_pipe\qr_pipe\python
 
 | Ноутбук (`python/notebooks/…`) | Нужные данные | Примечание |
 |---|---|---|
-| `mm/00_data_check.ipynb` | store: futures `raw_events` + features по `config/features-forts-mm.toml` (строит сам) | проверка качества, validate_day, `build_range` |
-| `mm/01_microprice_baseline.ipynb` | кэши `mm/` из 00 | walk-forward Mid/WeightedMid/Stoikov, маркауты |
-| `mm/02_alpha_zoo.ipynb` | кэши `mm/` | каталог альф, IC, `screen_alphas` |
-| `mm/03_selection.ipynb` | screen-таблица из 02 | `greedy_select`, lasso, сохраняет `selection/*.json` |
-| `mm/04_fair_value_fit.ipynb` | HOLDOUT-дни, selection из 03 | сравнение FV, fitted FV JSON + signals |
-| `mm/05_monitoring.ipynb` | fitted FV из 04 | маркауты в эксплуатации, дрейф, алерты |
+| `mm/00_data_check.ipynb` | store: futures `raw_events` + features по `config/features-forts-mm.toml` (строит сам) | проверка качества, validate_day, манифест вселенной |
+| `mm/06_market_regimes.ipynb` | synthetic (default) или store | каузальные дескрипторы режима по ленте |
+| `mm/07_sampling_clocks.ipynb` | манифест из 00 | статистики окон в часах время/события/сделки |
 
 См. `docs/MM_RESEARCH.md`. Старые ноутбуки — в `_archive/`:
 

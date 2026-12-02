@@ -49,31 +49,3 @@ def store(tmp_path_factory):
         )
         assert result.returncode == 0, result.stdout + result.stderr
     return root
-
-
-# ---------- MM test helpers (synthetic data only) ----------
-import numpy as np
-
-from qr_pipe.mm.tape import ADD, ASK, BID, CANCEL, TRADE, RawTape
-
-MM_TICK = 100_000_000  # scaled tick == 1 price unit
-
-
-def px(ticks: float) -> int:
-    return int(round(ticks * MM_TICK))
-
-
-def mk_tape(events) -> RawTape:
-    """events: (ts_ns, action, side, oid, price_ticks, volume, trade_id, trade_price_ticks).
-    side: 'B', 'S' or '-'; use -1 for missing trade_id/trade_price."""
-    rows = list(events)
-    return RawTape(
-        ts=np.array([e[0] for e in rows], np.int64),
-        action=np.array([e[1] for e in rows], np.int32),
-        side=np.array([{"B": BID, "S": ASK}.get(e[2], -1) for e in rows], np.int8),
-        order_id=np.array([e[3] for e in rows], np.int64),
-        price=np.array([px(e[4]) if e[4] is not None else 0 for e in rows], np.int64),
-        volume=np.array([e[5] for e in rows], np.int64),
-        trade_id=np.array([e[6] for e in rows], np.int64),
-        trade_price=np.array([px(e[7]) if e[7] is not None else -1 for e in rows], np.int64),
-    )

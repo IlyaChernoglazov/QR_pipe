@@ -1,4 +1,8 @@
-"""Symbol-day quality gate (quick_check) and per-day validation (validate_day).
+"""Symbol-day quality gate (quick_check), per-day validation (validate_day)
+and the checked-universe manifest.
+
+Data checking happens ONLY here (notebook 00): downstream notebooks load the
+saved universe via load_universe and never recompute quality.
 
 Exclusion rules are FIXED (decided before any PnL is seen):
     FAIL if crossed_share + locked_share + neg_spread_share > 0.001
@@ -10,16 +14,80 @@ Exclusion rules are FIXED (decided before any PnL is seen):
 """
 from __future__ import annotations
 
+import hashlib
+import json
+from datetime import datetime, timezone
+
 import numpy as np
 import polars as pl
 
-from . import data, decisions
+from . import data, midpath
 from .config import MMConfig
-from .markout import duration_ns
-from .tape import FillTable, _fills, _replay
+from .midpath import duration_ns
 
 QCOLS = ["ts_ns", "phase", "tradable", "bid_px", "ask_px", "crossed", "spread", "n_trades"]
 QUALITY_PATH = "quality.parquet"
+
+
+def universe_key(cfg: MMConfig, days: list[str]) -> str:
+    """Stable key for the checked universe: market + symbols + days + min_trades."""
+    payload = {
+        "market": cfg.market,
+        "symbols": sorted(cfg.symbols),
+        "days": sorted(days),
+        "min_trades": cfg.min_trades,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode()
+    ).hexdigest()[:12]
+
+
+def save_universe(
+    cfg: MMConfig,
+    days: list[str],
+    quality: pl.DataFrame,
+    symbol_days: pl.DataFrame,
+) -> Path:
+    """Persist the checked universe (symbol_days) + a JSON sidecar manifest.
+
+    Written to ``cfg.cache / "universe" / f"{key}.parquet"`` where ``key`` is
+    ``universe_key(cfg, days)``. Returns the parquet path.
+    """
+    key = universe_key(cfg, days)
+    out = cfg.cache / "universe" / f"{key}.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    symbol_days.write_parquet(out)
+    manifest = {
+        "symbols": sorted(symbol_days["symbol"].unique().to_list()),
+        "days": sorted(days),
+        "start": min(days) if days else None,
+        "end": max(days) if days else None,
+        "market": cfg.market,
+        "min_trades": cfg.min_trades,
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "n_pass": int(symbol_days.height),
+        "n_fail": int(quality.filter(~pl.col("pass")).height),
+    }
+    out.with_suffix(".json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return out
+
+
+def load_universe(cfg: MMConfig) -> pl.DataFrame:
+    """Read the symbol_days manifest saved by 00_data_check. Never computes."""
+    days = data.trading_days(cfg)
+    key = universe_key(cfg, days)
+    p = cfg.cache / "universe" / f"{key}.parquet"
+    if not p.exists():
+        span = f"{days[0]}..{days[-1]}" if days else "<empty>"
+        raise FileNotFoundError(
+            f"Проверенная вселенная не найдена / checked universe not found: {p}\n"
+            f"Запустите 00_data_check с теми же параметрами / "
+            f"run 00_data_check with the same QR_MM_SYMBOLS / QR_START / QR_END "
+            f"(symbols={','.join(cfg.symbols)}, days={span}, n={len(days)})"
+        )
+    return pl.read_parquet(p)
 
 
 def _metrics(packets: pl.DataFrame, tick_scaled: int, crossed_batches: int | None = None) -> dict:
@@ -156,11 +224,13 @@ def quick_check(cfg: MMConfig, days: list[str]) -> pl.DataFrame:
     return sel
 
 
+VAL_PACKET_COLS = ["ts_ns", "tradable", "phase", "bid_px", "ask_px", "mid"]
+
+
 def validate_day(cfg: MMConfig, day: str, symbol: str) -> dict:
-    """End-to-end sanity metrics for one symbol-day (real data only)."""
+    """Features/labels sanity metrics for one symbol-day (real data only)."""
     out: dict = {"date": day, "symbol": symbol}
-    needed = sorted(set(decisions.CORE_COLUMNS) | {"n_trades"})
-    packets = data.load_packets(cfg, day, symbol, needed)
+    packets = data.load_packets(cfg, day, symbol, VAL_PACKET_COLS)
     labels = data.load_labels(cfg, day, symbol)
 
     # 1. features/labels alignment
@@ -172,9 +242,9 @@ def validate_day(cfg: MMConfig, day: str, symbol: str) -> dict:
     out["ts_equal_share"] = float((ts_f == ts_l).mean()) if len(ts_f) == len(ts_l) and len(ts_f) else np.nan
 
     # 2. MidPath dm(1s) vs qr label y_mid_asof_ticks_1000ms
-    midpath = decisions.midpath_from_packets(packets)
+    mp = midpath.midpath_from_packets(packets)
     tick_px = cfg.tick(symbol)
-    dm = (midpath.at(ts_f, duration_ns("1s")) - midpath.mid) / tick_px
+    dm = (mp.at(ts_f, duration_ns("1s")) - mp.mid) / tick_px
     y = labels["y_mid_asof_ticks_1000ms"].to_numpy() if "y_mid_asof_ticks_1000ms" in labels.columns else np.full(len(ts_l), np.nan)
     n = min(len(dm), len(y))
     dm, y = dm[:n], y[:n]
@@ -182,67 +252,4 @@ def validate_day(cfg: MMConfig, day: str, symbol: str) -> dict:
     out["dm1s_match_share"] = float((np.abs(dm[both] - y[both]) < 1e-9).mean()) if both.any() else np.nan
     out["dm1s_null_pattern_share"] = float((np.isfinite(dm) == np.isfinite(y)).mean()) if n else np.nan
     out["dm1s_max_abs_diff"] = float(np.abs(dm[both] - y[both]).max()) if both.any() else np.nan
-
-    # 3-5. L3 replay + fill invariants + passive legs
-    tape = data.load_raw_tape(cfg, day, symbol)
-    trad = packets["tradable"].to_numpy()
-    phase = packets["phase"].to_numpy()
-    valid = decisions._valid_book(packets)
-    seg_id = decisions._seg_ids(trad, phase)
-    dec_ts, idx = decisions.decision_grid(
-        ts_f, trad, seg_id, midpath.seg_end, valid,
-        cfg.decision_ms * 1_000_000, int(cfg.warmup_s * 1e9),
-    )
-    ref_bid = packets["bid_px"].fill_null(0).to_numpy()[idx]
-    ref_ask = packets["ask_px"].fill_null(0).to_numpy()[idx]
-    # single replay: ahead + passive-leg bookkeeping, then fills (same as build_fill_table)
-    tick_scaled = cfg.tick_scaled(symbol)
-    offsets = np.asarray(list(cfg.offsets), np.int64)
-    join_idx = np.searchsorted(tape.ts, dec_ts + cfg.latency_ms * 1_000_000, side="right").astype(np.int64)
-    ahead, pf_idx, pf_ts, pf_side, pf_price, pf_add, unknown = _replay(
-        tape.ts, tape.action, tape.side.astype(np.int64), tape.order_id, tape.price,
-        tape.volume, tape.trade_id, tape.trade_price, join_idx, ref_bid, ref_ask,
-        np.int64(tick_scaled), offsets,
-    )
-    end_ts = dec_ts + cfg.latency_ms * 1_000_000 + cfg.lifetime_ms * 1_000_000
-    fill_tt, fill_l3 = _fills(join_idx, end_ts, ref_bid, ref_ask, np.int64(tick_scaled),
-                            offsets, ahead, pf_idx, pf_ts, pf_side, pf_price, pf_add)
-    ft = FillTable(dec_ts, join_idx, offsets, ahead, fill_tt, fill_l3,
-                   int(len(pf_idx)), int(unknown))
-    out["n_decisions"] = len(dec_ts)
-
-    # ahead at offset 0 == packet bid_qty/ask_qty as-of join time
-    join_ts = dec_ts + cfg.latency_ms * 1_000_000
-    j_idx = np.searchsorted(ts_f, join_ts, "right") - 1
-    j_ok = j_idx >= 0
-    bq = packets["bid_qty"].fill_null(0).to_numpy()
-    aq = packets["ask_qty"].fill_null(0).to_numpy()
-    k0 = int(ft.offsets[0])
-    j0 = np.clip(j_idx, 0, len(ts_f) - 1)
-    out["ahead0_bid_match"] = float((ft.ahead[j_ok, 0, 0 - k0] == bq[j0[j_ok]]).mean()) if j_ok.any() else np.nan
-    out["ahead0_ask_match"] = float((ft.ahead[j_ok, 1, 0 - k0] == aq[j0[j_ok]]).mean()) if j_ok.any() else np.nan
-
-    # invariant fill_l3 <= fill_tt (both set)
-    both_set = (ft.fill_l3 >= 0) & (ft.fill_tt >= 0)
-    viol = (ft.fill_l3 > ft.fill_tt) & both_set
-    out["fill_l3_gt_tt_violations"] = int(viol.sum())
-    # l3 fill without tt fill is legal (same-price-after-join); tt without l3 is not
-    out["fill_tt_without_l3"] = int(((ft.fill_tt >= 0) & (ft.fill_l3 < 0)).sum())
-
-    # passive fills vs unique trades in the raw tape
-    tr_mask = tape.action == 2
-    uniq_trades = np.unique(tape.trade_id[tr_mask & (tape.trade_id >= 0)]).size
-    out["passive_fills"] = ft.passive_fills
-    out["unique_trades_raw"] = int(uniq_trades)
-    out["passive_per_trade"] = ft.passive_fills / uniq_trades if uniq_trades else np.nan
-    out["unknown_legs"] = ft.unknown_legs
-
-    # share of passive legs whose order price == trade_price, restricted to
-    # passive fills in tradable phases (pf price vs the leg's trade_price)
-    trad_ts = ts_f[trad]
-    in_trad = np.isin(pf_ts, trad_ts)
-    tp = tape.trade_price[pf_idx]
-    match = pf_price == tp
-    out["passive_price_match_share_tradable"] = float(match[in_trad].mean()) if in_trad.any() else np.nan
-    out["passive_price_match_share_all"] = float(match.mean()) if len(match) else np.nan
     return out

@@ -6,6 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 
 from .config import MMConfig
@@ -120,6 +121,21 @@ def load_labels(cfg: MMConfig, day: str, symbol: str) -> pl.DataFrame:
         filter=pc.field("symbol") == symbol,
     )
     return pl.from_arrow(table).sort("ts_ns")
+
+
+def valid_book(packets: pl.DataFrame):
+    """Two-sided non-crossed book mask for a packet frame."""
+    bid = packets["bid_px"].to_numpy().astype("float64")
+    ask = packets["ask_px"].to_numpy().astype("float64")
+    both = (packets["bid_px"].is_not_null() & packets["ask_px"].is_not_null()).to_numpy()
+    return both & (bid < ask)
+
+
+def seg_ids(tradable, phase):
+    """Segment ids: maximal runs of consecutive packets with equal (tradable, phase)."""
+    new = np.ones(len(tradable), bool)
+    new[1:] = (tradable[1:] != tradable[:-1]) | (phase[1:] != phase[:-1])
+    return np.cumsum(new) - 1
 
 
 def load_report(cfg: MMConfig, day: str) -> dict:
