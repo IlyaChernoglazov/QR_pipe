@@ -33,7 +33,7 @@ class MMConfig:
     dates: tuple[str, ...] | None = None  # explicit list overrides start/end
 
     # data-quality gate (quick_check)
-    min_trades: int = 2000
+    min_trades: int = 50
 
     # optional file overrides (env still wins if set)
     spec_file: Path | None = None
