@@ -32,14 +32,11 @@ DAY_NS = 24 * 3600 * NS_PER_S
 
 GRID_VERSION = "v7"  # v7: gap-split tradable segments; v6 also split non-tradable
 SCALES = {
+    "100ms": 100_000_000,
+    "500ms": 500_000_000,
     "1s": NS_PER_S,
-    "2s": 2 * NS_PER_S,
     "5s": 5 * NS_PER_S,
-    "15s": 15 * NS_PER_S,
-    "30s": 30 * NS_PER_S,
-    "60s": 60 * NS_PER_S,
-    "120s": 120 * NS_PER_S,
-    "300s": 300 * NS_PER_S,
+    "10s": 10 * NS_PER_S,
 }
 ACF_LAGS = (1, 2, 5, 10, 20)
 CLOCKS = ("time", "events", "trades")
@@ -48,8 +45,8 @@ SAMPLINGS = ("rolling", "bars")
 RETS = ("ticks", "log_bp")
 EWMA_SPAN = 5
 GAP_SPLIT_S = 600
-MIN_K = 20
-MIN_N = 5
+MIN_K = 1
+MIN_N = 1
 HIST_H = 2000            # half-ticks: histogram covers |r| <= 1000 ticks
 TOD_BUCKET_NS = 3600 * NS_PER_S  # 60 min, article groups by hour
 TOD_MIN_N = 50
