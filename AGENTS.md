@@ -56,6 +56,14 @@ $PY -m jupyter nbconvert --to notebook --execute \
 # repo copies stay output-free; run 00 first for a period, then 06/07
 ```
 
+Deep LOB (needed once per period before notebook 06):
+
+```sh
+$PY scripts/build_deep_lob.py --start $QR_START --end $QR_END \
+    --symbols $QR_MM_SYMBOLS --levels 100
+# replays raw_events -> <store>/lob_deep/levels=100/..., ~5-8 min/day
+```
+
 Docs: `docs/MM_RESEARCH.md` (mm pipeline), `docs/RESEARCH.md`, `docs/SYNC.md`.
 
 ## Rules

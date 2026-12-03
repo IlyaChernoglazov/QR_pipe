@@ -27,9 +27,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import shutil
-import subprocess
 import time
 from datetime import date as _date
 from pathlib import Path
@@ -47,14 +44,14 @@ NS_PER_S = clocks.NS_PER_S
 MSK_OFFSET_NS = clocks.MSK_OFFSET_NS
 DAY_NS = clocks.DAY_NS
 
-VOL_VERSION = "v4"  # v4: 20-level LOB, trade-clock entropy, Htc120
+VOL_VERSION = "v5"  # v5: deep LOB (lob_deep), 100 levels, delta<=100
 HORIZONS_S = (10, 30, 60)
 ENT_WIN = "120s"                  # Singha transition/volume window on 1s grid
 LV_WIN_NS = 10 * NS_PER_S         # Li local-volatility / dS trailing window
 G_WIN_NS = 60 * NS_PER_S          # g calibration window
 EWMA_LAMBDAS = tuple(np.round(np.arange(0.80, 0.996, 0.005), 3))
-DELTA_MAX_CAP = 50                # hard bound on candidate depth in ticks
-LOB_LEVELS = 20                   # book depth replayed for Li ingredients
+DELTA_MAX_CAP = 100               # hard bound on candidate depth in ticks
+LOB_LEVELS = 100                  # deep-LOB snapshot depth (scripts/build_deep_lob.py)
 
 
 # ------------------------------------------------------------------- sample
@@ -289,9 +286,9 @@ def li_ingredients(fr: dict, cfg: MMConfig, day: str, symbol: str,
     KE_k(delta): sum over add/cancel events in packet k of 0.5*s*v^2 for
     events inside the active area [b-d, a+d] around the PREVIOUS packet's
     best bid b / ask a (all in ticks). f_bid/f_ask/V_bid/V_ask from the
-    last LOB snapshot <= packet ts (``levels`` levels; default file is the
-    10-level store, or a 20-level replay from ensure_lob20). D = min
-    contiguous tick coverage over the day, capped at DELTA_MAX_CAP.
+    last deep-LOB snapshot <= packet ts (``levels`` levels, built once by
+    scripts/build_deep_lob.py). D = min contiguous tick coverage over the
+    day, capped at DELTA_MAX_CAP.
     """
     ts, seg = fr["ts"], fr["seg"]
     bid_t, ask_t = fr["bid"], fr["ask"]
@@ -310,30 +307,32 @@ def li_ingredients(fr: dict, cfg: MMConfig, day: str, symbol: str,
     prev_a = np.where(prev_same, np.r_[ask_t[0], ask_t[:-1]], ask_t)
 
     if lob_file is None:
-        lob_file = (cfg.store / "lob_snapshots" / f"market={cfg.market}"
-                    / f"date={day}" / "part-0.parquet")
-        levels = min(levels, 10)
+        lob_file = deep_lob_path(cfg, day, levels)
+    if not lob_file.exists():
+        raise FileNotFoundError(
+            f"deep LOB snapshot missing: {lob_file}\n"
+            f"build it first: python/.venv/Scripts/python.exe "
+            f"scripts/build_deep_lob.py --dates {day} "
+            f"--symbols {symbol} --levels {levels}")
     lob = _load_lob(lob_file, symbol, int(ts[0]), int(ts[-1]), levels)
+    if len(lob["ts"]) == 0:
+        raise ValueError(
+            f"symbol {symbol} not in {lob_file}; rebuild with "
+            f"scripts/build_deep_lob.py --symbols including {symbol}")
     si = np.searchsorted(lob["ts"], ts, "right") - 1
     has = si >= 0
     si_c = np.clip(si, 0, None)
-    if len(lob["ts"]):
-        tick_sc = cfg.tick_scaled(symbol)
-        bp = lob["bid_px"][si_c] / tick_sc
-        ap = lob["ask_px"][si_c] / tick_sc
-        bq = lob["bid_qty"][si_c].astype(np.float64)
-        aq = lob["ask_qty"][si_c].astype(np.float64)
-        snap_b1 = np.where(has, bp[:, 0], bid_t)
-        snap_a1 = np.where(has, ap[:, 0], ask_t)
-        # depth covered by the 10 stored levels, in ticks
-        cov_b = np.where(has, snap_b1 - bp[:, -1], np.inf)
-        cov_a = np.where(has, ap[:, -1] - snap_a1, np.inf)
-        cov = np.minimum(cov_b, cov_a)
-    else:
-        bp = np.zeros((n, levels)); ap = np.zeros((n, levels))
-        bq = np.zeros((n, levels)); aq = np.zeros((n, levels))
-        snap_b1, snap_a1 = bid_t, ask_t
-        cov = np.full(n, np.inf)
+    tick_sc = cfg.tick_scaled(symbol)
+    bp = lob["bid_px"][si_c] / tick_sc
+    ap = lob["ask_px"][si_c] / tick_sc
+    bq = lob["bid_qty"][si_c].astype(np.float64)
+    aq = lob["ask_qty"][si_c].astype(np.float64)
+    snap_b1 = np.where(has, bp[:, 0], bid_t)
+    snap_a1 = np.where(has, ap[:, 0], ask_t)
+    # contiguous tick depth covered by the stored levels
+    cov_b = np.where(has, snap_b1 - bp[:, -1], np.inf)
+    cov_a = np.where(has, ap[:, -1] - snap_a1, np.inf)
+    cov = np.minimum(cov_b, cov_a)
     cov_pk = np.where(np.isfinite(cov), cov, DELTA_MAX_CAP)
     d_max = int(max(1, min(DELTA_MAX_CAP, cov_pk.min() if n else 1)))
 
@@ -390,9 +389,7 @@ def trailing_sum(pkt_ts: np.ndarray, val: np.ndarray,
 
 
 def build_day(cfg: MMConfig, day: str, symbol: str,
-              prev_day: str | None = None,
-              lob_file: Path | None = None,
-              lob_levels: int = LOB_LEVELS) -> tuple[pl.DataFrame, pl.DataFrame, dict]:
+              prev_day: str | None = None) -> tuple[pl.DataFrame, pl.DataFrame, dict]:
     """Build the cached (marks, li) frames for one symbol-day."""
     fr = packet_frame(cfg, day, symbol, prev_day)
     ts, seg, valid = fr["ts"], fr["seg"], fr["valid"]
@@ -428,8 +425,7 @@ def build_day(cfg: MMConfig, day: str, symbol: str,
     cols["tc_flat"] = asof_in_seg(tr_ts, tr_seg, (dtr == 0).astype(float),
                                   mk_ts, mk_seg)
 
-    li = li_ingredients(fr, cfg, day, symbol,
-                        lob_file=lob_file, levels=lob_levels)
+    li = li_ingredients(fr, cfg, day, symbol)
     pts = li["ts"]
     # LV: mean over packets in (t-10s, t] of dmid^2 (ticks)
     cs_dm = np.where(np.isfinite(li["dmid_ticks"]), li["dmid_ticks"], 0.0)
@@ -493,62 +489,12 @@ def _write_day_cache(cfg: MMConfig, phash: str | None, day: str,
     (d / f"{symbol}_{day}_meta.json").write_text(json.dumps(meta))
 
 
-def ensure_lob20(cfg: MMConfig, day: str, symbols: list[str],
-                 prev_day: str | None = None,
-                 phash: str | None = None, verbose: bool = True) -> list[str]:
-    """Build missing (symbol, day) caches from a 20-level LOB replay.
-
-    Replays raw_events for ``day`` through ``qr book --levels 20`` into a
-    temp root (env QR_VOL_LOB_ROOT, default <store>/../research/lob20_tmp;
-    never into the main store's lob_snapshots/top_of_book/reports), builds
-    li ingredients for the symbols missing from the cache, then deletes
-    that day's temp output. Returns the list of symbols built.
-    """
-    d = vol_dir(cfg, phash)
-    missing = [s for s in symbols
-               if not (d / f"{s}_{day}_li.parquet").exists()]
-    if not missing:
-        return []
-    lob_root = Path(os.environ.get("QR_VOL_LOB_ROOT")
-                    or cfg.store.parent / "research" / "lob20_tmp")
-    lob_root = lob_root.resolve()
-    store = cfg.store.resolve()
-    forbidden = (store / "lob_snapshots", store / "top_of_book",
-                 store / "reports")
-    for f in forbidden:
-        if lob_root == f or f in lob_root.parents or lob_root in f.parents:
-            raise ValueError(f"lob_root {lob_root} inside main store {f}")
-    qr = cfg.qr_bin
-    if not qr.exists():
-        qr = cfg.repo / "dist" / "windows-x64" / "qr.exe"
-    if not qr.exists():
-        raise FileNotFoundError(f"qr binary: {qr}")
-    raw_dir = store / "raw_events" / f"market={cfg.market}" / f"date={day}"
-    if not raw_dir.exists():
-        raise FileNotFoundError(raw_dir)
-    cmd = [str(qr), "book", str(raw_dir), "--out", str(lob_root),
-           "--levels", str(LOB_LEVELS), "--snapshot-ms", "1000"]
-    t0 = time.time()
-    subprocess.run(cmd, check=True)
-    lob_file = (lob_root / "lob_snapshots" / f"market={cfg.market}"
-                / f"date={day}" / "part-0.parquet")
-    built = []
-    try:
-        for s in missing:
-            marks, li_df, meta = build_day(
-                cfg, day, s, prev_day=prev_day,
-                lob_file=lob_file, lob_levels=LOB_LEVELS)
-            _write_day_cache(cfg, phash, day, s, marks, li_df, meta)
-            built.append(s)
-            if verbose:
-                print(f"[vol20] {s} {day}: d_max={meta['d_max']}, "
-                      f"qr+build in {time.time()-t0:.1f}s")
-    finally:
-        for sub in ("lob_snapshots", "top_of_book", "reports"):
-            dd = lob_root / sub / f"market={cfg.market}" / f"date={day}"
-            if dd.exists():
-                shutil.rmtree(dd)
-    return built
+def deep_lob_path(cfg: MMConfig, day: str,
+                  levels: int = LOB_LEVELS) -> Path:
+    """Deep-LOB snapshot parquet for one day (built by
+    scripts/build_deep_lob.py, stored under the store's lob_deep dir)."""
+    return (cfg.store / "lob_deep" / f"levels={levels}"
+            / f"market={cfg.market}" / f"date={day}" / "part-0.parquet")
 
 
 def day_frames(cfg: MMConfig, day: str, symbol: str,

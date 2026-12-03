@@ -1,9 +1,11 @@
 """Synthetic tests for mm.vol (session mask, targets, entropy, models)."""
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from pathlib import Path
 import polars as pl
 import pytest
 
@@ -413,67 +415,52 @@ def test_trade_entropy_resets_at_segment():
     assert np.isnan(H[first_in_seg1])
 
 
-# ------------------------------------------------------------- ensure_lob20
+# ------------------------------------------------------------- deep LOB
 
-def test_ensure_lob20_paths_and_cleanup(tmp_path, monkeypatch):
+def test_deep_lob_path(tmp_path, monkeypatch):
     from qr_pipe.mm.config import MMConfig
     store = tmp_path / "store"
-    raw = store / "raw_events" / "market=futures" / "date=2025-01-13"
-    raw.mkdir(parents=True)
-    lob_root = tmp_path / "lob20_tmp"
-    monkeypatch.setenv("QR_VOL_LOB_ROOT", str(lob_root))
     monkeypatch.setenv("QR_STORE", str(store))
     cfg = MMConfig(root=tmp_path)
-    calls = []
-
-    def fake_run(cmd, check):
-        calls.append(cmd)
-        out = Path(cmd[cmd.index("--out") + 1])
-        f = (out / "lob_snapshots" / "market=futures"
-             / "date=2025-01-13" / "part-0.parquet")
-        f.parent.mkdir(parents=True)
-        f.write_bytes(b"pq")
-        (out / "top_of_book" / "market=futures"
-         / "date=2025-01-13").mkdir(parents=True)
-        (out / "reports" / "market=futures"
-         / "date=2025-01-13").mkdir(parents=True)
-
-    monkeypatch.setattr(vol.subprocess, "run", fake_run)
-    marks = pl.DataFrame({"ts": [1]})
-    li = pl.DataFrame({"seg": [0]})
-    built = []
-
-    def fake_build(cfg_, day, sym, prev_day=None, lob_file=None, lob_levels=20):
-        built.append((sym, str(lob_file), lob_levels))
-        return marks, li, {"d_max": 19}
-
-    monkeypatch.setattr(vol, "build_day", fake_build)
-    got = vol.ensure_lob20(cfg, "2025-01-13", ["SiH5", "USDRUBF"])
-    assert got == ["SiH5", "USDRUBF"]
-    assert len(calls) == 1 and calls[0][1] == "book"
-    assert "--levels" in calls[0] and "20" in calls[0]
-    # li cache written under vol dir
-    d = vol.vol_dir(cfg)
-    assert (d / "SiH5_2025-01-13_li.parquet").exists()
-    assert (d / "USDRUBF_2025-01-13_li.parquet").exists()
-    # temp day output removed; main store untouched
-    assert not (lob_root / "lob_snapshots" / "market=futures"
-                / "date=2025-01-13").exists()
-    assert not (lob_root / "top_of_book" / "market=futures"
-                / "date=2025-01-13").exists()
-    assert not (store / "lob_snapshots").exists()
-    # second call is a no-op (cache present)
-    assert vol.ensure_lob20(cfg, "2025-01-13", ["SiH5"]) == []
-    assert len(calls) == 1
+    p = vol.deep_lob_path(cfg, "2025-01-13")
+    assert p == (store / "lob_deep" / f"levels={vol.LOB_LEVELS}"
+                 / "market=futures" / "date=2025-01-13" / "part-0.parquet")
+    p50 = vol.deep_lob_path(cfg, "2025-01-13", levels=50)
+    assert "levels=50" in str(p50)
 
 
-def test_ensure_lob20_refuses_store_root(tmp_path, monkeypatch):
+def test_li_ingredients_missing_deep_lob_errors(tmp_path, monkeypatch):
     from qr_pipe.mm.config import MMConfig
     store = tmp_path / "store"
-    (store / "raw_events" / "market=futures" / "date=2025-01-13"
-     ).mkdir(parents=True)
-    monkeypatch.setenv("QR_VOL_LOB_ROOT", str(store / "lob_snapshots"))
     monkeypatch.setenv("QR_STORE", str(store))
     cfg = MMConfig(root=tmp_path)
-    with pytest.raises(ValueError):
-        vol.ensure_lob20(cfg, "2025-01-13", ["SiH5"])
+    fr = {"ts": np.array([0, NS], np.int64), "seg": np.zeros(2, np.int64),
+          "bid": np.array([100.0, 100.0]), "ask": np.array([101.0, 101.0]),
+          "mid": np.array([100.5, 100.5]),
+          "tape": None, "keep_ev": np.zeros(0, bool), "ev_pkt": np.zeros(2),
+          "cum_trades": np.zeros(2, np.int64),
+          "cum_trvol": np.zeros(2, np.int64)}
+    with pytest.raises(FileNotFoundError, match="build_deep_lob"):
+        vol.li_ingredients(fr, cfg, "2025-01-13", "SiH5")
+
+
+# ------------------------------------------------- build_deep_lob helpers
+
+def test_build_deep_lob_helpers(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    try:
+        import build_deep_lob as bdl
+    finally:
+        sys.path.pop(0)
+    store = tmp_path / "store"
+    out = bdl.out_path(store, "2025-01-13", 100)
+    assert out == (store / "lob_deep" / "levels=100" / "market=futures"
+                   / "date=2025-01-13" / "part-0.parquet")
+    # tmp inside store/research is fine
+    ok = bdl.check_tmp(store / "research" / "lob_deep_tmp", store)
+    assert ok.is_absolute()
+    for bad in (store, store / "lob_snapshots",
+                store / "top_of_book" / "market=futures",
+                tmp_path):  # tmp_path is parent of store -> forbidden too
+        with pytest.raises(ValueError):
+            bdl.check_tmp(bad, store)
