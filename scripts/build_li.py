@@ -78,7 +78,7 @@ def main() -> int:
     ap.add_argument("--spec", default=None,
                     help="instrument spec JSON/TOML for per-symbol ticks "
                          "(default QR_SPEC or <root>/instrument_spec.json)")
-    ap.add_argument("--snapshot-ms", type=int, default=60_000,
+    ap.add_argument("--snapshot-ms", type=int, default=3600000,
                     help="LOB snapshot cadence for the unused snapshot output "
                          "(kept coarse -- only li_packets is consumed)")
     ap.add_argument("--levels-lob", type=int, default=1,
