@@ -43,6 +43,8 @@ class MMConfig:
         env = _env("QR_MM_SYMBOLS")
         if env is not None:
             self.symbols = _env_list("QR_MM_SYMBOLS")
+        if _env("QR_MM_MARKET"):
+            self.market = _env("QR_MM_MARKET")
         if _env("QR_START"):
             self.start = _env("QR_START")
         if _env("QR_END"):
