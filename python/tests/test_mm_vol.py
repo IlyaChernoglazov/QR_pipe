@@ -1,9 +1,6 @@
 """Synthetic tests for mm.vol (session mask, targets, entropy, models)."""
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import polars as pl
@@ -64,7 +61,7 @@ def _tr(n_trades=300, n2=100, seed=1, pkt_every=1):
 
 def test_feature_rows_rv_and_decision_grid():
     tr = _tr(300, 100, pkt_every=1)
-    d = vol.feature_rows(tr, None, n=50)
+    d = vol.feature_rows(tr, n=50)
     # decision rows = last trade of each packet = every trade here
     assert d.height == 300
     r = tr["r"].to_numpy()
@@ -78,14 +75,14 @@ def test_feature_rows_rv_and_decision_grid():
 
 def test_feature_rows_packet_last_trade_only():
     tr = _tr(120, 0, pkt_every=3)
-    d = vol.feature_rows(tr, None, n=50)
+    d = vol.feature_rows(tr, n=50)
     # one decision per packet: dec indices are 2,5,8,...
     assert (d["i"] % 3 == 2).all()
 
 
 def test_feature_rows_segment_crossing_dropped():
     tr = _tr(60, 60, pkt_every=1)
-    d = vol.feature_rows(tr, None, n=50)
+    d = vol.feature_rows(tr, n=50)
     # windows entirely in seg 0: i in [0, 9]; in seg 1: i in [60, 69]
     assert set(d["i"].to_list()) <= set(range(0, 10)) | set(range(60, 70))
 
@@ -170,75 +167,90 @@ def test_egarch_recovers_params():
     assert fit["omega"] == pytest.approx(true[0], abs=0.05)
 
 
-# ------------------------------------------------------------- Li features
+# ------------------------------------------------------------- EGARCH-X
 
-def _li(d_max: int, ke, fb, fa, ts=None, seg=None, vb=None, va=None):
-    n = len(ke)
-    if vb is None:
-        vb = fb
-    if va is None:
-        va = fa
-    pad = lambda v: [np.pad(np.asarray(x, float), (0, d_max - len(x))).tolist()
-                     for x in v]
-    return pl.DataFrame({
-        "ts": np.array(ts if ts is not None else np.arange(n) * NS, np.int64),
-        "seg": np.array(seg if seg is not None else np.zeros(n), np.int64),
-        "mid_ticks": np.full(n, 100.0), "dmid_ticks": np.zeros(n),
-        "cov": np.full(n, d_max, np.int64),
-        "ke": pad(ke), "fb": pad(fb), "fa": pad(fa), "vb": pad(vb), "va": pad(va),
-    })
-
-
-def test_li_packet_T_and_dS_hand_values():
-    # d_max=2, delta=1, g=2: T = ke1 + 2*(fb1+fa1)
-    li = _li(2, ke=[[3, 0], [1, 0], [4, 0]],
-             fb=[[1, 0], [2, 0], [0, 0]], fa=[[1, 0], [0, 0], [1, 0]])
-    T = vol.packet_T(li, 1, 2.0)
-    assert np.allclose(T, [3 + 2 * 2, 1 + 2 * 2, 4 + 2 * 1])
-    dS = vol.packet_dS(li, 1, 2.0)
-    assert np.isnan(dS[0])
-    assert np.isclose(dS[1], (5 - 7) / 5)
-    assert np.isclose(dS[2], (6 - 5) / 6)
+def _egarchx_sim(params, theta, exog, seed=0):
+    """Simulate EGARCH-X: x_t = exog[t-1] is the time-t conditioning term
+    (caller-lagged, known before r_t); exog[t] may depend on r history
+    <= t-1 only in this construction."""
+    w, b, a, g = params
+    rng = np.random.default_rng(seed)
+    e_abs = np.sqrt(2 / np.pi)
+    n = len(exog)
+    lh = w / (1 - b)
+    r = np.empty(n)
+    x = np.full(n, np.nan)
+    x[1:] = exog[:-1]                       # x[t] = exog[t-1]
+    for t in range(n):
+        h = np.exp(lh)
+        z = rng.standard_normal()
+        r[t] = np.sqrt(h) * z
+        xt = x[t + 1] if t + 1 < n and np.isfinite(x[t + 1]) else 0.0
+        lh = w + b * lh + a * (abs(z) - e_abs) + g * z + theta * xt
+    return r, x
 
 
-def test_li_dS_resets_and_skips_zero_T():
-    li = _li(1, ke=[[0], [0], [5], [1]],
-             fb=[[0], [0], [0], [0]], fa=[[0], [0], [0], [0]],
-             seg=[0, 0, 1, 1])
-    dS = vol.packet_dS(li, 1, 1.0)
-    # T = [0,0,5,1]: first packet NaN, T=0 -> NaN, seg break -> NaN
-    assert np.isnan(dS[0]) and np.isnan(dS[1]) and np.isnan(dS[2])
-    assert np.isclose(dS[3], (1 - 5) / 1)
+def test_egarchx_recovers_theta():
+    rng = np.random.default_rng(11)
+    n = 30000
+    exog = np.empty(n)                      # AR(1) exog, sd ~ 1
+    exog[0] = 0.0
+    eps = rng.standard_normal(n) * 0.4
+    for t in range(1, n):
+        exog[t] = 0.95 * exog[t - 1] + eps[t]
+    exog = (exog - exog.mean()) / exog.std()
+    true = (-0.05, 0.95, 0.10, -0.05)
+    theta = 0.35
+    r, x = _egarchx_sim(true, theta, exog, seed=7)
+    fit = vol.egarch_fit([r], x_by_day=[x], n_starts=8, seed=1)
+    assert fit["theta"] == pytest.approx(theta, abs=0.08)
+    assert fit["beta"] == pytest.approx(true[1], abs=0.05)
+    assert fit["alpha"] == pytest.approx(true[2], abs=0.06)
+    # plain EGARCH on the same returns: x must matter
+    fit0 = vol.egarch_fit([r], n_starts=8, seed=1)
+    assert abs(fit["theta"]) > 0.1 and fit["theta"] > 0
+    assert fit0.get("theta") is None
 
 
-def test_fit_delta_volume_rule():
-    # marks: mid differences alternate +0.1/-0.1 deterministically
-    n = 60
-    mid = 100 + np.arange(n) * 0.1 * np.tile([1.0, -1.0], n // 2)
-    marks = pl.DataFrame({
-        "ts": np.arange(n, dtype=np.int64) * NS,
-        "seg": np.zeros(n, np.int64),
-        "mid": mid, "r1": np.full(n, 0.1)})
-    # AQV(d=1) moves opposite to mid (corr < 0 -> delta=1 wins)
-    vb = [0.0 if i % 2 == 0 else 1.0 for i in range(n)]
-    li = _li(3, ke=[[0]] * n, fb=[[0]] * n, fa=[[0]] * n,
-             vb=[[v, 0, 0] for v in vb], va=[[0.0, 0.0, 0.0]] * n,
-             ts=np.arange(n, dtype=np.int64) * NS)
-    d, capped = vol.fit_delta([marks], [li], 3)
-    assert d == 1 and not capped
-    # volumes positively correlated with dm at every depth -> d_max + flag
-    li2 = _li(2, ke=[[0]] * n, fb=[[0]] * n, fa=[[0]] * n,
-              vb=[[1.0 - v, 0.0] for v in vb], va=[[0.0, 0.0]] * n,
-              ts=np.arange(n, dtype=np.int64) * NS)
-    d2, cap2 = vol.fit_delta([marks], [li2], 2)
-    assert d2 == 2 and cap2
+def test_egarchx_forecast_uses_only_past_x():
+    # h at row t must not depend on exog values after the decision point
+    p = {"omega": -0.1, "beta": 0.9, "alpha": 0.15, "gamma": -0.05,
+         "theta": 0.4}
+    rng = np.random.default_rng(5)
+    r = rng.normal(0, 3, 200)
+    x = rng.normal(0, 1, 200)
+    h1 = vol.egarch_forecast(p, [r], x_by_day=[x])[0]
+    x2 = x.copy(); x2[150:] = 50.0          # corrupt the future
+    h2 = vol.egarch_forecast(p, [r], x_by_day=[x2])[0]
+    # h[t] uses x[t]: rows < 150 unchanged, rows >= 150 change
+    assert np.allclose(h1[:150], h2[:150])
+    assert not np.allclose(h1[160:], h2[160:])
+    # n-trade forecast at row i uses x[i+1] only, not x[i+2:]
+    fc1 = vol.egarch_forecast_n(p, [r], x_by_day=[x], n=10)[0]
+    x3 = x.copy(); x3[52:] = -50.0          # corrupt after row 51
+    fc2 = vol.egarch_forecast_n(p, [r], x_by_day=[x3], n=10)[0]
+    assert np.allclose(fc1[:50], fc2[:50])  # row i<50: x[i+1]<=x[50] intact
+    assert fc1[60] != fc2[60]
 
 
-def test_fit_g_hand_value():
-    # two packets per 60s window, fdiff moves by 2, KE sums 10 -> ratio 5
-    li = _li(1, ke=[[4], [6]], fb=[[10], [11]], fa=[[1], [0]],
-             ts=[0, 30 * NS])
-    assert vol.fit_g([li], 1) == pytest.approx(10 / 2)
+def test_egarchx_nan_x_is_plain_egarch():
+    p = {"omega": -0.1, "beta": 0.9, "alpha": 0.15, "gamma": -0.05,
+         "theta": 0.8}
+    r = np.random.default_rng(6).normal(0, 3, 300)
+    x = np.full(300, np.nan)
+    h_x = vol.egarch_forecast(p, [r], x_by_day=[x])[0]
+    h_0 = vol.egarch_forecast(p, [r])[0]
+    assert np.allclose(h_x, h_0)
+
+
+def test_egarch_theta_se_finite():
+    rng = np.random.default_rng(12)
+    n = 8000
+    exog = rng.standard_normal(n)
+    r, x = _egarchx_sim((-0.05, 0.9, 0.1, -0.05), 0.3, exog, seed=3)
+    fit = vol.egarch_fit([r], x_by_day=[x], n_starts=4, seed=0)
+    se = vol.egarch_theta_se(fit, [r], [x])
+    assert np.isfinite(se) and se > 0 and se < 0.5
 
 
 # ------------------------------------------------------- causality (marks)
@@ -294,23 +306,34 @@ def test_fit_models_shapes_and_train_only():
         rng = np.random.default_rng(seed)
         r = rng.normal(0, h_base, k)
         H = np.clip(0.5 + 0.3 * np.sign(r) + rng.normal(0, 0.05, k), 0, 1)
-        S = rng.normal(0, 1, k) + 0.5 * r ** 2
         rows = pl.DataFrame({
             "t": np.arange(k, dtype=np.int64), "i": np.arange(k, dtype=np.int64),
-            "rv": r ** 2 + 0.01, "r_h": r, "H": H, "dS": S})
-        return {"rows": rows, "r": r, "i": np.arange(k, dtype=np.int64)}
+            "rv": r ** 2 + 0.01, "r_h": r, "H": H})
+        return {"rows": rows, "r": r, "i": np.arange(k, dtype=np.int64),
+                "H": H, "flat": np.clip(rng.normal(0.3, 0.05, k), 0, 1),
+                "int": np.clip(rng.normal(2.0, 0.3, k), 0.01, None)}
     train = [day(400, i) for i in range(4)]
     test = [day(120, 99)]
     preds, params = vol.fit_models(train, test, n=50, n_starts=3, seed=0)
-    assert set(preds["model"]) == {"NULL", "EWMA", "EGARCH", "SINGHA_Q",
-                                   "SINGHA_FLAG", "LI_OLS", "LI_Q"}
+    assert set(preds["model"]) == {"NULL", "EWMA", "EGARCH", "EGARCH_H",
+                                   "EGARCH_HRES", "SINGHA_Q", "SINGHA_FLAG"}
     h = preds[preds.model == "EWMA"]["h"].to_numpy()
     assert np.isfinite(h[:-1]).all() and (h[:-1] > 0).all()
-    for k in ("lambda", "egarch", "c_ewma", "c_eg", "Hq", "ols_a"):
+    for k in ("lambda", "egarch", "egarch_h", "egarch_hres", "c_ewma",
+              "c_eg", "c_egH", "c_egHRES", "theta_se", "x_H", "x_HRES",
+              "ortho", "Hq"):
         assert k in params
+    assert "theta" in params["egarch_h"] and "theta" in params["egarch_hres"]
+    assert "theta" not in params["egarch"]
+    assert set(params["theta_se"]) == {"H", "HRES"}
+    assert set(params["ortho"]) == {"const", "b_flat", "b_int"}
     hq = preds[preds.model == "SINGHA_Q"]["h"].to_numpy()
     assert np.isfinite(hq).all()
     assert len(np.unique(hq)) <= 6
+    # EGARCH-X forecasts are finite/positive on test rows
+    for mdl in ("EGARCH_H", "EGARCH_HRES"):
+        hx = preds[preds.model == mdl]["h"].to_numpy()
+        assert np.isfinite(hx).all() and (hx > 0).all()
 
 
 def test_egarch_fc_n_matches_manual():
@@ -375,50 +398,13 @@ def test_trades_frame_toy():
     assert tr["ts"].to_list() == [NS, NS]
 
 
-def test_li_packets_path(tmp_path, monkeypatch):
-    from qr_pipe.mm.config import MMConfig
-    store = tmp_path / "store"
-    monkeypatch.setenv("QR_STORE", str(store))
-    cfg = MMConfig(root=tmp_path)
-    p = vol.li_packets_path(cfg, "2025-01-13")
-    assert p == (store / "li_packets" / f"levels={vol.LI_LEVELS}"
-                 / "market=futures" / "date=2025-01-13" / "part-0.parquet")
-    p50 = vol.li_packets_path(cfg, "2025-01-13", levels=50)
-    assert "levels=50" in str(p50)
-
-
-def test_li_ingredients_missing_li_packets_errors(tmp_path, monkeypatch):
-    from qr_pipe.mm.config import MMConfig
-    store = tmp_path / "store"
-    monkeypatch.setenv("QR_STORE", str(store))
-    cfg = MMConfig(root=tmp_path)
-    fr = {"ts": np.array([0, NS], np.int64), "seg": np.zeros(2, np.int64),
-          "bid": np.array([100.0, 100.0]), "ask": np.array([101.0, 101.0]),
-          "mid": np.array([100.5, 100.5]),
-          "tape": None, "keep_ev": np.zeros(0, bool), "ev_pkt": np.zeros(2),
-          "cum_trades": np.zeros(2, np.int64),
-          "cum_trvol": np.zeros(2, np.int64)}
-    with pytest.raises(FileNotFoundError, match="build_li"):
-        vol.li_ingredients(fr, cfg, "2025-01-13", "SiH5")
-
-
-# ------------------------------------------------------- build_li helpers
-
-def test_build_li_helpers(tmp_path):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-    try:
-        import build_li as bli
-    finally:
-        sys.path.pop(0)
-    store = tmp_path / "store"
-    out = bli.out_path(store, "2025-01-13", 100)
-    assert out == (store / "li_packets" / "levels=100" / "market=futures"
-                   / "date=2025-01-13" / "part-0.parquet")
-    # tmp inside store/research is fine
-    ok = bli.check_tmp(store / "research" / "li_tmp", store)
-    assert ok.is_absolute()
-    for bad in (store, store / "lob_snapshots",
-                store / "top_of_book" / "market=futures",
-                tmp_path):  # tmp_path is parent of store -> forbidden too
-        with pytest.raises(ValueError):
-            bli.check_tmp(bad, store)
+def test_trade_intensity_rate_and_reset():
+    # seg 0: 10 trades 1s apart -> ~1 trade/s; seg 1: 10 trades 0.5s -> ~2/s
+    n1, n2 = 10, 10
+    ts = np.r_[np.arange(n1) * NS, 3600 * NS + np.arange(n2) * (NS // 2)]
+    seg = np.r_[np.zeros(n1, np.int64), np.ones(n2, np.int64)]
+    ti = vol.trade_intensity(ts, seg, w=120)
+    assert np.isnan(ti[0])                     # first trade of segment
+    assert ti[n1 - 1] == pytest.approx(1.0)
+    assert np.isnan(ti[n1])                    # reset at segment boundary
+    assert ti[-1] == pytest.approx(2.0, rel=0.01)
