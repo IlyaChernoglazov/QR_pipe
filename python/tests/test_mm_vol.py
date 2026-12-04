@@ -301,37 +301,117 @@ def test_flat_share_bounds_and_reset():
     assert fs[130] == pytest.approx(1.0)
 
 
+# ---------------------------------------------------- non-flat entropy
+
+def _r_of_mid(mid):
+    return np.r_[np.nan, np.diff(mid)]
+
+
+def test_trade_entropy_nz_constant_vs_alternating():
+    n = 400
+    ts = np.arange(n, dtype=np.int64) * 2 * NS
+    seg = np.zeros(n, np.int64)
+    # constant sign, constant volume -> a single state -> Hnz ~ 0
+    mid = 100 + np.arange(n) * 0.01
+    H1 = vol.trade_entropy_nz(mid, np.ones(n), ts, seg, _r_of_mid(mid))
+    tail1 = H1[np.isfinite(H1)]
+    assert len(tail1) and np.nanmax(tail1) < 0.05
+    # alternating direction + random volumes -> diverse transitions
+    rng = np.random.default_rng(0)
+    sgn = np.where(np.arange(n) % 2 == 0, 1.0, -1.0)
+    mid = 100 + np.cumsum(sgn * 0.01)
+    v = rng.integers(1, 20, n).astype(float)
+    H2 = vol.trade_entropy_nz(mid, v, ts, seg, _r_of_mid(mid))
+    assert np.nanmean(H2[np.isfinite(H2)]) > 0.2
+
+
+def test_trade_entropy_nz_flats_ffill_and_window():
+    rng = np.random.default_rng(1)
+    n = 350
+    ts = np.arange(n, dtype=np.int64) * 2 * NS
+    seg = np.r_[np.zeros(200, np.int64), np.ones(150, np.int64)]
+    d = rng.standard_normal(n) * 0.01
+    d[120:140] = 0.0          # flat run inside seg 0 (past warm-up)
+    d[220:240] = 0.0          # flat run inside seg 1
+    mid = 100 + np.cumsum(d)
+    r = _r_of_mid(mid)
+    H = vol.trade_entropy_nz(mid, np.ones(n), ts, seg, r)
+    # flat rows are forward-filled: all equal the last non-flat value
+    assert np.isfinite(H[119])
+    assert np.allclose(H[120:140], H[119])
+    # first non-flat trade of seg 1 resets -> NaN warm-up again
+    nz1 = np.flatnonzero((seg == 1) & np.isfinite(r) & (r != 0))
+    assert np.isnan(H[nz1[0]])
+    # flat trades don't consume the window: Hnz at non-flat trades equals
+    # the entropy computed on the de-flated series alone
+    keep = ~(np.isfinite(r) & (r == 0))
+    H2 = vol.trade_entropy_nz(mid[keep], np.ones(int(keep.sum())),
+                              ts[keep], seg[keep], r[keep])
+    nzpos = np.flatnonzero(np.isfinite(r) & (r != 0))
+    comp = np.searchsorted(np.flatnonzero(keep), nzpos)
+    m = np.isfinite(H[nzpos])
+    assert np.allclose(H[nzpos][m], H2[comp][m])
+
+
+def test_trade_entropy_nz_causal_prefix():
+    rng = np.random.default_rng(2)
+    n = 300
+    ts = np.arange(n, dtype=np.int64) * 2 * NS
+    seg = np.zeros(n, np.int64)
+    d = rng.standard_normal(n) * 0.01
+    d[100:110] = 0.0
+    mid = 100 + np.cumsum(d)
+    r = _r_of_mid(mid)
+    v = rng.integers(1, 9, n).astype(float)
+    H = vol.trade_entropy_nz(mid, v, ts, seg, r)
+    cut = 200
+    H2 = vol.trade_entropy_nz(mid[:cut], v[:cut], ts[:cut], seg[:cut],
+                              r[:cut])
+    m = np.isfinite(H2)
+    assert np.allclose(H[:cut][m], H2[m])
+    assert np.isnan(H[0])
+
+
 def test_fit_models_shapes_and_train_only():
     def day(k, seed, h_base=1.0):
         rng = np.random.default_rng(seed)
         r = rng.normal(0, h_base, k)
         H = np.clip(0.5 + 0.3 * np.sign(r) + rng.normal(0, 0.05, k), 0, 1)
+        Hnz = np.clip(0.6 + 0.2 * np.sign(r) + rng.normal(0, 0.05, k), 0, 1)
         rows = pl.DataFrame({
             "t": np.arange(k, dtype=np.int64), "i": np.arange(k, dtype=np.int64),
-            "rv": r ** 2 + 0.01, "r_h": r, "H": H})
+            "rv": r ** 2 + 0.01, "r_h": r, "H": H, "Hnz": Hnz})
         return {"rows": rows, "r": r, "i": np.arange(k, dtype=np.int64),
-                "H": H, "flat": np.clip(rng.normal(0.3, 0.05, k), 0, 1),
+                "H": H, "Hnz": Hnz,
+                "flat": np.clip(rng.normal(0.3, 0.05, k), 0, 1),
                 "int": np.clip(rng.normal(2.0, 0.3, k), 0.01, None)}
     train = [day(400, i) for i in range(4)]
     test = [day(120, 99)]
     preds, params = vol.fit_models(train, test, n=50, n_starts=3, seed=0)
     assert set(preds["model"]) == {"NULL", "EWMA", "EGARCH", "EGARCH_H",
-                                   "EGARCH_HRES", "SINGHA_Q", "SINGHA_FLAG"}
+                                   "EGARCH_HRES", "EGARCH_HNZ", "EGARCH_H2",
+                                   "SINGHA_Q", "SINGHA_FLAG"}
     h = preds[preds.model == "EWMA"]["h"].to_numpy()
     assert np.isfinite(h[:-1]).all() and (h[:-1] > 0).all()
-    for k in ("lambda", "egarch", "egarch_h", "egarch_hres", "c_ewma",
-              "c_eg", "c_egH", "c_egHRES", "theta_se", "x_H", "x_HRES",
+    for k in ("lambda", "egarch", "egarch_h", "egarch_hres", "egarch_hnz",
+              "egarch_h2", "c_ewma", "c_eg", "c_egH", "c_egHRES", "c_egHNZ",
+              "c_egH2", "theta_se", "x_H", "x_HRES", "x_HNZ",
               "ortho", "Hq"):
         assert k in params
     assert "theta" in params["egarch_h"] and "theta" in params["egarch_hres"]
     assert "theta" not in params["egarch"]
-    assert set(params["theta_se"]) == {"H", "HRES"}
+    assert set(params["theta_se"]) == {"H", "HRES", "HNZ", "H2"}
     assert set(params["ortho"]) == {"const", "b_flat", "b_int"}
+    # new channels: scalar theta for HNZ, [theta_H, theta_HNZ] for H2
+    assert np.isfinite(params["egarch_hnz"]["theta"])
+    assert len(params["egarch_h2"]["theta"]) == 2
+    assert len(params["theta_se"]["H2"]) == 2
+    assert params["x_HNZ"]["std"] > 0
     hq = preds[preds.model == "SINGHA_Q"]["h"].to_numpy()
     assert np.isfinite(hq).all()
     assert len(np.unique(hq)) <= 6
     # EGARCH-X forecasts are finite/positive on test rows
-    for mdl in ("EGARCH_H", "EGARCH_HRES"):
+    for mdl in ("EGARCH_H", "EGARCH_HRES", "EGARCH_HNZ", "EGARCH_H2"):
         hx = preds[preds.model == mdl]["h"].to_numpy()
         assert np.isfinite(hx).all() and (hx > 0).all()
 
