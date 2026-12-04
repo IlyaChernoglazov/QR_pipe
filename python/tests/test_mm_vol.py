@@ -45,53 +45,50 @@ def test_session_mask_first_day_no_prev():
 
 # ------------------------------------------------------------------ targets
 
-def _marks(seg_ts: list[tuple[int, list[int]]]) -> pl.DataFrame:
-    """marks frame: (segment_id, list of mark ts in seconds)."""
-    ts, sg = [], []
-    for s, tts in seg_ts:
-        for t in tts:
-            ts.append(t * NS); sg.append(s)
-    ts = np.array(ts, np.int64); sg = np.array(sg, np.int64)
-    mid = 100.0 * np.exp(np.cumsum(np.random.default_rng(0).normal(0, 1e-4, len(ts))))
-    mid[~np.isfinite(mid)] = 101.0
-    r1 = np.where(np.diff(sg, prepend=sg[0] - 1) == 0,
-                  np.r_[np.nan, 1e4 * np.diff(np.log(mid))], np.nan)
-    return pl.DataFrame({"ts": ts, "seg": sg, "hour_msk": np.zeros(len(ts), np.int64),
-                         "mid": mid, "r1": r1})
+def _tr(n_trades=300, n2=100, seed=1, pkt_every=1):
+    """Trade frame with pkt_every trades per packet, one gap split."""
+    rng = np.random.default_rng(seed)
+    k = n_trades + n2
+    seg = np.r_[np.zeros(n_trades, np.int64), np.ones(n2, np.int64)]
+    ts = np.arange(k, dtype=np.int64) * NS
+    ts[n_trades:] += 3600 * NS
+    pkt = np.arange(k, dtype=np.int64) // pkt_every + seg * 10 ** 6
+    mid = 100 + np.cumsum(rng.standard_normal(k) * 0.01)
+    r = np.full(k, np.nan)
+    ok = np.diff(seg, prepend=-1) == 0
+    r[1:][ok[1:]] = 1e4 * np.diff(np.log(mid))[ok[1:]]
+    return pl.DataFrame({"ts": ts, "seg": seg, "pkt": pkt, "mid": mid,
+                         "r": r, "vol": np.ones(k),
+                         "side": np.ones(k, np.int8)})
 
 
-def test_decision_rows_rv_and_seg_drop():
-    rng = np.random.default_rng(1)
-    marks = _marks([(0, list(range(0, 61)))])  # one segment, marks at 0..60s
-    r1 = rng.normal(0, 0.5, 61)
-    r1[0] = np.nan
-    marks = marks.with_columns(pl.Series("r1", r1))
-    d = vol.decision_rows(marks, 10)
-    # t in {10,..,60}: RV = sum r1^2 over (t-10, t]
-    assert len(d) == 6
-    i1 = 11
-    assert np.isclose(d["rv"][0], np.nansum(r1[1:i1] ** 2))
-    # r_h matches log mid over the bar
-    assert np.isclose(d["r_h"][0], 1e4 * np.log(marks["mid"][10] / marks["mid"][0]))
+def test_feature_rows_rv_and_decision_grid():
+    tr = _tr(300, 100, pkt_every=1)
+    d = vol.feature_rows(tr, None, n=50)
+    # decision rows = last trade of each packet = every trade here
+    assert d.height == 300
+    r = tr["r"].to_numpy()
+    i0 = int(d["i"][0])
+    assert np.isclose(d["rv"][0], np.nansum(r[i0 + 1:i0 + 51] ** 2))
+    assert np.isclose(d["r_h"][0], np.nansum(r[i0 + 1:i0 + 51]))
+    assert np.isclose(d["dur_s"][0], (tr["ts"][i0 + 50] - tr["ts"][i0]) / NS)
+    # rows near segment ends are dropped (window would cross the gap)
+    assert ((d["i"] < 300) == (d["i"] + 50 < 300)).all()
 
 
-def test_decision_rows_cross_segment_excluded():
-    marks = _marks([(0, list(range(0, 11))), (1, list(range(100, 111)))])
-    d = vol.decision_rows(marks, 10)
-    # t is the decision time (window start): one window (0,10] per segment
-    assert (d["t"].to_numpy() == np.array([0, 100]) * NS).all()
+def test_feature_rows_packet_last_trade_only():
+    tr = _tr(120, 0, pkt_every=3)
+    d = vol.feature_rows(tr, None, n=50)
+    # one decision per packet: dec indices are 2,5,8,...
+    assert (d["i"] % 3 == 2).all()
 
 
-def test_decision_rows_nan_dropped():
-    marks = _marks([(0, list(range(0, 31)))])
-    r1 = marks["r1"].to_numpy().copy(); r1[15] = np.nan
-    marks = marks.with_columns(pl.Series("r1", r1))
-    d = vol.decision_rows(marks, 10)
-    # the bar covering mark 15 (window (10,20]) is dropped; (0,10],(20,30] remain
-    assert (d["t"].to_numpy() == np.array([0, 20]) * NS).all()
+def test_feature_rows_segment_crossing_dropped():
+    tr = _tr(60, 60, pkt_every=1)
+    d = vol.feature_rows(tr, None, n=50)
+    # windows entirely in seg 0: i in [0, 9]; in seg 1: i in [60, 69]
+    assert set(d["i"].to_list()) <= set(range(0, 10)) | set(range(60, 70))
 
-
-# --------------------------------------------------------------- QLIKE/DM
 
 def test_qlike_star_min_at_mean_and_finite_at_zero():
     rng = np.random.default_rng(0)
@@ -257,179 +254,140 @@ def test_asof_in_seg_never_crosses():
     assert np.isclose(out[1], 30.0)  # last value of seg 1, not 20 of seg 0
 
 
-def test_entropy_causal_and_segment_reset():
-    # 1s marks, two segments; H on a prefix must equal H on the full grid
-    n = 300
-    rng = np.random.default_rng(5)
-    seg = np.r_[np.zeros(n // 2, np.int64), np.ones(n // 2, np.int64)]
-    ts = np.arange(n, dtype=np.int64) * NS
-    ts[n // 2:] += 3600 * NS  # gap between segments
-    mid = 100 + np.cumsum(rng.standard_normal(n) * 0.01)
-    vs = rng.integers(0, 10, n).astype(float)
-    cut = n // 2 - 10
-    H = vol.mark_entropy(ts, seg, mid, vs)
-    H_pre = vol.mark_entropy(ts[:cut], seg[:cut], mid[:cut], vs[:cut])
-    m = np.isfinite(H_pre)
-    assert np.allclose(H[:cut][m], H_pre[m])
-    # first marks of seg 1 are NaN again (warm-up restarts after the break)
-    assert np.isnan(H[n // 2])
-
-
-def test_entropy_deterministic_low_vs_random_high():
-    n = 2000
-    ts = np.arange(n, dtype=np.int64) * NS
+def test_trade_entropy_causal_and_reset():
+    rng = np.random.default_rng(3)
+    n = 400
+    ts = np.arange(n, dtype=np.int64) * 2 * NS
     seg = np.zeros(n, np.int64)
-    vs = np.tile(np.array([1., 2., 3., 4., 5.]), n // 5)
-    # alternating up/down mid -> nearly deterministic transitions
-    mid_det = 100 + np.arange(n) * 0.01 * np.tile([1., -1.], n // 2)
-    H_det = vol.mark_entropy(ts, seg, mid_det, vs)
-    rng = np.random.default_rng(0)
-    mid_rnd = 100 + np.cumsum(rng.standard_normal(n) * 0.05)
-    H_rnd = vol.mark_entropy(ts, seg, mid_rnd, rng.integers(1, 100, n).astype(float))
-    assert np.nanmedian(H_det[500:]) < np.nanmedian(H_rnd[500:]) - 0.1
+    mid = 100 + np.cumsum(rng.standard_normal(n) * 0.01)
+    v = rng.integers(1, 9, n).astype(float)
+    H = vol.trade_entropy(mid, v, ts, seg)
+    cut = 200
+    H2 = vol.trade_entropy(mid[:cut], v[:cut], ts[:cut], seg[:cut])
+    m = np.isfinite(H2)
+    assert np.allclose(H[:cut][m], H2[m])
+    assert np.isnan(H[0])
 
 
-def test_feature_rows_columns_and_causality():
-    marks = _marks([(0, list(range(0, 61)))])
-    marks = marks.with_columns(
-        pl.Series("H120", np.linspace(0.2, 0.9, 61)),
-        pl.Series("Htc120", np.linspace(0.3, 0.8, 61)),
-        pl.Series("tc_age_s", np.zeros(61)),
-        pl.Series("tc_flat", np.zeros(61)),
-        pl.Series("vol_s", np.ones(61)),
-        pl.Series("lv_10", np.ones(61)),
-        pl.Series("n_ev_10", np.ones(61, dtype=np.int64)),
-        pl.Series("hour_msk", np.full(61, 12, dtype=np.int64)))
-    d = vol.feature_rows(marks, None, 10)
-    assert {"t", "rv", "r_h", "mid_t", "ret_trail", "hour_msk",
-            "H120", "Htc120", "lv_10", "n_ev_10", "dS10"} <= set(d.columns)
-    # features at t come from the mark AT t (window start)
-    i0 = int(np.searchsorted(marks["ts"].to_numpy(), d["t"][0], "right") - 1)
-    assert d["H120"][0] == marks["H120"][i0]
-    # ret_trail is the return over (t-H, t]; first row has no mark at t-H
-    mid = marks["mid"].to_numpy()
-    assert np.isnan(d["ret_trail"][0])
-    i1 = int(np.searchsorted(marks["ts"].to_numpy(), d["t"][1], "right") - 1)
-    assert np.isclose(d["ret_trail"][1], 1e4 * np.log(mid[i1] / mid[i1 - 10]))
-    assert np.isnan(d["dS10"][0])  # no li inputs
+def test_trade_entropy_resets_at_segment():
+    rng = np.random.default_rng(4)
+    n = 300
+    ts = np.arange(n, dtype=np.int64) * 2 * NS
+    seg = np.r_[np.zeros(150, np.int64), np.ones(150, np.int64)]
+    mid = 100 + np.cumsum(rng.standard_normal(n) * 0.01)
+    v = rng.integers(1, 9, n).astype(float)
+    H = vol.trade_entropy(mid, v, ts, seg)
+    first_seg1 = int(np.searchsorted(seg, 1))
+    assert np.isnan(H[first_seg1])
 
 
-def _rows(day, n, seed, h_base=1.0):
-    rng = np.random.default_rng(seed)
-    t = np.arange(n, dtype=np.int64) * 10 * NS
-    r = rng.normal(0, h_base, n)
-    H = np.clip(0.5 + 0.3 * np.sign(r) + rng.normal(0, 0.05, n), 0, 1)
-    S = rng.normal(0, 1, n) + 0.5 * r ** 2
-    return pl.DataFrame({
-        "t": t, "seg": np.zeros(n, np.int64), "rv": r ** 2 + 0.01, "r_h": r,
-        "date": [day] * n, "H120": H, "Htc120": np.clip(H + 0.05, 0, 1),
-        "dS10": S, "hour_msk": np.full(n, 12)})
+def test_flat_share_bounds_and_reset():
+    r = np.r_[np.zeros(60), np.ones(60), np.zeros(60)]
+    seg = np.r_[np.zeros(120, np.int64), np.ones(60, np.int64)]
+    fs = vol.flat_share(r, seg, w=120)
+    assert fs[119] == pytest.approx(0.5)
+    assert fs[130] == pytest.approx(1.0)
 
 
 def test_fit_models_shapes_and_train_only():
-    train = [_rows(f"d{i}", 300, i) for i in range(4)]
-    test = [_rows("t0", 100, 99)]
-    preds, params = vol.fit_models(train, test, n_starts=3, seed=0)
-    models = set(preds["model"])
-    assert models == {"NULL", "EWMA", "EGARCH", "SINGHA1S_Q",
-                      "SINGHA1S_FLAG", "SINGHATC_Q", "SINGHATC_FLAG",
-                      "LI_OLS", "LI_Q"}
-    assert len(preds[preds.model == "NULL"]) == 100
+    def day(k, seed, h_base=1.0):
+        rng = np.random.default_rng(seed)
+        r = rng.normal(0, h_base, k)
+        H = np.clip(0.5 + 0.3 * np.sign(r) + rng.normal(0, 0.05, k), 0, 1)
+        S = rng.normal(0, 1, k) + 0.5 * r ** 2
+        rows = pl.DataFrame({
+            "t": np.arange(k, dtype=np.int64), "i": np.arange(k, dtype=np.int64),
+            "rv": r ** 2 + 0.01, "r_h": r, "H": H, "dS": S})
+        return {"rows": rows, "r": r, "i": np.arange(k, dtype=np.int64)}
+    train = [day(400, i) for i in range(4)]
+    test = [day(120, 99)]
+    preds, params = vol.fit_models(train, test, n=50, n_starts=3, seed=0)
+    assert set(preds["model"]) == {"NULL", "EWMA", "EGARCH", "SINGHA_Q",
+                                   "SINGHA_FLAG", "LI_OLS", "LI_Q"}
     h = preds[preds.model == "EWMA"]["h"].to_numpy()
-    assert np.isfinite(h).all() and (h > 0).all()
-    # fitted params present
-    for k in ("lambda", "egarch", "c", "Hq", "ols_a", "ols_b"):
+    assert np.isfinite(h[:-1]).all() and (h[:-1] > 0).all()
+    for k in ("lambda", "egarch", "c_ewma", "c_eg", "Hq", "ols_a"):
         assert k in params
-    # SINGHA_Q uses train bucket means: forecast for low-H rows is a
-    # constant among <=6 bucket means
-    hq = preds[preds.model == "SINGHA1S_Q"]["h"].to_numpy()
+    hq = preds[preds.model == "SINGHA_Q"]["h"].to_numpy()
     assert np.isfinite(hq).all()
     assert len(np.unique(hq)) <= 6
 
 
-def test_fit_models_nan_features_drop():
-    tr = [_rows(f"d{i}", 300, i) for i in range(3)]
-    te = _rows("t0", 50, 7)
-    te = te.with_columns(pl.when(pl.col("t") < 250 * NS)
-                         .then(np.nan).otherwise(pl.col("H120")).alias("H120"),
-                         pl.when(pl.col("t") < 250 * NS)
-                         .then(np.nan).otherwise(pl.col("dS10")).alias("dS10"))
-    preds, _ = vol.fit_models(tr, [te], n_starts=3, seed=0)
-    hq = preds[preds.model == "SINGHA1S_Q"]["h"].to_numpy()
-    assert np.isnan(hq[:25]).all() and np.isfinite(hq[25:]).all()
-    lo = preds[preds.model == "LI_OLS"]["h"].to_numpy()
-    assert np.isnan(lo[:25]).all() and np.isfinite(lo[25:]).all()
+def test_egarch_fc_n_matches_manual():
+    params = {"omega": -0.1, "beta": 0.9, "alpha": 0.1, "gamma": 0.05}
+    r = np.array([1.0, -0.5, 2.0, 0.3, -1.0])
+    fc = vol.egarch_forecast_n(params, [r], n=3)[0]
+    e = np.sqrt(2 / np.pi)
+    lh = params["omega"] / (1 - params["beta"])
+    lh = max(-50.0, min(50.0, lh))
+    for t in range(len(r)):
+        z = r[t] / np.exp(0.5 * lh)
+        lh1 = (params["omega"] + params["beta"] * lh
+               + params["alpha"] * (abs(z) - e) + params["gamma"] * z)
+        lh1 = max(-50.0, min(50.0, lh1))
+        l2 = params["omega"] + params["beta"] * lh1
+        l3 = params["omega"] + params["beta"] * l2
+        manual = np.exp(lh1) + np.exp(l2) + np.exp(l3)
+        assert fc[t] == pytest.approx(manual)
+        lh = lh1
 
 
-def test_ewma_forecast_manual():
-    r = np.array([1.0, 2.0, -1.0])
-    h = vol.ewma_forecast([r], 0.5, 4.0)[0]
-    assert h[0] == 4.0
-    assert h[1] == pytest.approx(0.5 * 4 + 0.5 * 1)
-    assert h[2] == pytest.approx(0.5 * h[1] + 0.5 * 4)
+def test_ewma_fc_n_scaling():
+    r = np.array([1.0, 2.0, -1.0, 0.5])
+    fc = vol.ewma_fc_n([r], 0.5, 4.0, n=50)[0]
+    h1 = 0.5 * 4.0 + 0.5 * 1.0
+    assert fc[0] == pytest.approx(50 * h1)
+    h2 = 0.5 * h1 + 0.5 * 4.0
+    assert fc[1] == pytest.approx(50 * h2)
 
 
-# ----------------------------------------------------------- trade_entropy
-
-def _trade_fr(seed, n_pkt=400, p_trade=0.5, gap_at=None):
-    """Fake packet frame: packets every 2s, a trade on ~p_trade of them."""
-    rng = np.random.default_rng(seed)
-    ts = np.arange(n_pkt, dtype=np.int64) * 2 * NS
-    seg = np.zeros(n_pkt, np.int64)
-    if gap_at is not None:
-        ts[gap_at:] += 600 * NS
-        seg[gap_at:] = 1
-    tr = (rng.random(n_pkt) < p_trade).astype(np.int64)
-    tr[0] = 1
-    return {
-        "ts": ts, "seg": seg,
-        "valid": np.ones(n_pkt, bool),
-        "cum_trades": np.cumsum(tr),
-        "cum_trvol": np.cumsum(rng.integers(1, 9, n_pkt) * tr),
-        "mid_px": 100 + np.cumsum(rng.standard_normal(n_pkt) * 0.01),
-    }
-
-
-def test_trade_entropy_causal_and_reset():
-    fr = _trade_fr(3)
-    tr_ts, tr_seg, H = vol.trade_entropy(fr)
-    # prefix values identical when later trades are appended
-    cut = len(tr_ts) // 2 - 5
-    cut_ts = tr_ts[cut]
-    n2 = int(np.searchsorted(fr["ts"], cut_ts, "right"))
-    fr2 = {k: v[:n2] for k, v in fr.items()}
-    t2, s2, H2 = vol.trade_entropy(fr2)
-    m = np.isfinite(H2)
-    assert np.allclose(H[np.searchsorted(tr_ts, t2)][m], H2[m])
-    # staleness: asof value at a mark uses last trade packet <= t
-    mk = np.array([tr_ts[100] + NS // 2, tr_ts[101] - 1])
-    mk_seg = np.zeros(2, np.int64)
-    hv = vol.asof_in_seg(tr_ts, tr_seg, H, mk, mk_seg)
-    assert hv[0] == H[100] and hv[1] == H[100]
+def test_trades_frame_toy():
+    """action=1 add + action=2 pairs; first leg per trade_id = aggressor."""
+    from qr_pipe.mm.tape import RawTape
+    ev = [
+        dict(action=1, side=0, order_id=11, volume=10, trade_id=-1, ts=0),
+        dict(action=1, side=1, order_id=21, volume=10, trade_id=-1, ts=0),
+        dict(action=2, side=0, order_id=11, volume=4, trade_id=100, ts=NS),
+        dict(action=2, side=1, order_id=21, volume=4, trade_id=100, ts=NS),
+        dict(action=2, side=0, order_id=11, volume=6, trade_id=101, ts=NS),
+        dict(action=2, side=1, order_id=22, volume=6, trade_id=101, ts=NS),
+        dict(action=2, side=0, order_id=12, volume=7, trade_id=102, ts=NS),
+        dict(action=2, side=1, order_id=23, volume=7, trade_id=102, ts=NS),
+    ]
+    n = len(ev)
+    tape = RawTape(
+        ts=np.array([e["ts"] for e in ev], np.int64),
+        action=np.array([e["action"] for e in ev], np.int32),
+        side=np.array([e["side"] for e in ev], np.int8),
+        order_id=np.array([e["order_id"] for e in ev], np.int64),
+        price=np.zeros(n, np.int64),
+        volume=np.array([e["volume"] for e in ev], np.int64),
+        trade_id=np.array([e["trade_id"] for e in ev], np.int64),
+        trade_price=np.full(n, -1, np.int64))
+    fr = {"ts": np.array([NS], np.int64), "seg": np.zeros(1, np.int64),
+          "trad": np.ones(1, bool), "valid": np.ones(1, bool),
+          "mid_px": np.array([100.0]),
+          "tape": tape, "keep_ev": np.ones(n, bool)}
+    tr = vol.trades_frame(fr)
+    assert tr.height == 2
+    assert tr["vol"].to_list() == [10.0, 7.0]
+    assert (tr["side"] == 0).all()
+    assert tr["ts"].to_list() == [NS, NS]
 
 
-def test_trade_entropy_resets_at_segment():
-    fr = _trade_fr(4, n_pkt=300, gap_at=150)
-    tr_ts, tr_seg, H = vol.trade_entropy(fr)
-    first_in_seg1 = int(np.searchsorted(tr_seg, 1))
-    assert np.isnan(H[first_in_seg1])
-
-
-# ------------------------------------------------------------- deep LOB
-
-def test_deep_lob_path(tmp_path, monkeypatch):
+def test_li_packets_path(tmp_path, monkeypatch):
     from qr_pipe.mm.config import MMConfig
     store = tmp_path / "store"
     monkeypatch.setenv("QR_STORE", str(store))
     cfg = MMConfig(root=tmp_path)
-    p = vol.deep_lob_path(cfg, "2025-01-13")
-    assert p == (store / "lob_deep" / f"levels={vol.LOB_LEVELS}"
+    p = vol.li_packets_path(cfg, "2025-01-13")
+    assert p == (store / "li_packets" / f"levels={vol.LI_LEVELS}"
                  / "market=futures" / "date=2025-01-13" / "part-0.parquet")
-    p50 = vol.deep_lob_path(cfg, "2025-01-13", levels=50)
+    p50 = vol.li_packets_path(cfg, "2025-01-13", levels=50)
     assert "levels=50" in str(p50)
 
 
-def test_li_ingredients_missing_deep_lob_errors(tmp_path, monkeypatch):
+def test_li_ingredients_missing_li_packets_errors(tmp_path, monkeypatch):
     from qr_pipe.mm.config import MMConfig
     store = tmp_path / "store"
     monkeypatch.setenv("QR_STORE", str(store))
@@ -440,27 +398,27 @@ def test_li_ingredients_missing_deep_lob_errors(tmp_path, monkeypatch):
           "tape": None, "keep_ev": np.zeros(0, bool), "ev_pkt": np.zeros(2),
           "cum_trades": np.zeros(2, np.int64),
           "cum_trvol": np.zeros(2, np.int64)}
-    with pytest.raises(FileNotFoundError, match="build_deep_lob"):
+    with pytest.raises(FileNotFoundError, match="build_li"):
         vol.li_ingredients(fr, cfg, "2025-01-13", "SiH5")
 
 
-# ------------------------------------------------- build_deep_lob helpers
+# ------------------------------------------------------- build_li helpers
 
-def test_build_deep_lob_helpers(tmp_path):
+def test_build_li_helpers(tmp_path):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
     try:
-        import build_deep_lob as bdl
+        import build_li as bli
     finally:
         sys.path.pop(0)
     store = tmp_path / "store"
-    out = bdl.out_path(store, "2025-01-13", 100)
-    assert out == (store / "lob_deep" / "levels=100" / "market=futures"
+    out = bli.out_path(store, "2025-01-13", 100)
+    assert out == (store / "li_packets" / "levels=100" / "market=futures"
                    / "date=2025-01-13" / "part-0.parquet")
     # tmp inside store/research is fine
-    ok = bdl.check_tmp(store / "research" / "lob_deep_tmp", store)
+    ok = bli.check_tmp(store / "research" / "li_tmp", store)
     assert ok.is_absolute()
     for bad in (store, store / "lob_snapshots",
                 store / "top_of_book" / "market=futures",
                 tmp_path):  # tmp_path is parent of store -> forbidden too
         with pytest.raises(ValueError):
-            bdl.check_tmp(bad, store)
+            bli.check_tmp(bad, store)

@@ -37,6 +37,14 @@ struct BookSettings {
     levels: usize,
     #[arg(long, default_value_t = 1000)]
     snapshot_ms: u64,
+    /// Emit per-packet Li ingredients to li_packets/ at this depth in ticks
+    /// (bare flag = 100).
+    #[arg(long, num_args = 0..=1, default_missing_value = "100")]
+    li_levels: Option<usize>,
+    /// Instrument spec (JSON/TOML) mapping symbols to tick sizes for the Li
+    /// export; default is a uniform tick of 1.0.
+    #[arg(long)]
+    spec: Option<PathBuf>,
 }
 impl BookSettings {
     fn calendar(&self) -> Result<Option<(Arc<Calendar>, Arc<InstrumentsMap>)>> {
@@ -58,6 +66,10 @@ impl BookSettings {
             "levels must be in 1..=1000"
         );
         ensure!(self.snapshot_ms > 0, "snapshot-ms must be positive");
+        ensure!(
+            self.li_levels.is_none_or(|l| (1..=1000).contains(&l)),
+            "li-levels must be in 1..=1000"
+        );
         let snapshot_ns = i64::try_from(
             self.snapshot_ms
                 .checked_mul(1_000_000)
@@ -67,7 +79,15 @@ impl BookSettings {
             levels: self.levels,
             snapshot_ns,
             reference_ts_ns: Some(qr_typea::time_ns(date, "100000001272")?),
+            li_levels: self.li_levels.unwrap_or(0),
+            li_tick: qr_core::PRICE_SCALE,
         })
+    }
+    fn spec_map(&self) -> Result<Option<Arc<qr_core::SpecMap>>> {
+        self.spec
+            .as_ref()
+            .map(|path| qr_core::SpecMap::load(path).map(Arc::new))
+            .transpose()
     }
 }
 #[derive(Subcommand)]
@@ -249,6 +269,9 @@ fn process_file(
         )?;
         if let Some((calendar, map)) = settings.calendar()? {
             writer = writer.with_calendar(calendar, map);
+        }
+        if let Some(spec) = settings.spec_map()? {
+            writer = writer.with_spec_map(spec);
         }
         Some(writer)
     } else {
@@ -522,6 +545,7 @@ fn main() -> Result<()> {
         } => {
             if input.is_dir() {
                 let calendar = settings.calendar()?;
+                let spec_map = settings.spec_map()?;
                 for day in qr_store::raw::discover(&input)? {
                     ensure!(
                         market.is_none_or(|m| m.as_str() == day.market),
@@ -547,6 +571,9 @@ fn main() -> Result<()> {
                         BookWriter::new(&out, &day.market, &day.date, settings.options(day_date)?)?;
                     if let Some((calendar, map)) = &calendar {
                         writer = writer.with_calendar(calendar.clone(), map.clone());
+                    }
+                    if let Some(spec) = &spec_map {
+                        writer = writer.with_spec_map(spec.clone());
                     }
                     let mut symbols = Symbols::default();
                     let rows = qr_store::raw::replay(&day.files, &mut symbols, |e, symbols| {

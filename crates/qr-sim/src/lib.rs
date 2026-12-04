@@ -1572,7 +1572,7 @@ pub fn run_with_registry(mut config: Config, registry: &Registry) -> Result<Path
                     book: Book::new(Options {
                         levels: config.depth,
                         snapshot_ns: i64::MAX,
-                        reference_ts_ns: None,
+                        ..Options::default()
                     })?,
                     phase: Phase::Unknown,
                 },

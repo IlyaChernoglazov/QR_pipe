@@ -243,6 +243,8 @@ impl Day {
                 section_map: None,
                 levels: 10,
                 snapshot_ms: 1000,
+                li_levels: None,
+                spec: None,
             };
             Some(
                 BookWriter::new(

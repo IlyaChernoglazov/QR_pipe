@@ -14,6 +14,10 @@ pub struct Options {
     pub snapshot_ns: i64,
     /// Diagnostic timestamp only; does not classify or filter session phases.
     pub reference_ts_ns: Option<i64>,
+    /// Li et al. ingredient depth in ticks; 0 disables the per-packet export.
+    pub li_levels: usize,
+    /// Internal price units per tick for the Li export (`tick * PRICE_SCALE`).
+    pub li_tick: i64,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -21,6 +25,8 @@ impl Default for Options {
             levels: 10,
             snapshot_ns: 1_000_000_000,
             reference_ts_ns: None,
+            li_levels: 0,
+            li_tick: qr_core::PRICE_SCALE,
         }
     }
 }
@@ -58,6 +64,25 @@ pub struct SnapshotSpan {
     pub seq: u64,
     pub depth: Depth,
 }
+/// Per-packet Li et al. (Entropy 2024, 26, 24) thermodynamic ingredients.
+/// All vectors have length `li_levels` and use ticks (`options.li_tick`
+/// internal price units) for distances and unit time for velocities.
+#[derive(Debug)]
+pub struct LiPacket {
+    /// Minimum over the two sides of (best - deepest resting level)/tick of
+    /// the completed book; `li_levels` when both sides are empty.
+    pub cov: i64,
+    /// Kinetic energy of the packet's add/cancel events per depth 1..=D.
+    pub ke: Vec<f64>,
+    /// Potential force over resting bids: sum qty*(p - (b - delta)) for the
+    /// bid levels p within delta ticks of the best bid.
+    pub f_bid: Vec<f64>,
+    /// Potential force over resting asks: sum qty*((a + delta) - p).
+    pub f_ask: Vec<f64>,
+    /// Volume-in-depth: total resting quantity within delta ticks per side.
+    pub v_bid: Vec<f64>,
+    pub v_ask: Vec<f64>,
+}
 #[derive(Debug)]
 pub struct Batch {
     pub ts_ns: i64,
@@ -65,6 +90,7 @@ pub struct Batch {
     pub phase: Phase,
     pub top_change: Option<Top>,
     pub snapshots: Option<SnapshotSpan>,
+    pub li: Option<LiPacket>,
 }
 #[derive(Debug, Default)]
 pub struct ApplyResult {
@@ -155,6 +181,114 @@ pub struct Stats {
     pub snapshot_rows: u64,
 }
 type QueueKey = (u64, u64);
+/// Li accumulator for the open packet: packet-start touch quotes plus
+/// range-add accumulators for the kinetic energy. For an add/cancel event
+/// with velocity intercept w0 = (p - b)/tick (bids) or (a - p)/tick (asks)
+/// the contribution 0.5*s*(w0 + delta)^2 applies to all delta >= max(1,
+/// ceil(-w0)); expanding into c0 + c1*delta + c2*delta^2 makes the update
+/// O(1) per event and O(D) per completed packet.
+#[derive(Debug)]
+struct LiAccum {
+    depth: usize,
+    /// internal price units per tick
+    tick: i64,
+    ref_bid: Option<i64>,
+    ref_ask: Option<i64>,
+    c0: Vec<f64>,
+    c1: Vec<f64>,
+    c2: Vec<f64>,
+}
+impl LiAccum {
+    fn new(depth: usize, tick: i64) -> Self {
+        Self {
+            depth,
+            tick,
+            ref_bid: None,
+            ref_ask: None,
+            c0: vec![0.0; depth + 1],
+            c1: vec![0.0; depth + 1],
+            c2: vec![0.0; depth + 1],
+        }
+    }
+    fn begin(&mut self, touch: Touch) {
+        self.ref_bid = touch.bid.map(|q| q.price);
+        self.ref_ask = touch.ask.map(|q| q.price);
+        self.c0.fill(0.0);
+        self.c1.fill(0.0);
+        self.c2.fill(0.0);
+    }
+    fn observe(&mut self, e: &Event) {
+        // Order submissions (1) and cancellations (0) only, per raw action.
+        if e.action != 1 && e.action != 0 {
+            return;
+        }
+        let diff = match e.side {
+            'B' => self.ref_bid.map(|b| e.price - b),
+            'S' => self.ref_ask.map(|a| a - e.price),
+            _ => None,
+        };
+        let Some(diff) = diff else { return };
+        let w0 = diff as f64 / self.tick as f64;
+        let lo = ((-w0).ceil() as i64).max(1);
+        if lo > self.depth as i64 {
+            return;
+        }
+        let s = e.volume as f64;
+        let lo = lo as usize;
+        self.c0[lo] += 0.5 * s * w0 * w0;
+        self.c1[lo] += s * w0;
+        self.c2[lo] += 0.5 * s;
+    }
+    fn ke(&self) -> Vec<f64> {
+        let mut ke = vec![0.0; self.depth];
+        let (mut s0, mut s1, mut s2) = (0.0, 0.0, 0.0);
+        for delta in 1..=self.depth {
+            s0 += self.c0[delta];
+            s1 += self.c1[delta];
+            s2 += self.c2[delta];
+            let d = delta as f64;
+            ke[delta - 1] = s0 + s1 * d + s2 * d * d;
+        }
+        ke
+    }
+}
+/// Potential force and volume-in-depth of one book side per depth 1..=depth.
+/// Levels are the occupied quotes from the touch outward (descending bids or
+/// ascending asks); f[d] = sum qty*(p - (best - d)) and v[d] = sum qty over
+/// the levels within d ticks of the best (both for d = 1..=depth).
+fn li_side(levels: &[Quote], tick: i64, depth: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut force = vec![0.0; depth];
+    let mut volume = vec![0.0; depth];
+    let Some(&best_q) = levels.first() else {
+        return (force, volume);
+    };
+    let best = best_q.price;
+    let mut q_at = vec![0.0; depth + 1];
+    let mut qd_at = vec![0.0; depth + 1];
+    for q in levels {
+        let d_ticks = (best - q.price).unsigned_abs() as f64 / tick as f64;
+        let lo = (d_ticks.ceil() as i64).max(1);
+        if lo > depth as i64 {
+            continue;
+        }
+        q_at[lo as usize] += q.qty as f64;
+        qd_at[lo as usize] += q.qty as f64 * d_ticks;
+    }
+    let (mut cum_q, mut cum_qd) = (0.0, 0.0);
+    for delta in 1..=depth {
+        cum_q += q_at[delta];
+        cum_qd += qd_at[delta];
+        volume[delta - 1] = cum_q;
+        force[delta - 1] = delta as f64 * cum_q - cum_qd;
+    }
+    (force, volume)
+}
+/// Tick span from the best to the deepest resting level of one side
+/// (the side's contiguous coverage for the Li export); None when empty.
+fn li_coverage(best: Option<Quote>, deepest: Option<Quote>, tick: i64) -> Option<i64> {
+    best.zip(deepest)
+        .map(|(b, l)| ((b.price - l.price).unsigned_abs() as f64 / tick as f64).round() as i64)
+}
 #[derive(Debug)]
 struct Order {
     side: char,
@@ -208,6 +342,7 @@ pub struct Book {
     arrival: u64,
     previous_top: Option<(Option<Quote>, Option<Quote>)>,
     next_snapshot: Option<i64>,
+    li: Option<LiAccum>,
     stats: Stats,
 }
 impl Book {
@@ -216,6 +351,11 @@ impl Book {
         ensure!(
             options.snapshot_ns > 0,
             "snapshot interval must be positive"
+        );
+        ensure!(options.li_levels <= 1000, "li_levels must be in 0..=1000");
+        ensure!(
+            options.li_levels == 0 || options.li_tick > 0,
+            "li_tick must be positive when li_levels > 0"
         );
         Ok(Self {
             symbol: None,
@@ -228,6 +368,7 @@ impl Book {
             arrival: 0,
             previous_top: None,
             next_snapshot: None,
+            li: (options.li_levels > 0).then(|| LiAccum::new(options.li_levels, options.li_tick)),
             stats: Stats {
                 reference_ts_ns: options.reference_ts_ns,
                 ..Default::default()
@@ -270,6 +411,14 @@ impl Book {
     }
     pub fn best_ask(&self) -> Option<Quote> {
         self.asks.first_key_value().map(|(&p, l)| l.quote(p))
+    }
+    /// Deepest (cheapest) resting bid level.
+    pub fn lowest_bid(&self) -> Option<Quote> {
+        self.bids.first_key_value().map(|(&p, l)| l.quote(p))
+    }
+    /// Deepest (most expensive) resting ask level.
+    pub fn highest_ask(&self) -> Option<Quote> {
+        self.asks.last_key_value().map(|(&p, l)| l.quote(p))
     }
     pub fn level_stats(&self, side: char, price: i64) -> Option<LevelStatsView> {
         let level = match side {
@@ -391,12 +540,24 @@ impl Book {
         if self.stats.events == 0 {
             self.next_snapshot = Some(e.ts_ns);
         }
+        let packet_start = self.packet.is_none();
         self.packet = Some((e.ts_ns, e.seq, phase));
+        if packet_start {
+            // Packet-start touch: the completed book BEFORE this packet's
+            // first event (i.e. the state left by the previous packet).
+            let touch = self.touch();
+            if let Some(li) = &mut self.li {
+                li.begin(touch);
+            }
+        }
         self.stats.events += 1;
         self.arrival += 1;
         let pre_touch = self.touch();
         let before = self.orders.get(&e.order_id).map(|o| o.state(e.order_id));
         let mut flags = 0;
+        if let Some(li) = &mut self.li {
+            li.observe(e);
+        }
         let kind = match e.action {
             1 if matches!(e.side, 'B' | 'S') && e.price >= 0 && e.volume > 0 => {
                 if before.is_some() {
@@ -579,12 +740,37 @@ impl Book {
                     depth: self.depth(self.options.levels),
                 }
             });
+        let li = self.li.as_ref().map(|li| {
+            let distance = self
+                .options
+                .li_tick
+                .saturating_mul(i64::try_from(li.depth).unwrap_or(i64::MAX));
+            let within = self.depth_within(distance);
+            let (f_bid, v_bid) = li_side(&within.bids, li.tick, li.depth);
+            let (f_ask, v_ask) = li_side(&within.asks, li.tick, li.depth);
+            let cov_b = li_coverage(self.best_bid(), self.lowest_bid(), li.tick);
+            let cov_a = li_coverage(self.best_ask(), self.highest_ask(), li.tick);
+            let cov = match (cov_b, cov_a) {
+                (Some(b), Some(a)) => b.min(a),
+                (Some(c), None) | (None, Some(c)) => c,
+                (None, None) => li.depth as i64,
+            };
+            LiPacket {
+                cov,
+                ke: li.ke(),
+                f_bid,
+                f_ask,
+                v_bid,
+                v_ask,
+            }
+        });
         Some(Batch {
             ts_ns: ts,
             seq,
             phase,
             top_change,
             snapshots,
+            li,
         })
     }
     /// Full audit intended for tests/diagnostics, not the hot event path.
@@ -670,6 +856,7 @@ mod tests {
             levels: 2,
             snapshot_ns: 10,
             reference_ts_ns: Some(0),
+            ..Options::default()
         })
         .unwrap()
     }
@@ -1000,6 +1187,109 @@ mod tests {
         let mut other = event(206, 206, 1, 1, 'B', 1, 1);
         other.symbol = 1;
         assert!(b.apply(&other).is_err());
+    }
+
+    #[test]
+    fn li_packet_ingredients_hand_computed() {
+        let mut b = Book::new(Options {
+            levels: 2,
+            snapshot_ns: 10,
+            li_levels: 4,
+            li_tick: 1,
+            ..Options::default()
+        })
+        .unwrap();
+        // Packet 1 (ts=0): empty book -> no KE; completed book 100x10 / 105x20.
+        b.apply(&event(1, 0, 1, 1, 'B', 100, 10)).unwrap();
+        b.apply(&event(2, 0, 2, 1, 'S', 105, 20)).unwrap();
+        // Packet 2 (ts=10): reference touch is 100/105.
+        let first = b.apply(&event(3, 10, 3, 1, 'B', 98, 5)).unwrap();
+        let li = first.completed.unwrap().li.unwrap();
+        assert_eq!(li.ke, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(li.v_bid, [10.0, 10.0, 10.0, 10.0]);
+        assert_eq!(li.f_bid, [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(li.v_ask, [20.0, 20.0, 20.0, 20.0]);
+        assert_eq!(li.f_ask, [20.0, 40.0, 60.0, 80.0]);
+        assert_eq!(li.cov, 0);
+        // bid add 98 v5: w0=-2 -> delta>=2; ask add 103 v4: w0=2 -> all delta;
+        // bid add 102 v3 (inside the spread): w0=2 -> all delta;
+        // fill 100 v2: not counted; ask cancel 105 v20: w0=0 -> v=delta;
+        // ask add 110 v2: w0=-5 -> outside depth 4.
+        b.apply(&event(4, 10, 4, 1, 'S', 103, 4)).unwrap();
+        b.apply(&event(5, 10, 5, 1, 'B', 102, 3)).unwrap();
+        b.apply(&event(6, 10, 1, 2, 'B', 100, 2)).unwrap();
+        b.apply(&event(7, 10, 2, 0, 'S', 105, 20)).unwrap();
+        b.apply(&event(8, 10, 6, 1, 'S', 110, 2)).unwrap();
+        let li = b.finish().unwrap().li.unwrap();
+        // KE(delta): 0.5*4*(2+d)^2 + 0.5*3*(2+d)^2 + 0.5*20*d^2 + (d>=2: 0.5*5*(d-2)^2)
+        assert_eq!(li.ke, [41.5, 96.0, 180.0, 296.0]);
+        // completed book: bids 102x3, 100x8, 98x5; asks 103x4, 110x2
+        assert_eq!(li.v_bid, [3.0, 11.0, 11.0, 16.0]);
+        assert_eq!(li.f_bid, [3.0, 6.0, 17.0, 28.0]);
+        assert_eq!(li.v_ask, [4.0, 4.0, 4.0, 4.0]);
+        assert_eq!(li.f_ask, [4.0, 8.0, 12.0, 16.0]);
+        assert_eq!(li.cov, 4); // min(bids 102-98=4, asks 110-103=7)
+        b.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn li_coverage_and_empty_sides() {
+        let mut b = Book::new(Options {
+            levels: 2,
+            snapshot_ns: 10,
+            li_levels: 3,
+            li_tick: 1,
+            ..Options::default()
+        })
+        .unwrap();
+        b.apply(&event(1, 0, 1, 1, 'B', 100, 10)).unwrap();
+        b.apply(&event(2, 0, 2, 1, 'B', 90, 5)).unwrap();
+        // one-sided book: cov = bid side span (100-90=10)
+        let li = b.finish().unwrap().li.unwrap();
+        assert_eq!(li.cov, 10);
+        assert!(li.v_ask.iter().all(|&v| v == 0.0));
+        // level 90 is 10 ticks below the touch -> outside all depths <= 3
+        assert_eq!(li.v_bid, [10.0, 10.0, 10.0]);
+        assert_eq!(li.f_bid, [10.0, 20.0, 30.0]);
+        // no li output when disabled
+        let mut plain = book();
+        plain.apply(&event(1, 0, 1, 1, 'B', 100, 10)).unwrap();
+        assert!(plain.finish().unwrap().li.is_none());
+    }
+
+    #[test]
+    fn li_reference_quotes_and_options_validation() {
+        let mut b = Book::new(Options {
+            levels: 2,
+            snapshot_ns: 10,
+            li_levels: 2,
+            li_tick: 1,
+            ..Options::default()
+        })
+        .unwrap();
+        // first packet builds the book; second packet's KE uses the
+        // pre-packet touch (100/105), not its own completed book.
+        b.apply(&event(1, 0, 1, 1, 'B', 100, 10)).unwrap();
+        b.apply(&event(2, 0, 2, 1, 'S', 105, 20)).unwrap();
+        b.apply(&event(3, 5, 3, 1, 'B', 99, 1)).unwrap();
+        let li = b.finish().unwrap().li.unwrap();
+        // bid add 99 vs ref bid 100: w0 = -1 -> delta>=1, v = d-1
+        assert_eq!(li.ke, [0.0, 0.5]);
+        assert!(
+            Book::new(Options {
+                li_levels: 4,
+                li_tick: 0,
+                ..Options::default()
+            })
+            .is_err()
+        );
+        assert!(
+            Book::new(Options {
+                li_levels: 1001,
+                ..Options::default()
+            })
+            .is_err()
+        );
     }
 
     #[test]

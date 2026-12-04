@@ -1,13 +1,13 @@
 use crate::columnar::ParquetWriter;
 use anyhow::{Result, ensure};
 use arrow_array::{
-    ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
-    UInt64Array,
+    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampNanosecondArray, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use parquet::{basic::Compression, file::properties::WriterProperties};
 use qr_calendar::{Calendar, InstrumentsMap, Phase, Section};
-use qr_core::{Event, SymbolId, Symbols};
+use qr_core::{Event, SpecMap, SymbolId, Symbols};
 use qr_lob::{Batch, Book, Depth, Options, Top};
 use qr_validate::DayReport;
 use std::{
@@ -30,6 +30,17 @@ struct SnapshotRow {
     seq: u64,
     depth: Depth,
 }
+struct LiRow {
+    symbol: SymbolId,
+    ts_ns: i64,
+    seq: u64,
+    cov: i64,
+    ke: Vec<f64>,
+    f_bid: Vec<f64>,
+    f_ask: Vec<f64>,
+    v_bid: Vec<f64>,
+    v_ask: Vec<f64>,
+}
 pub struct BookWriter {
     calendar: Option<Arc<Calendar>>,
     section_map: Arc<InstrumentsMap>,
@@ -42,10 +53,14 @@ pub struct BookWriter {
     books: BTreeMap<SymbolId, Book>,
     tops: Vec<TopRow>,
     snapshots: Vec<SnapshotRow>,
+    li_rows: Vec<LiRow>,
+    li_spec: Option<Arc<SpecMap>>,
     top_writer: ParquetWriter,
     snapshot_writer: ParquetWriter,
+    li_writer: Option<ParquetWriter>,
     top_schema: Arc<Schema>,
     snapshot_schema: Arc<Schema>,
+    li_schema: Option<Arc<Schema>>,
     temp: TempDir,
 }
 pub fn report_path(out: &Path, market: &str, date: &str) -> PathBuf {
@@ -100,6 +115,26 @@ fn snapshot_schema(levels: usize) -> Schema {
     fields.push(Field::new("tradable", DataType::Boolean, false));
     with_scale(fields)
 }
+/// Per-packet Li ingredients: ts_ns, seq, symbol, cov plus flat f64 columns
+/// ke_1..ke_D, fb_*, fa_*, vb_*, va_* (D = options.li_levels).
+fn li_schema(levels: usize) -> Schema {
+    let mut fields = vec![
+        Field::new("ts_ns", timestamp(), false),
+        Field::new("seq", DataType::UInt64, false),
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("cov", DataType::Int64, false),
+    ];
+    for prefix in ["ke", "fb", "fa", "vb", "va"] {
+        for n in 1..=levels {
+            fields.push(Field::new(
+                format!("{prefix}_{n}"),
+                DataType::Float64,
+                false,
+            ));
+        }
+    }
+    with_scale(fields)
+}
 fn writer(path: &Path, schema: Arc<Schema>) -> Result<ParquetWriter> {
     let row_group_rows = (1_000_000 / schema.fields().len()).max(1);
     let props = WriterProperties::builder()
@@ -130,11 +165,16 @@ impl BookWriter {
             .tempdir_in(out)?;
         let top_schema = Arc::new(top_schema());
         let snapshot_schema = Arc::new(snapshot_schema(options.levels));
+        let li_schema = (options.li_levels > 0).then(|| Arc::new(li_schema(options.li_levels)));
         let top_writer = writer(&temp.path().join("top.parquet"), top_schema.clone())?;
         let snapshot_writer = writer(
             &temp.path().join("snapshots.parquet"),
             snapshot_schema.clone(),
         )?;
+        let li_writer = li_schema
+            .as_ref()
+            .map(|schema| writer(&temp.path().join("li.parquet"), schema.clone()))
+            .transpose()?;
         Ok(Self {
             calendar: None,
             section_map: Arc::new(InstrumentsMap::builtin()),
@@ -148,15 +188,24 @@ impl BookWriter {
             books: BTreeMap::new(),
             tops: Vec::new(),
             snapshots: Vec::new(),
+            li_rows: Vec::new(),
+            li_spec: None,
             top_writer,
             snapshot_writer,
+            li_writer,
             top_schema,
             snapshot_schema,
+            li_schema,
         })
     }
     pub fn with_calendar(mut self, calendar: Arc<Calendar>, map: Arc<InstrumentsMap>) -> Self {
         self.calendar = Some(calendar);
         self.section_map = map;
+        self
+    }
+    /// Per-symbol tick sizes for the Li export (internal units = tick * 1e8).
+    pub fn with_spec_map(mut self, map: Arc<SpecMap>) -> Self {
+        self.li_spec = Some(map);
         self
     }
     fn phase(&mut self, symbol: SymbolId, ts_ns: i64, symbols: &Symbols) -> Result<Phase> {
@@ -188,7 +237,12 @@ impl BookWriter {
     }
     pub fn apply(&mut self, e: &Event, symbols: &Symbols) -> Result<u64> {
         if !self.books.contains_key(&e.symbol) {
-            self.books.insert(e.symbol, Book::new(self.options)?);
+            let mut options = self.options;
+            if let Some(spec) = &self.li_spec {
+                options.li_tick = (spec.tick(symbols.name(e.symbol)) * qr_core::PRICE_SCALE as f64)
+                    .round() as i64;
+            }
+            self.books.insert(e.symbol, Book::new(options)?);
         }
         let phase = self.phase(e.symbol, e.ts_ns, symbols)?;
         let result = self
@@ -202,6 +256,22 @@ impl BookWriter {
         Ok(result.flags)
     }
     fn batch(&mut self, symbol: SymbolId, batch: Batch, symbols: &Symbols) -> Result<()> {
+        if let Some(li) = batch.li {
+            self.li_rows.push(LiRow {
+                symbol,
+                ts_ns: batch.ts_ns,
+                seq: batch.seq,
+                cov: li.cov,
+                ke: li.ke,
+                f_bid: li.f_bid,
+                f_ask: li.f_ask,
+                v_bid: li.v_bid,
+                v_ask: li.v_ask,
+            });
+            if self.li_rows.len() >= (65536 / (5 * self.options.li_levels + 4)).max(1) {
+                self.flush_li(symbols)?;
+            }
+        }
         if let Some(top) = batch.top_change {
             self.tops.push(TopRow { symbol, top });
             if self.tops.len() >= 8192 {
@@ -230,6 +300,45 @@ impl BookWriter {
                 }
             }
         }
+        Ok(())
+    }
+    fn flush_li(&mut self, symbols: &Symbols) -> Result<()> {
+        if self.li_rows.is_empty() {
+            return Ok(());
+        }
+        let levels = self.options.li_levels;
+        let rows = &self.li_rows;
+        let mut arrays: Vec<ArrayRef> = vec![
+            Arc::new(
+                TimestampNanosecondArray::from_iter_values(rows.iter().map(|r| r.ts_ns))
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(UInt64Array::from_iter_values(rows.iter().map(|r| r.seq))),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| symbols.name(r.symbol)),
+            )),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.cov))),
+        ];
+        let cols: [fn(&LiRow) -> &Vec<f64>; 5] = [
+            |r| &r.ke,
+            |r| &r.f_bid,
+            |r| &r.f_ask,
+            |r| &r.v_bid,
+            |r| &r.v_ask,
+        ];
+        for col in cols {
+            for n in 0..levels {
+                arrays.push(Arc::new(Float64Array::from_iter_values(
+                    rows.iter().map(move |r| col(r)[n]),
+                )));
+            }
+        }
+        let schema = self.li_schema.clone().unwrap();
+        self.li_writer
+            .as_mut()
+            .unwrap()
+            .write(&RecordBatch::try_new(schema, arrays)?)?;
+        self.li_rows.clear();
         Ok(())
     }
     fn flush_tops(&mut self, symbols: &Symbols) -> Result<()> {
@@ -323,6 +432,7 @@ impl BookWriter {
         }
         self.flush_tops(symbols)?;
         self.flush_snapshots(symbols)?;
+        self.flush_li(symbols)?;
         report.lob = self
             .books
             .iter()
@@ -330,16 +440,23 @@ impl BookWriter {
             .collect();
         self.top_writer.close()?;
         self.snapshot_writer.close()?;
+        if let Some(writer) = self.li_writer {
+            writer.close()?;
+        }
         let report_temp = self.temp.path().join("report.json");
         let mut file = File::create(&report_temp)?;
         serde_json::to_writer_pretty(&mut file, report)?;
         file.write_all(b"\n")?;
         drop(file);
-        for (source, kind, name) in [
+        let mut files = vec![
             ("top.parquet", "top_of_book", "part-0.parquet"),
             ("snapshots.parquet", "lob_snapshots", "part-0.parquet"),
             ("report.json", "reports", "report.json"),
-        ] {
+        ];
+        if self.options.li_levels > 0 {
+            files.push(("li.parquet", "li_packets", "part-0.parquet"));
+        }
+        for (source, kind, name) in files {
             let src = self.temp.path().join(source);
             let directory = partition(&self.out, kind, &self.market, &self.date);
             fs::create_dir_all(&directory)?;
@@ -375,7 +492,7 @@ mod tests {
                 Options {
                     levels: 2,
                     snapshot_ns: 10,
-                    reference_ts_ns: None,
+                    ..Options::default()
                 },
             )
             .unwrap();
@@ -501,7 +618,7 @@ mod tests {
             Options {
                 levels: 1,
                 snapshot_ns: 60_000_000_000,
-                reference_ts_ns: None,
+                ..Options::default()
             },
         )
         .unwrap()

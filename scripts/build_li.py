@@ -1,14 +1,16 @@
-"""Build deep LOB snapshots into <store>/lob_deep once (for notebook 06).
+"""Build per-packet Li ingredients into <store>/li_packets once (for
+notebook 06, via qr_pipe.mm.vol.li_ingredients).
 
-Replays each day's raw_events through ``qr book --levels L --snapshot-ms S``
-into a temp root, filters snapshots to the requested symbols, and writes
-<store>/lob_deep/levels=L/market=futures/date=D/part-0.parquet (zstd,
-atomic rename). Never writes into the main store's lob_snapshots /
+Replays each day's raw_events (prefiltered to --symbols) through
+``qr book --li-levels L --spec <instrument_spec>`` into a temp root, then
+moves <tmp>/li_packets/market=futures/date=D/part-0.parquet to
+<store>/li_packets/levels=L/market=futures/date=D/part-0.parquet
+atomically. Never writes into the main store's li_packets / lob_snapshots /
 top_of_book / reports.
 
 Usage:
-    python/.venv/Scripts/python.exe scripts/build_deep_lob.py \
-        --start 2026-01-13 --end 2026-03-13 --symbols SiH6,USDRUBF --levels 100
+    python/.venv/Scripts/python.exe scripts/build_li.py \
+        --start 2025-01-13 --end 2025-01-15 --symbols SiH5,USDRUBF --levels 100
 """
 from __future__ import annotations
 
@@ -22,24 +24,23 @@ import sys
 import time
 from pathlib import Path
 
-import polars as pl
 import pyarrow
 import pyarrow.dataset
 import pyarrow.parquet
 
 REPO = Path(__file__).resolve().parents[1]
-TMP_SUBS = ("lob_snapshots", "top_of_book", "reports")
+TMP_SUBS = ("li_packets", "lob_snapshots", "top_of_book", "reports")
 
 
 def out_path(store: Path, day: str, levels: int,
              market: str = "futures") -> Path:
-    return (store / "lob_deep" / f"levels={levels}"
+    return (store / "li_packets" / f"levels={levels}"
             / f"market={market}" / f"date={day}" / "part-0.parquet")
 
 
 def check_tmp(tmp: Path, store: Path) -> Path:
     """Refuse a temp root that is the store root or collides with the
-    main store's lob_snapshots/top_of_book/reports dirs."""
+    main store's li_packets/lob_snapshots/top_of_book/reports dirs."""
     tmp_r, store_r = tmp.resolve(), store.resolve()
     if tmp_r == store_r:
         raise ValueError(f"--tmp must not be the store root {store_r}")
@@ -72,11 +73,19 @@ def main() -> int:
     ap.add_argument("--end", default=None)
     ap.add_argument("--dates", default=None, help="comma list, overrides range")
     ap.add_argument("--symbols", required=True, help="comma list")
-    ap.add_argument("--levels", type=int, default=100)
-    ap.add_argument("--snapshot-ms", type=int, default=1000)
+    ap.add_argument("--levels", type=int, default=100,
+                    help="Li ingredient depth in ticks (--li-levels)")
+    ap.add_argument("--spec", default=None,
+                    help="instrument spec JSON/TOML for per-symbol ticks "
+                         "(default QR_SPEC or <root>/instrument_spec.json)")
+    ap.add_argument("--snapshot-ms", type=int, default=60_000,
+                    help="LOB snapshot cadence for the unused snapshot output "
+                         "(kept coarse -- only li_packets is consumed)")
+    ap.add_argument("--levels-lob", type=int, default=1,
+                    help="--levels for the unused snapshot output")
     ap.add_argument("--qr", default=str(REPO / "dist" / "windows-x64" / "qr.exe"))
     ap.add_argument("--tmp", default=None,
-                    help="temp root (default <store>/research/lob_deep_tmp)")
+                    help="temp root (default <store>/research/li_tmp)")
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
 
@@ -88,11 +97,16 @@ def main() -> int:
     store = Path(store)
     market = "futures"
     symbols = [s.strip() for s in a.symbols.split(",") if s.strip()]
-    tmp = Path(a.tmp) if a.tmp else store / "research" / "lob_deep_tmp"
+    tmp = Path(a.tmp) if a.tmp else store / "research" / "li_tmp"
     tmp = check_tmp(tmp, store)
     qr = Path(a.qr)
     if not qr.exists():
         raise FileNotFoundError(f"qr binary not found: {qr}")
+    spec = Path(a.spec or os.environ.get("QR_SPEC")
+                or REPO.parent / "instrument_spec.json")
+    if not spec.exists():
+        raise FileNotFoundError(
+            f"instrument spec not found: {spec} (needed for per-symbol ticks)")
 
     days = [d.strip() for d in a.dates.split(",") if d.strip()] \
         if a.dates else day_partitions(store, market)
@@ -107,16 +121,14 @@ def main() -> int:
     for day in days:
         out = out_path(store, day, a.levels, market)
         if out.exists() and not a.force:
-            print(f"[deep-lob] {day}: exists, skip"); skipped.append(day)
+            print(f"[li] {day}: exists, skip"); skipped.append(day)
             continue
         raw_dir = store / "raw_events" / f"market={market}" / f"date={day}"
         if not raw_dir.exists():
-            print(f"[deep-lob] {day}: no raw_events, skip"); continue
+            print(f"[li] {day}: no raw_events, skip"); continue
         t0 = time.time()
         # Filter raw_events to the requested symbols BEFORE replay. A futures
-        # date partition holds ~384 symbols / ~126M rows and qr book snapshots
-        # every symbol at snapshot-ms -- unfiltered that overflows Parquet's
-        # 32767 row-group limit in the single snapshots file.
+        # date partition holds ~384 symbols / ~126M rows.
         filtered_raw = tmp / "raw_events" / f"market={market}" / f"date={day}"
         filtered_raw.mkdir(parents=True, exist_ok=True)
         # qr book decodes `symbol` only as a plain UTF-8 StringArray or an
@@ -138,15 +150,16 @@ def main() -> int:
             shutil.copyfile(report_src, report_dst)
         subprocess.run(
             [str(qr), "book", str(filtered_raw), "--out", str(tmp),
-             "--levels", str(a.levels), "--snapshot-ms", str(a.snapshot_ms)],
+             "--levels", str(a.levels_lob),
+             "--snapshot-ms", str(a.snapshot_ms),
+             "--li-levels", str(a.levels),
+             "--spec", str(spec)],
             check=True)
-        snap = (tmp / "lob_snapshots" / f"market={market}"
-                / f"date={day}" / "part-0.parquet")
+        li = (tmp / "li_packets" / f"market={market}"
+              / f"date={day}" / "part-0.parquet")
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp_out = out.with_suffix(".tmp")
-        (pl.scan_parquet(snap)
-         .filter(pl.col("symbol").cast(pl.String).is_in(symbols))
-         .sink_parquet(tmp_out, compression="zstd"))
+        os.replace(li, tmp_out)
         os.replace(tmp_out, out)
         for sub in TMP_SUBS:
             dd = tmp / sub / f"market={market}" / f"date={day}"
@@ -156,13 +169,13 @@ def main() -> int:
         if fr.exists():
             shutil.rmtree(fr)
         built.append(day)
-        print(f"[deep-lob] {day}: {time.time()-t0:.0f}s -> {out}")
+        print(f"[li] {day}: {time.time()-t0:.0f}s -> {out}")
 
-    manifest = store / "lob_deep" / f"levels={a.levels}" / "_manifest.json"
+    manifest = store / "li_packets" / f"levels={a.levels}" / "_manifest.json"
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text(json.dumps({
-        "levels": a.levels, "snapshot_ms": a.snapshot_ms,
-        "symbols": symbols, "qr_sha256": sha256(qr),
+        "levels": a.levels, "symbols": symbols,
+        "spec": str(spec), "qr_sha256": sha256(qr),
         "dates_built": built, "dates_skipped": skipped,
     }, indent=1))
     print(f"done: {len(built)} built, {len(skipped)} skipped; "

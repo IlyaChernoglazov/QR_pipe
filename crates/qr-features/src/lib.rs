@@ -229,7 +229,7 @@ impl Accumulator {
             book: Book::new(Options {
                 levels: 5,
                 snapshot_ns: i64::MAX,
-                reference_ts_ns: None,
+                ..Options::default()
             })?,
             l3: l3.map(L3::new),
             ideas,

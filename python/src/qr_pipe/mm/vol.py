@@ -1,27 +1,29 @@
-"""Volatility forecasting: three methods under one walk-forward protocol.
+"""Volatility forecasting on the trade clock: three methods, one protocol.
 
-Common target for every model: realized variance RV_H(t) = sum of squared
-1-second log-mid returns over (t, t+H] on a non-overlapping wall-clock
-decision grid inside tradable segments. Predictors are built in each
-method's own clock but scored on the same rows:
+Common target for every model: realized variance over the next N_TRADES
+aggressive orders, RV_n(i) = sum of squared per-trade log-mid returns
+r_j^2 for j = i+1..i+n, at decision rows = last trade of each packet
+inside tradable segments. All clocks are trade clocks:
 
-  - SINGHA (arXiv 2512.15720): 15-state Markov transition entropy in TRADE
-    clock (one step per timestamp containing >=1 deduped trade).
+  - SINGHA (arXiv 2512.15720): 15-state Markov transition entropy on the
+    trade sequence (sign of mid change x volume quintile over trailing
+    ENT_W trades).
   - LI (Entropy 2024, 26, 24): thermodynamic temperature / entropy
-    production in EVENT clock; active depth delta and scaling g are fitted
-    per fold (see fit_delta / fit_g -- our adaptation of eqs. 15-16).
+    production in event clock; delta and g fitted per fold on 1s-snapshot
+    calibration exactly as the paper (fit_delta / fit_g), dS/LV then
+    aggregated over the last n trades' packets.
   - VERTOX ("Volatility forecasting from HFT"): EWMA and EGARCH(1,1) on
-    H-bar returns in TIME clock.
+    per-trade returns, scaled to RV_n by a train-fitted constant c.
 
 Sample: only universe-manifest symbol-days; the store's day file holds the
 previous evening session, so session_mask keeps packets/events whose MSK
 calendar date is D or prev(D) (largest store partition < D). Segments =
 tradable segments split at >GAP_SPLIT_S pauses, exactly as clocks.py v7.
 
-The per-day cache stores (a) a 1-second mark frame (delta-independent
-features) and (b) a per-packet Li frame with KE/PE ingredients for every
-candidate depth delta in 1..D_max, so delta and g can be fitted on the
-training fold and DeltaS recomputed without rebuilding raw data.
+The per-day cache stores (a) a slim 1-second mark frame used ONLY for the
+delta calibration curve, (b) a per-packet Li frame with KE/PE/AQV
+ingredients for every candidate depth delta in 1..D_max, and (c) the
+trade frame (one row per aggressive order).
 """
 from __future__ import annotations
 
@@ -38,20 +40,19 @@ from numba import njit
 
 from . import clocks, data, regimes
 from .config import MMConfig
-from .tape import ADD, ASK, BID, CANCEL, TRADE
+from .tape import TRADE
 
 NS_PER_S = clocks.NS_PER_S
 MSK_OFFSET_NS = clocks.MSK_OFFSET_NS
 DAY_NS = clocks.DAY_NS
 
-VOL_VERSION = "v5"  # v5: deep LOB (lob_deep), 100 levels, delta<=100
-HORIZONS_S = (10, 30, 60)
-ENT_WIN = "120s"                  # Singha transition/volume window on 1s grid
-LV_WIN_NS = 10 * NS_PER_S         # Li local-volatility / dS trailing window
+VOL_VERSION = "v7"  # v7: Li ingredients from Rust li_packets (qr book --li-levels)
+N_TRADES = 50                     # forecast horizon in trades
+ENT_W = 120                       # Singha transition/volume window (trades)
 G_WIN_NS = 60 * NS_PER_S          # g calibration window
 EWMA_LAMBDAS = tuple(np.round(np.arange(0.80, 0.996, 0.005), 3))
 DELTA_MAX_CAP = 100               # hard bound on candidate depth in ticks
-LOB_LEVELS = 100                  # deep-LOB snapshot depth (scripts/build_deep_lob.py)
+LI_LEVELS = 100                   # li_packets depth (scripts/build_li.py)
 
 
 # ------------------------------------------------------------------- sample
@@ -188,23 +189,62 @@ def asof_in_seg(src_ts: np.ndarray, src_seg: np.ndarray, src_val: np.ndarray,
     return out
 
 
-def trade_entropy(fr: dict, w: int = 120, min_transitions: int = 60,
-                  min_volume_obs: int = 5) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Singha entropy adapted to the TRADE clock (MOEX has 58-92% empty
-    seconds on the 1s grid, where the paper's H120 measures inactivity).
+def trades_frame(fr: dict) -> pl.DataFrame:
+    """One row per aggressive order = one trade.
 
-    One observation per packet containing >=1 deduped trade; state = sign
-    of mid change vs the previous trade packet (same segment) x quintile
-    of the packet's aggressive volume among the trailing ``w`` trade
-    packets; transition window ``w`` rows, reset per segment.
-    Returns (tr_ts, tr_seg, H_tr) on the trade-packet grid.
+    Raw tape: each trade_id has exactly 2 legs; the first (seq order) is
+    the aggressor and carries its order_id across all its fills. A trade
+    groups the aggressor's first legs by order_id (never spans packets):
+    volume = sum of fill volumes, side = aggressor side, ts/seg/pkt of the
+    packet. Trades in non-tradable segments are dropped. mid = last valid
+    packet mid <= ts in the same segment; r = log-mid return in bp vs the
+    previous trade (NaN across segment boundaries).
     """
-    ts, seg = fr["ts"], fr["seg"]
-    is_tr = np.diff(np.r_[np.int64(0), fr["cum_trades"]]) > 0
-    is_tr &= fr["valid"]
-    tr_ts, tr_seg = ts[is_tr], seg[is_tr]
-    tr_mid = fr["mid_px"][is_tr]
-    tr_vol = np.diff(np.r_[np.int64(0), fr["cum_trvol"]])[is_tr]
+    tape, kev = fr["tape"], fr["keep_ev"]
+    pts, seg, trad = fr["ts"], fr["seg"], fr["trad"]
+    sel = (tape.action == TRADE) & (tape.trade_id != -1) & kev
+    idx = np.flatnonzero(sel)
+    if len(idx) == 0:
+        return pl.DataFrame(schema={
+            "ts": pl.Int64, "seg": pl.Int64, "pkt": pl.Int64,
+            "vol": pl.Float64, "side": pl.Int8, "mid": pl.Float64,
+            "r": pl.Float64})
+    tid = tape.trade_id[idx]
+    _, first_pos = np.unique(tid, return_index=True)
+    first = idx[first_pos]                    # aggressor legs, seq order
+    oid = tape.order_id[first]
+    _, inv = np.unique(oid, return_inverse=True)
+    rep = np.full(inv.max() + 1, len(first))  # first-leg index per order_id
+    np.minimum.at(rep, inv, np.arange(len(first)))
+    g_vol = np.zeros(len(rep)); np.add.at(g_vol, inv, tape.volume[first])
+    order = np.argsort(rep)                    # trades in first-fill order
+    t_ts = tape.ts[first[rep[order]]]
+    t_vol = g_vol[order].astype(np.float64)
+    t_side = tape.side[first[rep[order]]]
+    pkt = np.searchsorted(pts, t_ts, "left")
+    keep = pkt < len(pts)
+    keep[keep] &= trad[pkt[keep]]
+    t_ts, t_vol, t_side, pkt = t_ts[keep], t_vol[keep], t_side[keep], pkt[keep]
+    t_seg = seg[pkt] if len(pkt) else np.empty(0, np.int64)
+    mid = asof_in_seg(pts[fr["valid"]], seg[fr["valid"]],
+                      fr["mid_px"][fr["valid"]], t_ts, t_seg)
+    r = np.full(len(t_ts), np.nan)
+    if len(t_ts) > 1:
+        same = np.diff(t_seg, prepend=t_seg[0] - 1) == 0
+        ok = np.isfinite(mid[1:]) & np.isfinite(mid[:-1]) & same[1:]
+        r[1:][ok] = 1e4 * np.diff(np.log(np.where(mid > 0, mid, np.nan)))[ok]
+    return pl.DataFrame({
+        "ts": t_ts, "seg": t_seg.astype(np.int64), "pkt": pkt.astype(np.int64),
+        "vol": t_vol, "side": t_side.astype(np.int8), "mid": mid, "r": r})
+
+
+def trade_entropy(tr_mid: np.ndarray, tr_vol: np.ndarray,
+                  tr_ts: np.ndarray, tr_seg: np.ndarray,
+                  w: int = 120, min_transitions: int = 60,
+                  min_volume_obs: int = 5) -> np.ndarray:
+    """Singha entropy on the trade clock: state = sign(mid_j - mid_{j-1})
+    x quintile of vol_j among the trailing ``w`` trades; transition window
+    ``w`` rows, reset per segment. Returns H aligned to trades."""
     H = np.full(len(tr_ts), np.nan)
     bnd = np.flatnonzero(np.r_[True, np.diff(tr_seg) != 0])
     bnd = np.r_[bnd, len(tr_ts)]
@@ -214,84 +254,50 @@ def trade_entropy(fr: dict, w: int = 120, min_transitions: int = 60,
         idx = pd.DatetimeIndex(tr_ts[a:b])
         h = regimes.markov_transition_entropy(
             pd.Series(tr_mid[a:b], index=idx),
-            volume=pd.Series(tr_vol[a:b].astype(float), index=idx),
+            volume=pd.Series(np.asarray(tr_vol[a:b], float), index=idx),
             window=w, volume_window=w,
-            min_transitions=min_transitions,
-            min_volume_obs=min_volume_obs)
-        H[a:b] = h.to_numpy()
-    return tr_ts, tr_seg, H
-
-
-def mark_entropy(mk_ts: np.ndarray, mk_seg: np.ndarray, mid: np.ndarray,
-                 vol_s: np.ndarray, window: str = ENT_WIN,
-                 volume_window: str = ENT_WIN,
-                 min_transitions: int = 10,
-                 min_volume_obs: int = 5) -> np.ndarray:
-    """Singha entropy on the 1-second grid, per segment.
-
-    State = sign of 1s mid change x quintile of volume traded in that second
-    (trailing ``volume_window`` empirical quantiles); transition window
-    ``window`` (timedelta), step 1s -- the paper's definition."""
-    H = np.full(len(mk_ts), np.nan)
-    bnd = np.flatnonzero(np.r_[True, np.diff(mk_seg) != 0])
-    bnd = np.r_[bnd, len(mk_ts)]
-    for a, b in zip(bnd[:-1], bnd[1:]):
-        if b - a < 2:
-            continue
-        idx = pd.DatetimeIndex(mk_ts[a:b])
-        h = regimes.markov_transition_entropy(
-            pd.Series(mid[a:b], index=idx),
-            volume=pd.Series(np.asarray(vol_s[a:b], float), index=idx),
-            window=window, volume_window=volume_window,
             min_transitions=min_transitions,
             min_volume_obs=min_volume_obs)
         H[a:b] = h.to_numpy()
     return H
 
 
-def _load_lob(fp: Path, symbol: str, ts_min: int, ts_max: int,
-              levels: int) -> dict:
-    """LOB snapshots for one symbol from ``fp`` (lazy, symbol filtered)."""
-    import pyarrow.dataset as ds
-    import pyarrow.compute as pc
+def flat_share(r: np.ndarray, seg: np.ndarray, w: int = 120) -> np.ndarray:
+    """Share of sign-0 returns in the trailing ``w`` trades (per segment)."""
+    flat = (r == 0).astype(float)
+    out = np.full(len(r), np.nan)
+    bnd = np.flatnonzero(np.r_[True, np.diff(seg) != 0])
+    bnd = np.r_[bnd, len(r)]
+    for a, b in zip(bnd[:-1], bnd[1:]):
+        if b - a < 2:
+            continue
+        out[a:b] = (pd.Series(flat[a:b])
+                    .rolling(w, min_periods=1).mean().to_numpy())
+    return out
 
-    if not fp.exists():
-        return {"ts": np.empty(0, np.int64), "bid_px": np.empty((0, levels)),
-                "bid_qty": np.empty((0, levels)),
-                "ask_px": np.empty((0, levels)),
-                "ask_qty": np.empty((0, levels))}
-    cols = ["ts_ns"] + [f"{s}_{k}_{l}" for s in ("bid", "ask")
-                        for k in ("px", "qty") for l in range(1, levels + 1)]
-    table = ds.dataset(str(fp), format="parquet").to_table(
-        columns=cols, filter=pc.field("symbol") == symbol)
-    d = {n: table[n].to_numpy() for n in table.column_names}
-    ts = d["ts_ns"].astype("datetime64[ns]").astype(np.int64)
-    m = (ts >= ts_min) & (ts <= ts_max)
-    d = {n: v[m] for n, v in d.items()}
-    order = np.argsort(d["ts_ns"], kind="stable")
-    return {
-        "ts": ts[m][order].astype(np.int64),
-        "bid_px": np.stack([d[f"bid_px_{l}"][order] for l in range(1, levels + 1)], 1),
-        "bid_qty": np.stack([d[f"bid_qty_{l}"][order] for l in range(1, levels + 1)], 1),
-        "ask_px": np.stack([d[f"ask_px_{l}"][order] for l in range(1, levels + 1)], 1),
-        "ask_qty": np.stack([d[f"ask_qty_{l}"][order] for l in range(1, levels + 1)], 1),
-    }
+
+def li_packets_path(cfg: MMConfig, day: str,
+                    levels: int = LI_LEVELS) -> Path:
+    """Per-packet Li ingredients parquet for one day (built by
+    ``qr book --li-levels`` via scripts/build_li.py)."""
+    return (cfg.store / "li_packets" / f"levels={levels}"
+            / f"market={cfg.market}" / f"date={day}" / "part-0.parquet")
 
 
 def li_ingredients(fr: dict, cfg: MMConfig, day: str, symbol: str,
-                   lob_file: Path | None = None,
-                   levels: int = LOB_LEVELS) -> dict:
+                   li_file: Path | None = None,
+                   levels: int = LI_LEVELS) -> dict:
     """Per-packet Li ingredients for every candidate delta 1..D.
 
-    KE_k(delta): sum over add/cancel events in packet k of 0.5*s*v^2 for
-    events inside the active area [b-d, a+d] around the PREVIOUS packet's
-    best bid b / ask a (all in ticks). f_bid/f_ask/V_bid/V_ask from the
-    last deep-LOB snapshot <= packet ts (``levels`` levels, built once by
-    scripts/build_deep_lob.py). D = min contiguous tick coverage over the
-    day, capped at DELTA_MAX_CAP.
+    Reads the Rust-exported li_packets file (flat ke_/fb_/fa_/vb_/va_ i
+    columns per packet, all in ticks) and aligns it to the session-filtered
+    packet grid by ts. d_max = min(per-packet tick coverage, DELTA_MAX_CAP,
+    levels) over the day's packets.
     """
+    import pyarrow.compute as pc
+    import pyarrow.dataset as ds
+
     ts, seg = fr["ts"], fr["seg"]
-    bid_t, ask_t = fr["bid"], fr["ask"]
     n = len(ts)
     if n == 0:
         return {"ts": ts, "seg": seg, "mid_ticks": np.empty(0),
@@ -301,178 +307,115 @@ def li_ingredients(fr: dict, cfg: MMConfig, day: str, symbol: str,
                 "va": np.empty((0, 0)),
                 "cum_trades": np.empty(0, np.int64),
                 "cum_trvol": np.empty(0, np.int64), "d_max": 0}
-    # previous packet's book within the same segment (book BEFORE events)
     prev_same = np.diff(seg, prepend=seg[0] - 1) == 0
-    prev_b = np.where(prev_same, np.r_[bid_t[0], bid_t[:-1]], bid_t)
-    prev_a = np.where(prev_same, np.r_[ask_t[0], ask_t[:-1]], ask_t)
 
-    if lob_file is None:
-        lob_file = deep_lob_path(cfg, day, levels)
-    if not lob_file.exists():
+    if li_file is None:
+        li_file = li_packets_path(cfg, day, levels)
+    if not li_file.exists():
         raise FileNotFoundError(
-            f"deep LOB snapshot missing: {lob_file}\n"
+            f"li packets missing: {li_file}\n"
             f"build it first: python/.venv/Scripts/python.exe "
-            f"scripts/build_deep_lob.py --dates {day} "
+            f"scripts/build_li.py --dates {day} "
             f"--symbols {symbol} --levels {levels}")
-    lob = _load_lob(lob_file, symbol, int(ts[0]), int(ts[-1]), levels)
-    if len(lob["ts"]) == 0:
+    table = ds.dataset(str(li_file), format="parquet").to_table(
+        columns=["ts_ns", "cov"], filter=pc.field("symbol") == symbol)
+    if table.num_rows == 0:
         raise ValueError(
-            f"symbol {symbol} not in {lob_file}; rebuild with "
-            f"scripts/build_deep_lob.py --symbols including {symbol}")
-    si = np.searchsorted(lob["ts"], ts, "right") - 1
-    has = si >= 0
-    si_c = np.clip(si, 0, None)
-    tick_sc = cfg.tick_scaled(symbol)
-    bp = lob["bid_px"][si_c] / tick_sc
-    ap = lob["ask_px"][si_c] / tick_sc
-    bq = lob["bid_qty"][si_c].astype(np.float64)
-    aq = lob["ask_qty"][si_c].astype(np.float64)
-    snap_b1 = np.where(has, bp[:, 0], bid_t)
-    snap_a1 = np.where(has, ap[:, 0], ask_t)
-    # contiguous tick depth covered by the stored levels
-    cov_b = np.where(has, snap_b1 - bp[:, -1], np.inf)
-    cov_a = np.where(has, ap[:, -1] - snap_a1, np.inf)
-    cov = np.minimum(cov_b, cov_a)
-    cov_pk = np.where(np.isfinite(cov), cov, DELTA_MAX_CAP)
-    d_max = int(max(1, min(DELTA_MAX_CAP, cov_pk.min() if n else 1)))
+            f"symbol {symbol} not in {li_file}; rebuild with "
+            f"scripts/build_li.py --symbols including {symbol}")
+    li_ts = table["ts_ns"].to_numpy().astype("datetime64[ns]").astype(np.int64)
+    cov_file = table["cov"].to_numpy().astype(np.int64)
+    order = np.argsort(li_ts, kind="stable")
+    li_ts, cov_file = li_ts[order], cov_file[order]
+    pos = np.searchsorted(li_ts, ts, "left")
+    ok = (pos < len(li_ts)) & (li_ts[np.clip(pos, 0, None)] == ts)
+    if not ok.all():
+        raise ValueError(
+            f"{int((~ok).sum())} packet ts of {symbol} {day} missing in "
+            f"{li_file}: packet grid mismatch")
+    sel = order[pos]                      # file-row index per packet
+    cov = cov_file[pos]
+    d_max = int(max(1, min(DELTA_MAX_CAP, levels,
+                           int(cov.min()) if n else 1)))
 
-    # per-packet potential forces AND volume-in-depth for delta = 1..d_max
-    fb = np.zeros((n, d_max)); fa = np.zeros((n, d_max))
-    vb = np.zeros((n, d_max)); va = np.zeros((n, d_max))
-    db = snap_b1[:, None] - bp          # distance of level l below best bid
-    da = ap - snap_a1[:, None]          # distance above best ask
-    for di in range(1, d_max + 1):
-        mb = (db <= di) & np.isfinite(db)
-        ma = (da <= di) & np.isfinite(da)
-        fb[:, di - 1] = (bq * np.where(mb, db + di, 0.0)).sum(1)
-        fa[:, di - 1] = (aq * np.where(ma, da + di, 0.0)).sum(1)
-        vb[:, di - 1] = np.where(mb, bq, 0.0).sum(1)
-        va[:, di - 1] = np.where(ma, aq, 0.0).sum(1)
+    cols = [f"{p}_{i}" for p in ("ke", "fb", "fa", "vb", "va")
+            for i in range(1, d_max + 1)]
+    table = ds.dataset(str(li_file), format="parquet").to_table(
+        columns=cols, filter=pc.field("symbol") == symbol)
 
-    # KE per packet per delta from session events (ADD/CANCEL only)
-    tape, kev = fr["tape"], fr["keep_ev"]
-    pk = fr["ev_pkt"]
-    act = tape.action[kev]
-    side = tape.side[kev]
-    prc = tape.price[kev].astype(np.float64) / cfg.tick_scaled(symbol)
-    vol = tape.volume[kev].astype(np.float64)
-    ok_ev = pk >= 0
-    pk, act, side, prc, vol = pk[ok_ev], act[ok_ev], side[ok_ev], prc[ok_ev], vol[ok_ev]
-    pb = prev_b[np.clip(pk, 0, n - 1)]
-    pa = prev_a[np.clip(pk, 0, n - 1)]
-    is_ac = (act == ADD) | (act == CANCEL)
-    ke = np.zeros((n, d_max))
-    for di in range(1, d_max + 1):
-        vel_b = prc - (pb - di)
-        vel_a = (pa + di) - prc
-        inb = is_ac & (side == BID) & (vel_b >= 0)
-        ina = is_ac & (side == ASK) & (vel_a >= 0)
-        contrib = np.where(inb, 0.5 * vol * vel_b * vel_b, 0.0) \
-                + np.where(ina, 0.5 * vol * vel_a * vel_a, 0.0)
-        np.add.at(ke[:, di - 1], pk, contrib)
+    def arr(prefix: str) -> np.ndarray:
+        return np.stack([table[f"{prefix}_{i}"].to_numpy()
+                         for i in range(1, d_max + 1)], axis=1)[sel]
 
     dmid = np.where(prev_same, np.r_[np.nan, np.diff(fr["mid"])], np.nan)
     return {"ts": ts, "seg": seg, "mid_ticks": fr["mid"].copy(),
-            "dmid_ticks": dmid, "cov": cov_pk.astype(np.int64),
-            "ke": ke, "fb": fb, "fa": fa, "vb": vb, "va": va,
+            "dmid_ticks": dmid, "cov": cov.astype(np.int64),
+            "ke": arr("ke"), "fb": arr("fb"), "fa": arr("fa"),
+            "vb": arr("vb"), "va": arr("va"),
             "cum_trades": fr["cum_trades"], "cum_trvol": fr["cum_trvol"],
             "d_max": d_max}
 
 
-def trailing_sum(pkt_ts: np.ndarray, val: np.ndarray,
-                 q_ts: np.ndarray, win_ns: int) -> np.ndarray:
-    """Sum of per-packet ``val`` (NaN->0) with ts in (q-win, q]."""
-    cs = np.r_[0.0, np.cumsum(np.where(np.isfinite(val), val, 0.0))]
-    hi = np.searchsorted(pkt_ts, q_ts, "right")
-    lo = np.searchsorted(pkt_ts, q_ts - win_ns, "right")
-    return cs[hi] - cs[lo]
-
-
 def build_day(cfg: MMConfig, day: str, symbol: str,
-              prev_day: str | None = None) -> tuple[pl.DataFrame, pl.DataFrame, dict]:
-    """Build the cached (marks, li) frames for one symbol-day."""
+              prev_day: str | None = None):
+    """Build the cached (marks, li, trades) frames for one symbol-day.
+
+    marks = 1-second grid (ts, seg, mid) used ONLY for delta calibration
+    (paper eq.7); trades = per-aggressive-order clock with mid/r/H/flat;
+    li = per-packet thermodynamic ingredients for delta = 1..d_max.
+    """
     fr = packet_frame(cfg, day, symbol, prev_day)
     ts, seg, valid = fr["ts"], fr["seg"], fr["valid"]
 
     mk_ts, mk_seg = mark_grid(ts, seg, valid)
     mid_m = asof_in_seg(ts[valid], seg[valid], fr["mid_px"][valid],
                         mk_ts, mk_seg)
-    r1 = np.full(len(mk_ts), np.nan)
-    same = np.diff(mk_seg, prepend=mk_seg[0] - 1) == 0
-    ok1 = same[1:] & np.isfinite(mid_m[1:]) & np.isfinite(mid_m[:-1])
-    r1[1:][ok1] = 1e4 * np.diff(np.log(np.where(mid_m > 0, mid_m, np.nan)))[ok1]
-    r1[~same] = np.nan
+    marks = pl.DataFrame({"ts": mk_ts, "seg": mk_seg, "mid": mid_m})
 
-    cols = {
-        "ts": mk_ts, "seg": mk_seg,
-        "hour_msk": ((mk_ts + MSK_OFFSET_NS) // (3600 * NS_PER_S)) % 24,
-        "mid": mid_m, "r1": r1,
-    }
-    # deduped trade volume per mark-second (causal)
-    trvol_pkt = np.diff(np.r_[np.int64(0), fr["cum_trvol"]]) * valid
-    vol_s = trailing_sum(ts, trvol_pkt.astype(float), mk_ts, NS_PER_S)
-    cols["vol_s"] = vol_s
-    cols["H120"] = mark_entropy(mk_ts, mk_seg, mid_m, vol_s)
-    tr_ts, tr_seg, H_tr = trade_entropy(fr)
-    cols["Htc120"] = asof_in_seg(tr_ts, tr_seg, H_tr, mk_ts, mk_seg)
-    last_tr = asof_in_seg(tr_ts, tr_seg, tr_ts.astype(float), mk_ts, mk_seg)
-    cols["tc_age_s"] = (mk_ts - last_tr) / NS_PER_S
-    is_tr = np.diff(np.r_[np.int64(0), fr["cum_trades"]]) > 0
-    is_tr &= fr["valid"]
-    tr_mid = fr["mid_px"][is_tr]
-    dtr = np.diff(tr_mid, prepend=np.nan)
-    dtr[np.r_[True, np.diff(tr_seg) != 0]] = np.nan
-    cols["tc_flat"] = asof_in_seg(tr_ts, tr_seg, (dtr == 0).astype(float),
-                                  mk_ts, mk_seg)
+    tr = trades_frame(fr)
+    if tr.height:
+        H = trade_entropy(tr["mid"].to_numpy(), tr["vol"].to_numpy(),
+                          tr["ts"].to_numpy(), tr["seg"].to_numpy(),
+                          w=ENT_W)
+        fs = flat_share(tr["r"].to_numpy(), tr["seg"].to_numpy(), w=ENT_W)
+        tr = tr.with_columns(pl.Series("H", H), pl.Series("flat120", fs))
 
     li = li_ingredients(fr, cfg, day, symbol)
     pts = li["ts"]
-    # LV: mean over packets in (t-10s, t] of dmid^2 (ticks)
-    cs_dm = np.where(np.isfinite(li["dmid_ticks"]), li["dmid_ticks"], 0.0)
-    hi = np.searchsorted(pts, mk_ts, "right")
-    lo = np.searchsorted(pts, mk_ts - LV_WIN_NS, "right")
-    cnt = np.maximum(hi - lo, 1)
-    cols["lv_10"] = np.sqrt(trailing_sum(pts, cs_dm ** 2, mk_ts, LV_WIN_NS) / cnt)
-    cols["n_ev_10"] = (np.searchsorted(fr["ev_ts"], mk_ts, "right")
-                       - np.searchsorted(fr["ev_ts"], mk_ts - LV_WIN_NS, "right")).astype(np.int64)
-    # deduped trade event timestamps (session-filtered already via keep_ev)
-    tape = fr["tape"]; kev = fr["keep_ev"]; kleg = clocks.dedupe_trade_legs(tape)
-    tr_ts_ev = tape.ts[kev & kleg & (tape.action == TRADE) & (tape.trade_id != -1)]
-    cols["n_tr_10"] = (np.searchsorted(tr_ts_ev, mk_ts, "right")
-                       - np.searchsorted(tr_ts_ev, mk_ts - LV_WIN_NS, "right")).astype(np.int64)
-
-    marks = pl.DataFrame(cols).with_columns(
-        pl.lit(day).alias("date"), pl.lit(symbol).alias("symbol"))
     li_df = pl.DataFrame({
         "ts": pts, "seg": li["seg"], "mid_ticks": li["mid_ticks"],
         "dmid_ticks": li["dmid_ticks"], "cov": li["cov"],
-        "cum_trades": li["cum_trades"], "cum_trvol": li["cum_trvol"],
+        "cum_ev": fr["cum_events"],
         "ke": [list(map(float, r)) for r in li["ke"]],
         "fb": [list(map(float, r)) for r in li["fb"]],
         "fa": [list(map(float, r)) for r in li["fa"]],
         "vb": [list(map(float, r)) for r in li["vb"]],
         "va": [list(map(float, r)) for r in li["va"]],
     }).with_columns(pl.lit(day).alias("date"), pl.lit(symbol).alias("symbol"))
+    marks = marks.with_columns(
+        pl.lit(day).alias("date"), pl.lit(symbol).alias("symbol"))
+    tr = tr.with_columns(
+        pl.lit(day).alias("date"), pl.lit(symbol).alias("symbol"))
     meta = {"date": day, "symbol": symbol, "d_max": li["d_max"],
             "n_gap_splits": fr["n_gap_splits"],
             "gap_s_removed": fr["gap_s_removed"],
             "n_dropped_session": fr["n_dropped_session"],
             "tradable_s": fr["tradable_s"],
             "n_marks": int(len(mk_ts)), "n_packets": int(len(pts)),
-            "n_events": fr["n_events_total"], "n_trades": fr["n_trades_total"]}
-    return marks, li_df, meta
+            "n_events": fr["n_events_total"], "n_trades": tr.height,
+            "n_tr_events": fr["n_trades_total"]}
+    return marks, li_df, tr, meta
 
 
 # ------------------------------------------------------------------- cache
 
-def vol_params(ent_win: str = ENT_WIN, lv_win_ns: int = LV_WIN_NS,
-               g_win_ns: int = G_WIN_NS, horizons=HORIZONS_S,
+def vol_params(ent_w: int = ENT_W, g_win_ns: int = G_WIN_NS,
+               n_trades: int = N_TRADES,
                delta_cap: int = DELTA_MAX_CAP) -> str:
     payload = {"vol": VOL_VERSION, "grid": clocks.GRID_VERSION,
-               "gap_s": clocks.GAP_SPLIT_S, "ent_w": ent_win,
-               "lv_win_ns": lv_win_ns, "g_win_ns": g_win_ns,
-               "horizons_s": list(horizons), "delta_cap": delta_cap,
-               "lob_levels": LOB_LEVELS}
+               "gap_s": clocks.GAP_SPLIT_S, "ent_w": ent_w,
+               "g_win_ns": g_win_ns, "n_trades": n_trades,
+               "delta_cap": delta_cap, "li_levels": LI_LEVELS}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -481,132 +424,156 @@ def vol_dir(cfg: MMConfig, phash: str | None = None) -> Path:
 
 
 def _write_day_cache(cfg: MMConfig, phash: str | None, day: str,
-                     symbol: str, marks, li_df, meta: dict) -> None:
+                     symbol: str, marks, li_df, tr, meta: dict) -> None:
     d = vol_dir(cfg, phash)
     d.mkdir(parents=True, exist_ok=True)
     marks.write_parquet(d / f"{symbol}_{day}_marks.parquet")
     li_df.write_parquet(d / f"{symbol}_{day}_li.parquet")
+    tr.write_parquet(d / f"{symbol}_{day}_trades.parquet")
     (d / f"{symbol}_{day}_meta.json").write_text(json.dumps(meta))
-
-
-def deep_lob_path(cfg: MMConfig, day: str,
-                  levels: int = LOB_LEVELS) -> Path:
-    """Deep-LOB snapshot parquet for one day (built by
-    scripts/build_deep_lob.py, stored under the store's lob_deep dir)."""
-    return (cfg.store / "lob_deep" / f"levels={levels}"
-            / f"market={cfg.market}" / f"date={day}" / "part-0.parquet")
 
 
 def day_frames(cfg: MMConfig, day: str, symbol: str,
                prev_day: str | None = None, phash: str | None = None,
                verbose: bool = True):
-    """Cached build of (marks, li, meta) for one symbol-day."""
+    """Cached build of (marks, li, trades, meta) for one symbol-day."""
     d = vol_dir(cfg, phash)
     pm = d / f"{symbol}_{day}_marks.parquet"
     pl_ = d / f"{symbol}_{day}_li.parquet"
+    pt = d / f"{symbol}_{day}_trades.parquet"
     pj = d / f"{symbol}_{day}_meta.json"
-    if pm.exists() and pl_.exists():
+    if pm.exists() and pl_.exists() and pt.exists():
         meta = json.loads(pj.read_text()) if pj.exists() else {}
-        return pl.read_parquet(pm), pl.read_parquet(pl_), meta
+        return (pl.read_parquet(pm), pl.read_parquet(pl_),
+                pl.read_parquet(pt), meta)
     t0 = time.time()
-    marks, li_df, meta = build_day(cfg, day, symbol, prev_day)
-    _write_day_cache(cfg, phash, day, symbol, marks, li_df, meta)
+    marks, li_df, tr, meta = build_day(cfg, day, symbol, prev_day)
+    _write_day_cache(cfg, phash, day, symbol, marks, li_df, tr, meta)
     if verbose:
         print(f"[vol] {symbol} {day}: {meta['n_events']} events, "
-              f"{meta['n_packets']} packets, {meta['n_marks']} marks, "
+              f"{meta['n_packets']} packets, {meta['n_trades']} trades, "
               f"d_max={meta['d_max']} in {time.time()-t0:.1f}s")
-    return marks, li_df, meta
+    return marks, li_df, tr, meta
 
 
 # ------------------------------------------------------------------ targets
 
-def decision_rows(marks: pl.DataFrame, h_s: int) -> pl.DataFrame:
-    """Decision grid: row t = seg_start + j*H is the DECISION time (window
-    start; features are taken at t), target RV_H = sum of r1^2 over
-    (t, t+H] with the window fully inside the segment."""
-    m = marks.sort("ts")
-    ts = m["ts"].to_numpy(); sg = m["seg"].to_numpy()
-    mid = m["mid"].to_numpy(); r1 = m["r1"].to_numpy()
-    rows = []
-    H = h_s * NS_PER_S
-    start = np.flatnonzero(np.r_[True, np.diff(sg) != 0])
-    end = np.r_[start[1:] - 1, len(sg) - 1] if len(start) else start
-    cs_r2 = np.r_[0.0, np.cumsum(np.where(np.isfinite(r1), r1, 0.0) ** 2)]
-    cs_nan = np.r_[0, np.cumsum(~np.isfinite(r1))]
-    cs_mid_nan = np.r_[0, np.cumsum(~np.isfinite(mid))]
-    for a, b in zip(start, end):
-        t0 = ts[a]
-        k = 1
-        while t0 + k * H <= ts[b]:
-            t_start, t_end = t0 + (k - 1) * H, t0 + k * H
-            # r1 at mark m covers (m-1s, m]: window (t, t+H] wants marks > t
-            i0 = np.searchsorted(ts, t_start, "right")
-            i1 = np.searchsorted(ts, t_end, "right")
-            rv = cs_r2[i1] - cs_r2[i0]
-            n_nan = (cs_nan[i1] - cs_nan[i0]) + (cs_mid_nan[i1] - cs_mid_nan[i0])
-            if n_nan == 0 and i1 - i0 > 0:
-                j0 = np.searchsorted(ts, t_start, "right") - 1
-                j1 = np.searchsorted(ts, t_end, "right") - 1
-                r_h = (1e4 * np.log(mid[j1] / mid[j0])
-                       if j0 >= a and mid[j0] > 0 and mid[j1] > 0 else np.nan)
-                rows.append({"t": int(t_start), "seg": int(sg[a]),
-                             "rv": float(rv), "r_h": float(r_h), "i0": int(i0)})
-            k += 1
-    return pl.DataFrame(rows) if rows else pl.DataFrame(
-        schema={"t": pl.Int64, "seg": pl.Int64, "rv": pl.Float64,
-                "r_h": pl.Float64, "i0": pl.Int64})
-
-
-def feature_rows(marks: pl.DataFrame, li: pl.DataFrame | None,
-                 h_s: int, delta: int | None = None,
+def feature_rows(tr: pl.DataFrame, li: pl.DataFrame | None,
+                 n: int = N_TRADES, delta: int | None = None,
                  g: float | None = None) -> pl.DataFrame:
-    """Decision rows for one day: target + all model features at t.
-
-    Columns: t, seg, rv, r_h, mid_t, ret_trail (log-mid over (t-H, t]),
-    hour_msk, H120, Htc120, tc_age_s, lv_10, n_ev_10, dS10
-    (Li NaN if li/delta/g missing).
+    """Decision rows on the trade clock: one row per LAST trade of each
+    packet. Target RV_n(i) = sum r_j^2 over trades i+1..i+n inside the
+    segment (row dropped if the window crosses a segment or hits NaN r);
+    r_h = signed sum over the same window; dur_s = ts_{i+n} - ts_i;
+    n_ev = raw events with ts in (ts_i, ts_{i+n}].
+    Features at i (ts <= ts_i): H, flat120, ret_trail = log mid over the
+    last n trades, dS/LV over packets with ts in (ts_{i-n}, ts_i]
+    (NaN if li/delta/g missing), mid_t, hour_msk.
     """
-    d = decision_rows(marks, h_s)
-    if d.is_empty():
-        return d.with_columns([
-            pl.lit(np.nan).alias(c) for c in
-            ("mid_t", "ret_trail", "hour_msk", "H120", "Htc120", "tc_age_s",
-             "vol_s", "tc_flat", "lv_10", "n_ev_10", "dS10")])
-    ts = marks["ts"].to_numpy(); sg = marks["seg"].to_numpy()
-    mid = marks["mid"].to_numpy()
-    t = d["t"].to_numpy()
-    i = np.searchsorted(ts, t, "right") - 1          # mark at t (window start)
-    ok_i = (i >= 0) & (sg[np.clip(i, 0, None)] == d["seg"].to_numpy())
-    i_p = np.searchsorted(ts, t - h_s * NS_PER_S, "right") - 1
-    ok_p = (i_p >= 0) & (sg[np.clip(i_p, 0, None)] == d["seg"].to_numpy())
-    mid_t = np.where(ok_i, mid[np.clip(i, 0, None)], np.nan)
-    mid_p = np.where(ok_p, mid[np.clip(i_p, 0, None)], np.nan)
+    schema = {"t": pl.Int64, "seg": pl.Int64, "i": pl.Int64,
+              "rv": pl.Float64, "r_h": pl.Float64, "dur_s": pl.Float64,
+              "n_ev": pl.Float64, "ret_trail": pl.Float64,
+              "mid_t": pl.Float64, "hour_msk": pl.Int64,
+              "H": pl.Float64, "flat120": pl.Float64,
+              "dS": pl.Float64, "lv": pl.Float64, "n_pkt": pl.Int64}
+    if tr is None or tr.height == 0:
+        return pl.DataFrame(schema=schema)
+    ts = tr["ts"].to_numpy(); sg = tr["seg"].to_numpy()
+    pkt = tr["pkt"].to_numpy(); mid = tr["mid"].to_numpy()
+    r = tr["r"].to_numpy()
+    m = len(ts)
+    is_dec = np.r_[pkt[1:] != pkt[:-1], True]      # last trade per packet
+    dec = np.flatnonzero(is_dec)
+    i2 = dec + n
+    cs_r2 = np.r_[0.0, np.cumsum(np.where(np.isfinite(r), r, 0.0) ** 2)]
+    cs_r = np.r_[0.0, np.cumsum(np.where(np.isfinite(r), r, 0.0))]
+    cs_nan = np.r_[0, np.cumsum(~np.isfinite(r))]
+    ok = i2 < m
+    same = np.zeros(len(dec), bool); same[ok] = sg[i2[ok]] == sg[dec[ok]]
+    i2c = np.clip(i2 + 1, 0, m)
+    n_nan = cs_nan[i2c] - cs_nan[dec + 1]
+    keep = ok & same & (n_nan == 0)
+    dec, i2 = dec[keep], i2[keep]
+    if len(dec) == 0:
+        return pl.DataFrame(schema=schema)
+    rv = cs_r2[i2 + 1] - cs_r2[dec + 1]
+    rh = cs_r[i2 + 1] - cs_r[dec + 1]
+    dur = (ts[i2] - ts[dec]) / NS_PER_S
+    mid_t = mid[dec]
+    ip = dec - n
+    has_p = (ip >= 0) & (sg[np.clip(ip, 0, None)] == sg[dec])
+    mid_p = np.where(has_p, mid[np.clip(ip, 0, None)], np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):
         ret_trail = np.where((mid_t > 0) & (mid_p > 0),
                              1e4 * np.log(mid_t / mid_p), np.nan)
-    feat = lambda col: np.where(ok_i, marks[col].to_numpy()[np.clip(i, 0, None)], np.nan)
-    dS10 = np.full(len(t), np.nan)
-    if li is not None and delta is not None and g is not None:
-        dS10 = np.where(ok_i, dS_at_marks(li, t, delta, g), np.nan)
-    return d.with_columns(
-        pl.Series("mid_t", mid_t), pl.Series("ret_trail", ret_trail),
-        pl.Series("hour_msk", feat("hour_msk")),
-        pl.Series("H120", feat("H120")), pl.Series("Htc120", feat("Htc120")),
-        pl.Series("tc_age_s", feat("tc_age_s")),
-        pl.Series("vol_s", feat("vol_s")),
-        pl.Series("tc_flat", feat("tc_flat")),
-        pl.Series("lv_10", feat("lv_10")),
-        pl.Series("n_ev_10", feat("n_ev_10")), pl.Series("dS10", dS10))
+    # Li window: packets with ts in (ts_{i-n}, ts_i]
+    dS = np.full(len(dec), np.nan); lv = np.full(len(dec), np.nan)
+    n_ev = np.full(len(dec), np.nan); n_pkt = np.zeros(len(dec), np.int64)
+    if li is not None and li.height:
+        lts = li["ts"].to_numpy()
+        hi = np.searchsorted(lts, ts[dec], "right")
+        lo = np.where(has_p, np.searchsorted(
+            lts, ts[np.clip(ip, 0, None)], "right"), hi)
+        n_pkt = (hi - lo).astype(np.int64)
+        dm = li["dmid_ticks"].to_numpy()
+        cs_dm2 = np.r_[0.0, np.cumsum(np.where(np.isfinite(dm), dm * dm, 0.0))]
+        cnt = np.maximum(hi - lo, 1)
+        lv = np.sqrt((cs_dm2[hi] - cs_dm2[lo]) / cnt)
+        ce = li["cum_ev"].to_numpy()
+        ce_ext = np.r_[np.int64(0), ce]
+        n_ev = (ce_ext[np.clip(hi, 0, len(ce))]
+                - ce_ext[np.clip(lo, 0, len(ce))]).astype(np.float64)
+        if delta is not None and g is not None:
+            cs_dS = np.r_[0.0, np.cumsum(np.nan_to_num(
+                packet_dS(li, delta, g), nan=0.0))]
+            dS = cs_dS[hi] - cs_dS[lo]
+    out = pl.DataFrame({
+        "t": ts[dec], "seg": sg[dec], "i": dec.astype(np.int64),
+        "rv": rv, "r_h": rh, "dur_s": dur, "n_ev": n_ev,
+        "ret_trail": ret_trail, "mid_t": mid_t,
+        "hour_msk": ((ts[dec] + MSK_OFFSET_NS) // (3600 * NS_PER_S)) % 24,
+        "dS": dS, "lv": lv, "n_pkt": n_pkt})
+    if "H" in tr.columns:
+        out = out.with_columns(pl.Series("H", tr["H"].to_numpy()[dec]))
+    if "flat120" in tr.columns:
+        out = out.with_columns(
+            pl.Series("flat120", tr["flat120"].to_numpy()[dec]))
+    return out
 
 
 # -------------------------------------------------------------- Li features
 
+def _li_arrays(li: pl.DataFrame) -> dict[str, np.ndarray]:
+    """Stacked (n, d_max) ingredient matrices for a li frame.
+
+    The (n, d_max) stacking of the list columns is cached on the frame
+    object -- callers like fit_delta/delta_corr_curve loop over delta and
+    would otherwise re-stack the same columns each pass.
+    """
+    arrs = getattr(li, "_li_np", None)
+    if arrs is None:
+        n = li.height
+        arrs = {k: np.stack(li[k].to_list()) if n else np.empty((0, 0))
+                for k in ("ke", "fb", "fa", "vb", "va")}
+        li._li_np = arrs
+    return arrs
+
+
+def _asof_index(src_ts: np.ndarray, src_seg: np.ndarray,
+                q_ts: np.ndarray, q_seg: np.ndarray
+                ) -> tuple[np.ndarray, np.ndarray]:
+    """(index of last src row <= q, whether it is inside q's segment)."""
+    idx = np.searchsorted(src_ts, q_ts, "right") - 1
+    hit = (idx >= 0) & (idx < len(src_seg))
+    hit[hit] &= src_seg[idx[hit]] == q_seg[hit]
+    return np.clip(idx, 0, None), hit
+
+
 def packet_T(li: pl.DataFrame, delta: int, g: float) -> np.ndarray:
     """T_k = KE_k(delta) + g*(f_bid+f_ask)(delta) per packet (delta<=d_max)."""
-    ke = np.stack(li["ke"].to_list())[:, delta - 1]
-    fb = np.stack(li["fb"].to_list())[:, delta - 1]
-    fa = np.stack(li["fa"].to_list())[:, delta - 1]
-    return ke + g * (fb + fa)
+    a = _li_arrays(li)
+    return a["ke"][:, delta - 1] + g * (a["fb"][:, delta - 1]
+                                       + a["fa"][:, delta - 1])
 
 
 def packet_dS(li: pl.DataFrame, delta: int, g: float) -> np.ndarray:
@@ -623,40 +590,48 @@ def packet_dS(li: pl.DataFrame, delta: int, g: float) -> np.ndarray:
 def mark_f(li: pl.DataFrame, marks_ts: np.ndarray, marks_seg: np.ndarray,
            delta: int) -> np.ndarray:
     """f_bid+f_ask of the last packet <= mark, same segment."""
-    fb = np.stack(li["fb"].to_list())[:, delta - 1]
-    fa = np.stack(li["fa"].to_list())[:, delta - 1]
+    a = _li_arrays(li)
     return asof_in_seg(li["ts"].to_numpy(), li["seg"].to_numpy(),
-                       fb + fa, marks_ts, marks_seg)
+                       a["fb"][:, delta - 1] + a["fa"][:, delta - 1],
+                       marks_ts, marks_seg)
 
 
 def mark_aqv(li: pl.DataFrame, marks_ts: np.ndarray, marks_seg: np.ndarray,
              delta: int) -> np.ndarray:
     """AQV(delta) = V_bid + V_ask (eq.8) of the last packet <= mark."""
-    vb = np.stack(li["vb"].to_list())[:, delta - 1]
-    va = np.stack(li["va"].to_list())[:, delta - 1]
+    a = _li_arrays(li)
     return asof_in_seg(li["ts"].to_numpy(), li["seg"].to_numpy(),
-                       vb + va, marks_ts, marks_seg)
+                       a["vb"][:, delta - 1] + a["va"][:, delta - 1],
+                       marks_ts, marks_seg)
 
 
 def delta_corr_curve(marks_list: list[pl.DataFrame],
                      li_list: list[pl.DataFrame],
                      d_max: int) -> np.ndarray:
     """Pooled corr(dmid_1s, dAQV_1s) for delta = 1..d_max (paper Fig.1b)."""
-    dm_parts, dV_parts = [], [[] for _ in range(d_max)]
+    dm_parts, dV_parts = [], []
     for marks, li in zip(marks_list, li_list):
         ts = marks["ts"].to_numpy(); sg = marks["seg"].to_numpy()
         mid = marks["mid"].to_numpy()
         same = np.diff(sg, prepend=sg[0] - 1) == 0
-        dm = np.where(same, np.r_[np.nan, np.diff(mid)], np.nan)
-        dm_parts.append(dm)
-        for delta in range(1, d_max + 1):
-            V = mark_aqv(li, ts, sg, delta)
-            dV_parts[delta - 1].append(
-                np.where(same, np.r_[np.nan, np.diff(V)], np.nan))
+        dm_parts.append(np.where(same, np.r_[np.nan, np.diff(mid)], np.nan))
+        # AQV(delta) of the last packet <= mark, all deltas at once
+        a = _li_arrays(li)
+        idx, hit = _asof_index(li["ts"].to_numpy(), li["seg"].to_numpy(),
+                               ts, sg)
+        V = (a["vb"] + a["va"])[idx, :d_max]
+        V[~hit] = np.nan
+        dV = np.where(same[:, None],
+                      np.vstack([np.full((1, V.shape[1]), np.nan),
+                                 np.diff(V, axis=0)]),
+                      np.nan)
+        dV_parts.append(dV)
     dm = np.concatenate(dm_parts)
+    dV_all = np.concatenate(dV_parts) if dV_parts \
+        else np.empty((len(dm), d_max))
     out = np.full(d_max, np.nan)
     for delta in range(1, d_max + 1):
-        dV = np.concatenate(dV_parts[delta - 1])
+        dV = dV_all[:, delta - 1]
         ok = np.isfinite(dm) & np.isfinite(dV)
         if ok.sum() > 10 and np.std(dV[ok]) > 0:
             out[delta - 1] = np.corrcoef(dm[ok], dV[ok])[0, 1]
@@ -678,9 +653,10 @@ def fit_delta(marks_list: list[pl.DataFrame], li_list: list[pl.DataFrame],
 
 def g_ratios(li: pl.DataFrame, delta: int) -> np.ndarray:
     """Per-60s-window sum(KE)/|Delta(f_bid - f_ask)| (adaptation of eq.16)."""
-    ke = np.stack(li["ke"].to_list())[:, delta - 1]
-    fb = np.stack(li["fb"].to_list())[:, delta - 1]
-    fa = np.stack(li["fa"].to_list())[:, delta - 1]
+    a = _li_arrays(li)
+    ke = a["ke"][:, delta - 1]
+    fb = a["fb"][:, delta - 1]
+    fa = a["fa"][:, delta - 1]
     fdiff = fb - fa
     ts, sg = li["ts"].to_numpy(), li["seg"].to_numpy()
     start = np.flatnonzero(np.r_[True, np.diff(sg) != 0])
@@ -702,13 +678,6 @@ def fit_g(li_list: list[pl.DataFrame], delta: int) -> float:
     vals = np.concatenate([g_ratios(li, delta) for li in li_list]) \
         if li_list else np.empty(0)
     return float(np.median(vals)) if len(vals) else 1.0
-
-
-def dS_at_marks(li: pl.DataFrame, marks_ts: np.ndarray,
-                delta: int, g: float, win_ns: int = LV_WIN_NS) -> np.ndarray:
-    """dS over trailing ``win_ns`` summed at each mark."""
-    dS = packet_dS(li, delta, g)
-    return trailing_sum(li["ts"].to_numpy(), dS, marks_ts, win_ns)
 
 
 # ------------------------------------------------------------------- models
@@ -856,38 +825,71 @@ def egarch_forecast(params: dict, r_by_day: list[np.ndarray]) -> list[np.ndarray
     return out
 
 
-def variance_scale(r_by_day: list[np.ndarray],
-                   y_by_day: list[np.ndarray]) -> float:
-    """c = mean(RV_H)/mean(r_H^2) on aligned decision rows; the EWMA/EGARCH
-    variance forecast is reported as c*h of RV_H."""
-    r = np.concatenate(r_by_day); y = np.concatenate(y_by_day)
-    m = np.isfinite(r) & np.isfinite(y)
-    mr = np.mean(r[m] ** 2) if m.any() else np.nan
-    if not np.isfinite(mr) or mr <= 0:
-        return 1.0
-    return float(np.mean(y[m]) / mr)
+def ewma_fc_n(r_by_day: list[np.ndarray], lam: float, init_var: float,
+              n: int = N_TRADES) -> list[np.ndarray]:
+    """EWMA n-trade variance forecast: n * h_{i+1} (h after observing r_i)."""
+    out = []
+    for h in ewma_forecast(r_by_day, lam, init_var):
+        fc = np.full(len(h), np.nan)
+        fc[:-1] = n * h[1:]
+        out.append(fc)
+    return out
 
 
-def ewma_fit_lambda(r_by_day: list[np.ndarray], y_by_day: list[np.ndarray],
-                    lambdas=EWMA_LAMBDAS, init_var: float | None = None,
-                    scale: float = 1.0) -> float:
-    """Choose lambda minimizing train mean QLIKE* of RV vs scaled EWMA var."""
-    flat = np.concatenate([r[np.isfinite(r)] for r in r_by_day]) \
-        if r_by_day else np.array([1.0])
-    init = float(np.nanvar(flat))
-    init = init if np.isfinite(init) and init > 0 else 1.0
-    best_l, best_q = lambdas[0], np.inf
-    for lam in lambdas:
-        h = [f * scale for f in ewma_forecast(r_by_day, lam, init)]
-        y = np.concatenate(y_by_day); hh = np.concatenate(h)
-        m = np.isfinite(y) & np.isfinite(hh) & (hh > 0)
-        q = qlike_star(y[m], hh[m]).mean() if m.any() else np.inf
-        if q < best_q:
-            best_l, best_q = lam, q
-    return float(best_l)
+@njit(cache=True)
+def _egarch_fc_n(w, b, a, g, r, lens, n):
+    """Sum of EGARCH h_{i+1..i+n} at each trade i (day-reset recursion;
+    extrapolated steps use E[z]=E[|z|-c]=0)."""
+    e_abs = np.sqrt(2 / np.pi)
+    out = np.full(len(r), np.nan)
+    pos = 0
+    for d in range(len(lens)):
+        lh = w / (1 - b) if abs(b) < 0.999 else 0.0
+        lh = max(-50.0, min(50.0, lh))
+        for _ in range(lens[d]):
+            rt = r[pos]
+            if np.isfinite(rt):
+                z = rt / np.exp(0.5 * lh)
+                lh = w + b * lh + a * (abs(z) - e_abs) + g * z
+            else:
+                lh = w + b * lh + a * (0 - e_abs)
+            lh = max(-50.0, min(50.0, lh))
+            lhk = lh; s = 0.0
+            for k in range(n):
+                if k > 0:
+                    lhk = w + b * lhk
+                    lhk = max(-50.0, min(50.0, lhk))
+                s += np.exp(lhk)
+            out[pos] = s
+            pos += 1
+    return out
+
+
+def egarch_forecast_n(params: dict, r_by_day: list[np.ndarray],
+                      n: int = N_TRADES) -> list[np.ndarray]:
+    """n-trade-ahead variance sum forecasts, day-reset recursion."""
+    w, b, a, g = (params["omega"], params["beta"], params["alpha"],
+                  params["gamma"])
+    r, lens = _flat_days(r_by_day)
+    fc = _egarch_fc_n(w, b, a, g, r, lens, n)
+    out, pos = [], 0
+    for n_ in lens:
+        out.append(fc[pos:pos + n_]); pos += n_
+    return out
+
+
+def model_input(rows: pl.DataFrame, tr: pl.DataFrame) -> dict:
+    """fit_models input for one day: decision rows + full trade sequence."""
+    return {"rows": rows, "r": np.asarray(tr["r"], float),
+            "i": rows["i"].to_numpy().astype(np.int64)}
 
 
 # ------------------------------------------------------------------- scoring
+
+def _stack_rows(days: list[dict], col: str) -> np.ndarray:
+    return np.concatenate([d["rows"][col].to_numpy() for d in days]) \
+        if days else np.empty(0)
+
 
 def _stack(dfs: list[pl.DataFrame], col: str) -> np.ndarray:
     return np.concatenate([d[col].to_numpy() for d in dfs]) \
@@ -907,86 +909,96 @@ def _bucket_means(x_tr: np.ndarray, y_tr: np.ndarray,
     return means
 
 
-def fit_models(train: list[pl.DataFrame], test: list[pl.DataFrame],
-               n_starts: int = 8, seed: int = 0) -> tuple[pd.DataFrame, dict]:
-    """Fit all models on train decision rows, forecast test rows.
+def fit_models(train: list[dict], test: list[dict],
+               n: int = N_TRADES, n_starts: int = 8,
+               seed: int = 0) -> tuple[pd.DataFrame, dict]:
+    """Fit all models on train days, forecast test decision rows.
 
-    Returns (predictions DataFrame [model,date,t,h], params dict). h is NaN
-    where a model is undefined on the row (missing feature) -- callers
-    intersect. Models: NULL, EWMA, EGARCH, SINGHA1S_Q, SINGHA1S_FLAG,
-    SINGHATC_Q, SINGHATC_FLAG, LI_OLS, LI_Q.
+    Each day is model_input(rows, trades): {"rows", "r", "i"} where r is
+    the full per-trade return array and i the trade index of each row.
+    Returns (predictions DataFrame [model,date,t,h], params dict); h is
+    NaN where a model is undefined on the row -- callers intersect.
+    Models: NULL, EWMA, EGARCH, SINGHA_Q, SINGHA_FLAG, LI_OLS, LI_Q.
     """
-    r_tr = [d["r_h"].to_numpy() for d in train]
-    y_tr = [d["rv"].to_numpy() for d in train]
-    H_tr = _stack(train, "H120"); C_tr = _stack(train, "Htc120")
-    S_tr = _stack(train, "dS10")
-    r_te = [d["r_h"].to_numpy() for d in test]
-    y_te = [d["rv"].to_numpy() for d in test]
-    H_te = [d["H120"].to_numpy() for d in test]
-    C_te = [d["Htc120"].to_numpy() for d in test]
-    S_te = [d["dS10"].to_numpy() for d in test]
+    def cols(d, name):
+        return [x["rows"][name].to_numpy() for x in d]
 
-    ycat = np.concatenate(y_tr) if y_tr else np.array([0.0])
-    mean_rv = float(np.nanmean(ycat))
-    c = variance_scale(r_tr, y_tr)
-    init_var = float(np.nanmean(np.concatenate(r_tr) ** 2)) \
-        if len(r_tr) else mean_rv
-    if not np.isfinite(init_var) or init_var <= 0:
-        init_var = mean_rv / c if c > 0 else mean_rv
+    r_tr = [d["r"] for d in train]; i_tr = [d["i"] for d in train]
+    y_tr = cols(train, "rv")
+    H_tr = _stack_rows(train, "H"); S_tr = _stack_rows(train, "dS")
+    r_te = [d["r"] for d in test]; i_te = [d["i"] for d in test]
+    ytr = np.concatenate(y_tr) if y_tr else np.array([0.0])
+    mean_rv = float(np.nanmean(ytr))
+
+    flat_r = np.concatenate([r[np.isfinite(r)] for r in r_tr])         if r_tr else np.array([1.0])
+    init = float(np.nanvar(flat_r))
+    if not np.isfinite(init) or init <= 0:
+        init = float(np.nanmean(ytr)) / n if np.isfinite(mean_rv) else 1.0
+
+    def at_rows(fc_by_day, i_by_day):
+        return np.concatenate([np.asarray(fc[i], float)
+                               for fc, i in zip(fc_by_day, i_by_day)])
+
+    # EWMA: lambda by train QLIKE* of the calibrated n-trade forecast
+    lam, c_ewma, best_q = EWMA_LAMBDAS[0], 1.0, np.inf
+    for l in EWMA_LAMBDAS:
+        raw = at_rows(ewma_fc_n(r_tr, l, init, n), i_tr)
+        m = np.isfinite(raw) & np.isfinite(ytr) & (raw > 0)
+        if not m.any():
+            continue
+        c = float(np.mean(ytr[m]) / np.mean(raw[m]))
+        q = float(np.mean(qlike_star(ytr[m], c * raw[m])))
+        if q < best_q:
+            lam, c_ewma, best_q = l, c, q
+
+    eg = egarch_fit(r_tr, n_starts=n_starts, seed=seed)
+    raw_eg = at_rows(egarch_forecast_n(eg, r_tr, n), i_tr)
+    m = np.isfinite(raw_eg) & np.isfinite(ytr) & (raw_eg > 0)
+    c_eg = float(np.mean(ytr[m]) / np.mean(raw_eg[m])) if m.any() else 1.0
+    ewma_te = ewma_fc_n(r_te, lam, init, n)
+    eg_te = egarch_forecast_n(eg, r_te, n)
 
     qs = np.array([0.05, 0.2, 0.4, 0.6, 0.8])
-    ytr = np.concatenate(y_tr)
-    Hq = np.quantile(H_tr[np.isfinite(H_tr)], qs) \
-        if np.isfinite(H_tr).sum() > 10 else np.array([])
-    Cq = np.quantile(C_tr[np.isfinite(C_tr)], qs) \
-        if np.isfinite(C_tr).sum() > 10 else np.array([])
-    Sq = np.quantile(S_tr[np.isfinite(S_tr)], qs) \
-        if np.isfinite(S_tr).sum() > 10 else np.array([])
+    Hq = np.quantile(H_tr[np.isfinite(H_tr)], qs)         if np.isfinite(H_tr).sum() > 10 else np.array([])
+    Sq = np.quantile(S_tr[np.isfinite(S_tr)], qs)         if np.isfinite(S_tr).sum() > 10 else np.array([])
     Hb = _bucket_means(H_tr, ytr, Hq); Hb2 = _bucket_means(H_tr, ytr, Hq[:1])
-    Cb = _bucket_means(C_tr, ytr, Cq); Cb2 = _bucket_means(C_tr, ytr, Cq[:1])
     Sb = _bucket_means(S_tr, ytr, Sq)
-    # Li OLS: rv = a + b*dS
-    mo = np.isfinite(S_tr) & np.isfinite(np.concatenate(y_tr))
+    mo = np.isfinite(S_tr) & np.isfinite(ytr)
     if mo.sum() > 3 and np.std(S_tr[mo]) > 0:
-        b_ols, a_ols = np.polyfit(S_tr[mo], np.concatenate(y_tr)[mo], 1)
+        b_ols, a_ols = np.polyfit(S_tr[mo], ytr[mo], 1)
     else:
         b_ols, a_ols = 0.0, mean_rv
     floor_li = 0.01 * mean_rv
 
-    lam = ewma_fit_lambda(r_tr, y_tr, scale=c)
-    eg = egarch_fit(r_tr, n_starts=n_starts, seed=seed)
-    h_ewma = ewma_forecast(r_te, lam, init_var)
-    h_eg = egarch_forecast(eg, r_te)
-
     rows = []
     for di, d in enumerate(test):
-        n = len(d)
-        t = d["t"].to_numpy(); date = d["date"][0] if "date" in d.columns else di
+        rr = d["rows"]; nn = rr.height
+        t = rr["t"].to_numpy()
+        date = rr["date"][0] if "date" in rr.columns else di
+        xH = rr["H"].to_numpy() if "H" in rr.columns else np.full(nn, np.nan)
+        xS = rr["dS"].to_numpy() if "dS" in rr.columns else np.full(nn, np.nan)
+        raw_e = ewma_te[di][i_te[di]]; raw_g = eg_te[di][i_te[di]]
         cand = {
-            "NULL": np.full(n, mean_rv),
-            "EWMA": h_ewma[di] * c,
-            "EGARCH": h_eg[di] * c,
-            "SINGHA1S_Q": np.where(np.isfinite(H_te[di]),
-                                   Hb[np.searchsorted(Hq, H_te[di])], np.nan),
-            "SINGHA1S_FLAG": np.where(np.isfinite(H_te[di]),
-                                      Hb2[np.searchsorted(Hq[:1], H_te[di])], np.nan),
-            "SINGHATC_Q": np.where(np.isfinite(C_te[di]),
-                                   Cb[np.searchsorted(Cq, C_te[di])], np.nan),
-            "SINGHATC_FLAG": np.where(np.isfinite(C_te[di]),
-                                      Cb2[np.searchsorted(Cq[:1], C_te[di])], np.nan),
-            "LI_OLS": np.where(np.isfinite(S_te[di]),
-                               np.maximum(a_ols + b_ols * S_te[di], floor_li), np.nan),
-            "LI_Q": np.where(np.isfinite(S_te[di]),
-                             Sb[np.searchsorted(Sq, S_te[di])], np.nan),
+            "NULL": np.full(nn, mean_rv),
+            "EWMA": np.where(np.isfinite(raw_e), c_ewma * raw_e, np.nan),
+            "EGARCH": np.where(np.isfinite(raw_g), c_eg * raw_g, np.nan),
+            "SINGHA_Q": np.where(np.isfinite(xH),
+                                 Hb[np.searchsorted(Hq, xH)], np.nan),
+            "SINGHA_FLAG": np.where(np.isfinite(xH),
+                                    Hb2[np.searchsorted(Hq[:1], xH)], np.nan),
+            "LI_OLS": np.where(np.isfinite(xS),
+                               np.maximum(a_ols + b_ols * xS, floor_li), np.nan),
+            "LI_Q": np.where(np.isfinite(xS),
+                             Sb[np.searchsorted(Sq, xS)], np.nan),
         }
         for model, h in cand.items():
             rows.append(pd.DataFrame({"model": model, "date": date,
                                       "t": t, "h": h}))
     preds = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
         columns=["model", "date", "t", "h"])
-    params = {"mean_rv": mean_rv, "c": c, "lambda": lam, "egarch": eg,
-              "Hq": Hq, "Cq": Cq, "Sq": Sq, "H_buckets": Hb,
-              "C_buckets": Cb, "S_buckets": Sb,
+    params = {"mean_rv": mean_rv, "c_ewma": c_ewma, "c_eg": c_eg,
+              "lambda": lam, "egarch": eg, "init_var": init,
+              "Hq": Hq, "Sq": Sq, "H_buckets": Hb, "S_buckets": Sb,
               "ols_a": float(a_ols), "ols_b": float(b_ols),
               "li_floor": floor_li}
     return preds, params
