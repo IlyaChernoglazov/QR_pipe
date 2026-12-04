@@ -23,6 +23,9 @@ import time
 from pathlib import Path
 
 import polars as pl
+import pyarrow
+import pyarrow.dataset
+import pyarrow.parquet
 
 REPO = Path(__file__).resolve().parents[1]
 TMP_SUBS = ("lob_snapshots", "top_of_book", "reports")
@@ -110,8 +113,31 @@ def main() -> int:
         if not raw_dir.exists():
             print(f"[deep-lob] {day}: no raw_events, skip"); continue
         t0 = time.time()
+        # Filter raw_events to the requested symbols BEFORE replay. A futures
+        # date partition holds ~384 symbols / ~126M rows and qr book snapshots
+        # every symbol at snapshot-ms -- unfiltered that overflows Parquet's
+        # 32767 row-group limit in the single snapshots file.
+        filtered_raw = tmp / "raw_events" / f"market={market}" / f"date={day}"
+        filtered_raw.mkdir(parents=True, exist_ok=True)
+        # qr book decodes `symbol` only as a plain UTF-8 StringArray or an
+        # int32-dictionary (raw.rs::text()). Polars rewrites String as Arrow
+        # LargeString, which it rejects, so filter and write with pyarrow to
+        # preserve the original dictionary<int32,string> encoding.
+        tbl = pyarrow.dataset.dataset(
+            sorted(raw_dir.glob("*.parquet"))
+        ).to_table(filter=pyarrow.dataset.field("symbol").isin(symbols))
+        pyarrow.parquet.write_table(
+            tbl, filtered_raw / "part-0.parquet", compression="zstd")
+        # qr book (dir branch) reads the source day report relative to the raw
+        # input, i.e. <input>/../../reports/... -- mirror the store layout under
+        # tmp so it can resolve the report for this day.
+        report_src = store / "reports" / f"market={market}" / f"date={day}" / "report.json"
+        report_dst = tmp / "reports" / f"market={market}" / f"date={day}" / "report.json"
+        if report_src.exists():
+            report_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(report_src, report_dst)
         subprocess.run(
-            [str(qr), "book", str(raw_dir), "--out", str(tmp),
+            [str(qr), "book", str(filtered_raw), "--out", str(tmp),
              "--levels", str(a.levels), "--snapshot-ms", str(a.snapshot_ms)],
             check=True)
         snap = (tmp / "lob_snapshots" / f"market={market}"
@@ -126,6 +152,9 @@ def main() -> int:
             dd = tmp / sub / f"market={market}" / f"date={day}"
             if dd.exists():
                 shutil.rmtree(dd)
+        fr = tmp / "raw_events" / f"market={market}" / f"date={day}"
+        if fr.exists():
+            shutil.rmtree(fr)
         built.append(day)
         print(f"[deep-lob] {day}: {time.time()-t0:.0f}s -> {out}")
 
