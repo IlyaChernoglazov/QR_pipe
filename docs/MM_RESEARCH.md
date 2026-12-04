@@ -1,6 +1,8 @@
 # MM research — текущее состояние
 
-Ноутбуки: `python/notebooks/mm/` — `00_data_check.ipynb`, `06_market_regimes.ipynb`,
+Ноутбуки: `python/notebooks/mm/` — `00_data_check.ipynb`,
+`06_market_regimes_usdrubf.ipynb`, `06_market_regimes_si.ipynb` (один пайплайн,
+дефолт `QR_MM_SYMBOLS` — `USDRUBF` / `SiH6` соответственно),
 `07_sampling_clocks.ipynb`. Пакет `qr_pipe.mm` — только data-слой
 (config/data/checks/midpath/tape/clocks/regimes); research-слой
 (decision/fill/fair value) будет пересобираться заново.
@@ -65,5 +67,6 @@ export QR_MM_DATES=2025-01-13,...,2025-01-23   # или QR_START/QR_END
 cd python/notebooks/mm
 $PY -m jupyter nbconvert --to notebook --execute \
     --ExecutePreprocessor.timeout=-1 --output-dir /c/QR_pipe/_runs/mm 00_data_check.ipynb
-# затем 06/07; repo-копии ноутбуков остаются без outputs
+# затем 06_market_regimes_{usdrubf,si}.ipynb и 07; repo-копии ноутбуков
+# остаются без outputs
 ```

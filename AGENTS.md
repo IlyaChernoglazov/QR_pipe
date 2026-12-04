@@ -53,7 +53,8 @@ Headless notebook run (outputs go outside the repo):
 cd python/notebooks/mm
 $PY -m jupyter nbconvert --to notebook --execute \
     --ExecutePreprocessor.timeout=-1 --output-dir /c/QR_pipe/_runs/mm 00_data_check.ipynb
-# repo copies stay output-free; run 00 first for a period, then 06/07
+# repo copies stay output-free; run 00 first for a period, then
+# 06_market_regimes_usdrubf.ipynb / 06_market_regimes_si.ipynb / 07
 ```
 
 Docs: `docs/MM_RESEARCH.md` (mm pipeline), `docs/RESEARCH.md`, `docs/SYNC.md`.

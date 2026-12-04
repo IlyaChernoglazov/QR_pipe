@@ -162,7 +162,7 @@ cd /d C:\QR_pipe\qr_pipe\python
 | Ноутбук (`python/notebooks/…`) | Нужные данные | Примечание |
 |---|---|---|
 | `mm/00_data_check.ipynb` | store: futures `raw_events` + features по `config/features-forts-mm.toml` (строит сам) | проверка качества, validate_day, манифест вселенной |
-| `mm/06_market_regimes.ipynb` | synthetic (default) или store | каузальные дескрипторы режима по ленте |
+| `mm/06_market_regimes_usdrubf.ipynb`, `mm/06_market_regimes_si.ipynb` | synthetic (default) или store | каузальные дескрипторы режима по ленте (по символу) |
 | `mm/07_sampling_clocks.ipynb` | манифест из 00 | статистики окон в часах время/события/сделки |
 
 См. `docs/MM_RESEARCH.md`. Старые ноутбуки — в `_archive/`:
