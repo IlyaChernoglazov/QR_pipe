@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from datetime import date as _date
 from pathlib import Path
@@ -72,8 +73,8 @@ MSK_OFFSET_NS = clocks.MSK_OFFSET_NS
 DAY_NS = clocks.DAY_NS
 
 VOL_VERSION = "v9"  # v9: + Hnz (non-flat transition entropy) channel
-N_TRADES = 50                     # forecast horizon in trades
-ENT_W = 120                       # Singha transition/volume window (trades)
+N_TRADES = int(os.environ.get("QR_VOL_N_TRADES", "50"))  # horizon, trades
+ENT_W = int(os.environ.get("QR_VOL_ENT_W", "120"))  # entropy window, trades
 EWMA_LAMBDAS = tuple(np.round(np.arange(0.80, 0.996, 0.005), 3))
 
 
