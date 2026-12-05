@@ -213,7 +213,10 @@ def quick_check(cfg: MMConfig, days: list[str]) -> pl.DataFrame:
     else:
         combined = cached
 
-    sel = combined.filter(pl.col("date").is_in(days))
+    # Restrict to the requested symbols: quality.parquet is an append-only cache
+    # across all runs, so filtering only by date would leak symbols (e.g. USDRUBF)
+    # that were checked in earlier runs but are not in the current request.
+    sel = combined.filter(pl.col("date").is_in(days) & pl.col("symbol").is_in(cfg.symbols))
     verdicts = [
         _verdict(r, cfg) for r in sel.iter_rows(named=True)
     ]

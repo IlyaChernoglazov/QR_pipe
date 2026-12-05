@@ -34,11 +34,14 @@ def raw_symbols(cfg: MMConfig, day: str) -> list[str]:
     p = cfg.store / "raw_events" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
     if not p.exists():
         return []
+    # `.unique().collect()` on these large raw_events partitions triggers a
+    # streaming-engine panic ("assertion failed: i < self.len()"), so force the
+    # in-memory engine for this small aggregation.
     syms = (
         pl.scan_parquet(p)
         .select("symbol")
         .unique()
-        .collect()["symbol"]
+        .collect(engine="in-memory")["symbol"]
         .to_list()
     )
     want = set(cfg.symbols)
