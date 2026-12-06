@@ -63,3 +63,11 @@ Docs: `docs/MM_RESEARCH.md` (mm pipeline), `docs/RESEARCH.md`, `docs/SYNC.md`.
 
 - Notebooks are committed WITHOUT outputs; executed copies go to `_runs/`.
 - Never build features for 2025-01-03/06/08/22 on the local store (other data).
+
+## Devin agent setup
+
+- Project agent config lives in `.devin/` (skills, rules, hooks, subagents).
+- Invoke workflows as slash commands: `/verify`, `/data-check`, `/mm-run`, `/nb-clean`, `/dist`, `/experiment`, `/alpha-evaluate`.
+- Quant research rules: `.devin/rules/quant-gates.md` (auto-loads for `research/**`); experiment dirs `research/experiments/EXP-*`; methods registry `research/methods/`.
+- Custom subagents: `researcher` (read-only deep research), `leakage-reviewer` (causality/look-ahead), `test-runner`.
+- PreToolUse hooks in `.devin/hooks/` inject env exports into cargo/jupyter/pytest commands and block forbidden build dates + notebooks-with-outputs commits.

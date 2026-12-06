@@ -1,0 +1,12 @@
+# Methods registry — one card per method used in experiments.
+# Usage log (append JSON lines): USAGE_LOG.ndjson
+#   {"ts": "...", "exp": "EXP-YYYYMMDD-NNN", "method": "...", "mode": "exploration|validation", "verdict": "...", "notes": "..."}
+methods: []
+# card template:
+# - name: hawkes_excitation
+#   tags: [point-process, regime, intraday]
+#   canonical_keywords: [hawkes, self-exciting, branching ratio]
+#   status: experimental|validated|deprecated
+#   source: docs/MM_RESEARCH.md
+#   failure_modes: [nonstationarity, edge effects at session bounds]
+#   minimal_test: "synthetic vs bars source agreement"

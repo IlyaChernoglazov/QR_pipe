@@ -1,0 +1,56 @@
+{
+  // Project permissions — pre-approve routine build/test/research commands.
+  // Prefix matching: "Exec(cargo)" covers `cargo build`, `cargo test`, etc.
+  "permissions": {
+    "allow": [
+      "Read(**)",
+      "Exec(git status)",
+      "Exec(git diff)",
+      "Exec(git log)",
+      "Exec(git show)",
+      "Exec(git add)",
+      "Exec(git commit)",
+      "Exec(cargo)",
+      "Exec(ls)",
+      "Exec(fd)",
+      "Exec(cat)",
+      "Exec(head)",
+      "Exec(tail)",
+      "Exec(wc)",
+      "Exec(mkdir)",
+      "Exec(cp)",
+      "Exec(mv)",
+      "Exec(sha256sum)",
+      "Exec(certutil)",
+      "Exec(which)",
+      "Exec(env)",
+      "Exec(python/.venv/Scripts/python.exe)",
+      "Exec(./python/.venv/Scripts/python.exe)",
+      "Exec(C:/QR_pipe/qr_pipe/python/.venv/Scripts/python.exe)",
+      "Exec(target/release/qr.exe)",
+      "Exec(./target/release/qr.exe)",
+      "Exec(dist/windows-x64/qr.exe)",
+      "Exec(C:/QR_pipe/qr_pipe/target/release/qr.exe)",
+      "Fetch(domain:github.com)",
+      "Fetch(domain:raw.githubusercontent.com)",
+      "Fetch(domain:arxiv.org)"
+    ],
+    "ask": [
+      "Exec(rm)",
+      "Exec(git push)",
+      "Exec(git reset)",
+      "Exec(git checkout)",
+      "Exec(pip)",
+      "Exec(7z)",
+      "Write(**/raw/**)",
+      "Write(**/store/**)",
+      "Write(**/_runs/**)"
+    ],
+    "deny": [
+      "Write(.env*)",
+      "Write(**/config.local.json)",
+      "Write(**/store/_manifest/**)",
+      "Write(**/nul)"
+    ]
+  }
+}

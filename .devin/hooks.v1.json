@@ -1,0 +1,24 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "exec",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "bash -c 'd=\"${DEVIN_PROJECT_DIR:-$PWD}\"; for p in \"$d/.devin/hooks\" \"$d/qr_pipe/.devin/hooks\" /c/QR_pipe/qr_pipe/.devin/hooks; do [ -f \"$p/env.sh\" ] && exec bash \"$p/env.sh\"; done; exit 0'",
+          "timeout": 10
+        }
+      ]
+    },
+    {
+      "matcher": "exec",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "bash -c 'd=\"${DEVIN_PROJECT_DIR:-$PWD}\"; for p in \"$d/.devin/hooks\" \"$d/qr_pipe/.devin/hooks\" /c/QR_pipe/qr_pipe/.devin/hooks; do [ -f \"$p/guard.sh\" ] && exec bash \"$p/guard.sh\"; done; exit 0'",
+          "timeout": 10
+        }
+      ]
+    }
+  ]
+}
