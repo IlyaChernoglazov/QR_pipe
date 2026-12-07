@@ -8,8 +8,17 @@ Goal: signals and models for **price dispersion and event predictability** —
 NOT direction / fair value. Methodology base: VertoxQuant archive
 (`volatility-forecasting-from-hft`, `how-to-model-order-flow-in-hft`,
 `trading-in-volume-time`, `a-microstructural-volatility-model`,
-regime-switching series, `volatility-is-rough-but-why`, `conformal-prediction`,
-`distributional-regression`, `volatility-forecasting-using-neural` = NARX).
+regime-switching series + `advanced-regime-algorithms`,
+`volatility-is-rough-but-why`, `conformal-prediction`,
+`distributional-regression`, `volatility-forecasting-using-neural` = NARX,
+`optimally-combining-forecasts`, `how-to-build-a-model-that-adapts` = ARCOR,
+`how-firms-measure-tail-risk` = conditional EVT, `causality-in-time-series`,
+`backtests-lie`, `effective-number-of-tested-strategies`, `strategy-decay`,
+`how-market-making-models-work`, `market-making-toxicity-and-adverse`,
+`discrete-market-making`, `queue-position-estimation`,
+`properties-of-the-limit-orderbook`, `seasonality-and-volatility-risk-premium`,
+`the-dance-of-volume-and-price`, `quant-model-selection`,
+`looking-inside-the-black-box`, `microstructural-features-for-market`).
 
 ## Core identity
 
@@ -48,6 +57,13 @@ Log verdict in `research/methods/USAGE_LOG.ndjson`.
     Hawkes baseline), sign-transformed returns (execution-bot bursts).
   - Caveat from the article: folds must be ~independent -> prewhiten
     (AR on log-RV) or permutation/block null, since vol is AR(1).
+- SAR baseline (`seasonality-VRP`): vol_t ~ a·vol_{t-1} + b·vol_{t-S} +
+  c·vol_{t-W} with S = session length, W = week — cheap seasonal comparator;
+  any Phase-2+ model must beat it, not just EWMA.
+- Volume facts (`dance-of-volume`, `LOB-properties`): trade count ~ AR(1)
+  w/ clustered spikes, volume mean-reverts to its mode, volume↑ ⇒ |r|↑
+  contemporaneously, convex volume-vs-count relation -> avg trade size is
+  a separate seasonal state var, not redundant with count.
 
 ## Phase 2 — vol core (working: EWMA + EGARCH(1,1))
 
@@ -55,7 +71,11 @@ Log verdict in `research/methods/USAGE_LOG.ndjson`.
   QLIKE, forecast-vs-realized (underprediction ok), residual ACF+normality.
 - EGARCH-X drivers (replacing entropy), priority order:
   trade_intensity(+innovations) > Hawkes branching n > flat_share > spread/depth_l5.
-  Each driver gated: partial QLIKE gain vs pure EGARCH.
+- Driver selection protocol (`quant-model-selection` + `causality`):
+  forward-stepwise over candidate drivers, accept iff (a) partial QLIKE
+  gain vs nested model AND (b) BIC improvement AND (c) driver Granger-
+  causes RV residuals (or directed-information > 0 conditioned on rest).
+  Prevents correlated-driver bloat; BIC penalty honest about df.
 - Student-t innovations; SV/Kalman on log-RV as alt latent-state model;
   rough-vol diagnostic m(q,Delta) -> H estimate; HAR-RV baseline.
 
@@ -78,6 +98,9 @@ rows is the next step. Same protocol as vol.py: walk-forward folds, target
 3. **Gates**: per-fold DM vs EWMA and vs EGARCH; QLIKE by realized-RV
    quartile (must not win only in calm); feature-importance/SHAP-style
    check that intensity features are actually used; multi-seed x5.
+   Interpretability (`looking-inside-the-black-box`): SHAP + ICE/ALE
+   curves on top features, Friedman-H for interactions; if importance
+   concentrates on one redundant feature -> dead end, stop early.
 4. **NARX/torch only if GBM leaves clear residual nonlinearities**
    (article's result: 1 hidden layer ~370 neurons, log-space target,
    Optuna + early stop + 10-seed pick). CPU-trainable at our row counts.
@@ -91,15 +114,47 @@ Ladder, each step diagnosed by tau-residuals `u_i = 1 - exp(-Lambda_i)` ~ Unif:
 2. Poisson-GLM on 1s bins: log lambda = th0 + th1*imb (+phase, spread, |ofi|)
 3. Hawkes univariate double-exp kernel (fast+slow decay), fit on windows
 4. Multivariate marked Hawkes: buy<->sell, marks = size, g(w)=sqrt/log/power
+   - LOB-facts priors for marks: side persistence (buy->buy runs beyond
+     multi-level sweeps), size ~ AR(1) + clustered spikes -> marks must be
+     heavy-tailed (log/power, not exp); sizes correlated with book depth.
 Products: lambda nowcast, P(N_{t,t+h} > K), branching ratio, surprise N - Lambda
 -> EGARCH-X exog.
+- Fill-intensity link (`how-mm-models-work`): fill prob ~ Λ·exp(-κδ) where
+  δ = quote distance — κ estimable from our own OrderLog (fill events vs
+  depth); same exponential family as GLM/Hawkes => Phase-3 outputs feed
+  Phase-6 quoting directly.
 
 ## Phase 4 — join + regimes
 
 - Verify Var_clock = sigma^2_trade * Lambda identity on data.
 - HMM regimes: emissions (log RV, lambda, branching, |imb|); filtered probs
   nowcast / smoothed analysis; EM Baum-Welch in log space; K via BIC + durations.
+- Upgrades from `advanced-regime-algorithms`:
+  - Sticky Dirichlet prior on transition rows (MAP-EM) — kills chatter
+    when emissions overlap.
+  - HSMM check: HMM implies geometric durations; fit explicit duration
+    dists (empirical/NegBin) if Viterbi durations reject geometric.
+  - TVTP diagnostic: logistic regression of switch-events on covariates
+    (branching ratio, hour, |imb|) — if significant, covariate-driven
+    switching is real signal for the intensity model, not noise.
+  - BOCPD alongside HMM: run-length posterior detects structural breaks
+    HMM smooths over; complementary — breaks vs recurring regimes.
+- Cheap baseline: GMM clustering on the same emission vector (no temporal
+  dependence) — if HMM ≈ GMM labels, temporal structure adds little.
 - Regime-conditioned EGARCH (binned params or regime-prob drivers).
+
+## Phase 4b — forecast combination (new, cheap + guaranteed)
+
+Combine {EWMA, EGARCH, CatBoost, σ²·Λ-decomposed} log-RV forecasts:
+- Aggregating Forecaster (`optimally-combining-forecasts`): closed-form
+  mix under square loss, regret ≤ ln(N)/2 vs best expert — minimax
+  optimal, ~60 lines, no tuning. Experts feed it daily/per-fold preds.
+- Polynomial discounting β_k=(k+1)^{-a} when regimes switch — optimal a
+  tracks regime persistence (slow regimes → small a); sweep on folds.
+- Alternative adaptive combiner: ARCOR (`model-that-adapts`) — Bayesian
+  online regression w/ covariance reset on λ_min(Σ)→0; adapts
+  aggressively post-break, freezes in stability. Also usable as the
+  EGARCH-X coefficient learner itself (replaces refit walk-forward).
 
 ## Phase 5 — intervals, not points
 
@@ -113,15 +168,51 @@ Products: lambda nowcast, P(N_{t,t+h} > K), branching ratio, surprise N - Lambda
   which is exactly the quoting-width input of Phase 6.
 - Conformal/CQR + ACI on top of any forecaster -> coverage-guaranteed bands
   under regime shift (model-free complement; also usable on the
-  NGBoost quantiles themselves).
+  NGBoost quantiles themselves). Details from article: pinball-loss
+  quantile heads (τ=α/2, 1−α/2), nonconformity s=max(q_lo−y, y−q_hi),
+  α_t adapts via α_t += γ(α−err_t), γ≈0.01 (or AgACI multi-γ).
+- Conditional EVT tail (`firms-measure-tail-risk`): filter returns through
+  EGARCH σ_t → fit GPD to std-residual exceedances over u≈95% →
+  closed-form conditional VaR/ES. Tail shape ξ survives GARCH filtering
+  (ξ≈0.23 on BTC) — GARCH removes clustering, not the tail. Complements
+  NGBoost ν with a semiparametric extreme layer.
 
 ## Phase 6 — downstream (MM hooks)
 
-Quote width = f(forecast, interval) discrete-by-regime or interpolated;
-stop-quoting on toxic flow (VPIN / branching > threshold). No fair value.
+Quote width = f(forecast, interval) discrete-by-regime or interpolated
+(`microstructural-vol-model`: quantile regimes + piecewise interp w/
+non-zero floor); stop-quoting on toxic flow. No fair value.
+- Anchors (`market-making-models`): A&S reservation r = s − q·γ·σ²,
+  spread = γσ² + (2/γ)·ln(1+γ/k) — σ̂_t and σ-interval from Phases 2/5
+  plug straight in.
+- Toxicity (`mm-toxicity`): primary metric = own-fill markout curves by
+  context (hour, regime, fill size); VPIN/order-imbalance/spread as
+  secondary; ML-on-book-state noted as the one place it worked for him.
+- Fill model: Λ·exp(−κ·δ) — κ from Phase-3 estimation on our data.
+- Discrete realities (`discrete-market-making`, `queue-position`): CNYRUB
+  tick vs typical spread decides if quoting is spread-choice or
+  queue-priority problem; particle-filter queue position if we quote.
+
+## Methodology gates (all phases, from `backtests-lie` + `common-mistakes`)
+
+- Null-environment falsification on the full eval pipeline: white noise,
+  regime-vol, bid-ask bounce, one-factor, and **GARCH(1,1) null** — run
+  candidate model + scoring on M=100 sims each; if it finds "signal" >
+  5% of runs in envs where none exists, pipeline is broken, fix before
+  trusting results. GARCH-null specifically guards vs vol-clustering
+  artefacts looking like predictability.
+- ΔZ inflation diagnostic: Z_IS* vs Z_OOS* gap vs expected null gap —
+  quantifies search inflation, ties to K_eff (`effective-number-of-
+  tested`: Monte-Carlo expected max Z² under expert-correlation Σ).
+- MRP monitoring (`strategy-decay`): worst-regime QLIKE (not mean) as
+  the deploy/no-deploy bound; live QLIKE under it -> pull the plug flag.
+- Filtration discipline: every feature must be F_{t-1}-measurable —
+  no full-sample normalization (vol scaling, PCA, feature selection
+  all fit per-fold only).
 
 ## Sequencing
 
-P0 -> P1 -> P3 -> P2-exog -> P2b (CatBoost on P1+P3 features) -> P4 -> P5;
-SV/rough/NARX-torch deferred until core OOS QLIKE stable.
-Every phase runs through /experiment EXP-dirs + USAGE_LOG registry.
+P0 -> P1 -> P3 -> P2-exog -> P2b (CatBoost on P1+P3 features) -> P4 ->
+P4b (combination) -> P5; SV/rough/NARX-torch deferred until core OOS
+QLIKE stable. Every phase runs through /experiment EXP-dirs +
+USAGE_LOG registry.
