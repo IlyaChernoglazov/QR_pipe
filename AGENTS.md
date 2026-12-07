@@ -71,3 +71,10 @@ Docs: `docs/MM_RESEARCH.md` (mm pipeline), `docs/RESEARCH.md`, `docs/SYNC.md`.
 - Quant research rules: `.devin/rules/quant-gates.md` (auto-loads for `research/**`); experiment dirs `research/experiments/EXP-*`; methods registry `research/methods/`.
 - Custom subagents: `researcher` (read-only deep research), `leakage-reviewer` (causality/look-ahead), `test-runner`.
 - PreToolUse hooks in `.devin/hooks/` inject env exports into cargo/jupyter/pytest commands and block forbidden build dates + notebooks-with-outputs commits.
+
+## Headless notebook on Windows console
+
+Kernels inherit cp1251 stdio and polars table reprs crash on box-drawing
+chars. Always run nbconvert with:
+`export POLARS_FMT_TABLE_FORMATTING=ASCII_FULL PYTHONIOENCODING=utf-8`
+(PYTHONUTF8=1 does NOT reach the ipykernel OutStream).
