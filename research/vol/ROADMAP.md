@@ -9,7 +9,7 @@ NOT direction / fair value. Methodology base: VertoxQuant archive
 (`volatility-forecasting-from-hft`, `how-to-model-order-flow-in-hft`,
 `trading-in-volume-time`, `a-microstructural-volatility-model`,
 regime-switching series, `volatility-is-rough-but-why`, `conformal-prediction`,
-`distributional-regression`).
+`distributional-regression`, `volatility-forecasting-using-neural` = NARX).
 
 ## Core identity
 
@@ -45,6 +45,31 @@ Log verdict in `research/methods/USAGE_LOG.ndjson`.
 - Student-t innovations; SV/Kalman on log-RV as alt latent-state model;
   rough-vol diagnostic m(q,Delta) -> H estimate; HAR-RV baseline.
 
+## Phase 2b — nonlinear forecaster (NARX article; CatBoost first)
+
+EGARCH-X is linear in log-h; a learned nonlinear map on the same decision
+rows is the next step. Same protocol as vol.py: walk-forward folds, target
+`log(RV_n)`, QLIKE objective, DM vs EGARCH, same causality convention
+(features at decision row i, ts <= ts_i).
+
+1. **CatBoost/GBM first** (already in `[research]` deps; no torch needed):
+   custom QLIKE objective + eval metric on `exp(pred)` vs `exp(target)`;
+   `iterations` early-stopped on a val fold carved from train (never test);
+   shallow depth 3-6, `l2_leaf_reg` sweep. Monotonicity: none (vol is
+   non-monotone in features).
+2. **Feature set**: `log_RV` lags (trailing RV over n/2n/4n-trade windows =
+   NARX `n_d` analogue), `tint`, `flat120`, `ret_trail`, `mid_t`, `hour_msk`,
+   `dur_s`, packet features (spread, imb, depth), Phase-3 outputs
+   (lambda_hat, branching, surprise) when available.
+3. **Gates**: per-fold DM vs EWMA and vs EGARCH; QLIKE by realized-RV
+   quartile (must not win only in calm); feature-importance/SHAP-style
+   check that intensity features are actually used; multi-seed x5.
+4. **NARX/torch only if GBM leaves clear residual nonlinearities**
+   (article's result: 1 hidden layer ~370 neurons, log-space target,
+   Optuna + early stop + 10-seed pick). CPU-trainable at our row counts.
+5. Failed variants are logged in METHODS.yml as negative results, same as
+   entropy.
+
 ## Phase 3 — trade intensity (new `mm/intensity.py`)
 
 Ladder, each step diagnosed by tau-residuals `u_i = 1 - exp(-Lambda_i)` ~ Unif:
@@ -75,5 +100,6 @@ stop-quoting on toxic flow (VPIN / branching > threshold). No fair value.
 
 ## Sequencing
 
-P0 -> P1 -> P3 -> P2-exog -> P4 -> P5; SV/rough/NN deferred until core OOS QLIKE stable.
+P0 -> P1 -> P3 -> P2-exog -> P2b (CatBoost on P1+P3 features) -> P4 -> P5;
+SV/rough/NARX-torch deferred until core OOS QLIKE stable.
 Every phase runs through /experiment EXP-dirs + USAGE_LOG registry.
