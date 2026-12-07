@@ -67,6 +67,11 @@ Log verdict in `research/methods/USAGE_LOG.ndjson`.
 
 ## Phase 2 — vol core (working: EWMA + EGARCH(1,1))
 
+- Spec (trade-clock, as in mm/vol.py):
+    log h_t = w + b·log h_{t-1} + a·z_{t-1} + g·(|z_{t-1}| - E|z|) + th'x_t,
+    z ~ Student-t_nu;  target y = log RV_n over next n trades.
+- Scoring: QLIKE(f, y) = y/exp(f) - log(y/exp(f)) - 1 — proper even
+  though f is in log space (optimize exp(f) vs exp(y)).
 - Diagnostics suite per VERTOX: QLIKE primary, MSE (outliers), cumulative
   QLIKE, forecast-vs-realized (underprediction ok), residual ACF+normality.
 - EGARCH-X drivers (replacing entropy), priority order:
@@ -113,7 +118,12 @@ Ladder, each step diagnosed by tau-residuals `u_i = 1 - exp(-Lambda_i)` ~ Unif:
 1. Poisson baseline (show failure)
 2. Poisson-GLM on 1s bins: log lambda = th0 + th1*imb (+phase, spread, |ofi|)
 3. Hawkes univariate double-exp kernel (fast+slow decay), fit on windows
+     lambda(t) = mu + sum_{t_i<t} [ a1 e^{-b1 (t-t_i)} + a2 e^{-b2 (t-t_i)} ]
+     branching n = a1/b1 + a2/b2  (require n < 1; near-1 = reflexive mkt)
+     compensator: Lambda_i = int_{t_{i-1}}^{t_i} lambda(u) du
+     (closed form per interval; u_i = 1 - exp(-Lambda_i) must look Unif)
 4. Multivariate marked Hawkes: buy<->sell, marks = size, g(w)=sqrt/log/power
+   - excitation matrix A_ab; branching = spectral radius(A) * E[g(w)]
    - LOB-facts priors for marks: side persistence (buy->buy runs beyond
      multi-level sweeps), size ~ AR(1) + clustered spikes -> marks must be
      heavy-tailed (log/power, not exp); sizes correlated with book depth.
@@ -127,34 +137,97 @@ Products: lambda nowcast, P(N_{t,t+h} > K), branching ratio, surprise N - Lambda
 ## Phase 4 — join + regimes
 
 - Verify Var_clock = sigma^2_trade * Lambda identity on data.
-- HMM regimes: emissions (log RV, lambda, branching, |imb|); filtered probs
-  nowcast / smoothed analysis; EM Baum-Welch in log space; K via BIC + durations.
-- Upgrades from `advanced-regime-algorithms`:
-  - Sticky Dirichlet prior on transition rows (MAP-EM) — kills chatter
-    when emissions overlap.
-  - HSMM check: HMM implies geometric durations; fit explicit duration
-    dists (empirical/NegBin) if Viterbi durations reject geometric.
-  - TVTP diagnostic: logistic regression of switch-events on covariates
-    (branching ratio, hour, |imb|) — if significant, covariate-driven
-    switching is real signal for the intensity model, not noise.
-  - BOCPD alongside HMM: run-length posterior detects structural breaks
-    HMM smooths over; complementary — breaks vs recurring regimes.
-- Cheap baseline: GMM clustering on the same emission vector (no temporal
-  dependence) — if HMM ≈ GMM labels, temporal structure adds little.
-- Regime-conditioned EGARCH (binned params or regime-prob drivers).
+
+### 4a. HMM implementation spec (`regime-switching` + `fitting-regime` — full recipe)
+
+Regime hypothesis: x_t | s_t=i ~ F_i stationary, s_t persistent first-order
+Markov. Emission vector (their 5-feature set, ~identical to ours):
+
+    x_t = ( log(rv_t + eps),            # rolling 60-bar std of log-returns
+            log(1 + spread_bps_t),      # spread = tick multiples -> check
+            imbalance_t,                # (B - A)/(B + A), best level
+            log(depth_t),               # A + B at top
+            log(1 + tick_count_t) )     # quote-update intensity per bar
+    # our extension: + lambda_hat, branching n from Phase 3
+
+Prep (author's advice, all causal):
+- EMA-smooth the spiky features (spread/imb/depth/count are needles).
+- Diagnose first: discreteness (spread sits on tick grid — log-spread
+  stays ugly, keep anyway), zeros, tails.
+- Robust standardization: MAD x 1.4826; fallback IQR/1.349; fallback Std.
+  Clip |z| > 6.
+- First-order test on proxy regime (vol-quantile threshold):
+  P(s_t | s_{t-1}, s_{t-2}) must not depend on s_{t-2} — his proxy
+  FAILED (memory > 1 lag) -> motivation for hidden states, not a reason
+  to skip the check.
+
+Inference (all in LOG-SPACE — mandatory vs underflow):
+- Forward:  a_1(j) = pi_j b_j(x_1);
+            a_t(j) = b_j(x_t) * sum_i a_{t-1}(i) A_ij        — O(T K^2)
+- Backward: b_T(j) = 1;
+            b_t(j) = sum_i b_{t+1}(i) b_i(x_{t+1}) A_ji
+- Filtered (live nowcast):  P(s_t=j | x_{1:t}) = a_t(j) / sum a_t
+- Smoothed (analysis):      gamma_t(j) ~ a_t(j) b_t(j)
+- Transition occupancy:     xi_t(i,j) = a_t(i) A_ij b_j(x_{t+1}) b_{t+1}(j)
+  -> E[N_ij] = sum_t xi_t(i,j)
+- Diag-Gaussian emission, closed form:
+    log b_j(x) = -D/2 log(2pi) - 1/2 sum_d log s2_jd
+                 - 1/2 sum_d (x_d - mu_jd)^2 / s2_jd
+
+Baum-Welch (EM), closed-form M-step:
+    pi_i   = gamma_1(i)
+    A_ij   = sum_t xi_t(i,j) / sum_t gamma_t(i)
+    mu_i   = sum_t gamma_t(i) x_t / sum_t gamma_t(i)
+    s2_id  = sum_t gamma_t(i) (x_td - mu_id)^2 / sum_t gamma_t(i)
+- Variance floor ~1e-6 (singular-state guard).
+- Multi-start REQUIRED (local maxima); he fits on 10% subsample.
+- Init: GMM on same features -> mu, Sigma, pi from clusters, A from
+  cluster-label transition counts. If min GMM weight < 0.1 (outlier
+  cluster) -> fallback init from vol-proxy regimes with A shrunk toward
+  high persistence.
+- Viterbi: d_t(j) = b_j(x_t) max_i[d_{t-1}(i) A_ij] + backpointers;
+  expected duration E[D_i] = 1/(1 - A_ii). His K=2 fit: low-vol/liquid
+  vs high-vol/illiquid, durations 3249/2079 bars.
+
+### 4b. Extensions (`advanced-regime-algorithms`)
+
+- Sticky Dirichlet prior on transition rows (MAP-EM): A_ij ~ Dir(k0..kK-1),
+  update A_ij ~ sum_t xi_t(i,j) + (k_ij - 1)_+ — kills chatter when
+  emissions overlap.
+- HSMM check: HMM => geometric durations (memoryless). If Viterbi-run
+  durations reject geometric, fit explicit p_i(d) (empirical/NegBin) —
+  his subset agreement HMM vs HSMM was 0.95, so check before paying cost.
+- TVTP diagnostic: logistic regression of switch events 1{s_{t+1} != s_t}
+  on covariates (branching n, hour, |imb|) — significance => covariate-
+  driven switching is real signal for Phase 3, not transition noise.
+- BOCPD alongside HMM: run-length posterior with hazard H(r) — detects
+  structural breaks that HMM's recurrent-state model smooths over.
+- GMM baseline sanity: if HMM smoothed labels ~= GMM labels, temporal
+  dependence adds little — justify the extra machinery.
+
+- Regime-conditioned EGARCH: params binned per regime or regime-prob
+  drivers in the X-term.
 
 ## Phase 4b — forecast combination (new, cheap + guaranteed)
 
-Combine {EWMA, EGARCH, CatBoost, σ²·Λ-decomposed} log-RV forecasts:
-- Aggregating Forecaster (`optimally-combining-forecasts`): closed-form
-  mix under square loss, regret ≤ ln(N)/2 vs best expert — minimax
-  optimal, ~60 lines, no tuning. Experts feed it daily/per-fold preds.
-- Polynomial discounting β_k=(k+1)^{-a} when regimes switch — optimal a
-  tracks regime persistence (slow regimes → small a); sweep on folds.
-- Alternative adaptive combiner: ARCOR (`model-that-adapts`) — Bayesian
-  online regression w/ covariance reset on λ_min(Σ)→0; adapts
-  aggressively post-break, freezes in stability. Also usable as the
-  EGARCH-X coefficient learner itself (replaces refit walk-forward).
+Combine {EWMA, EGARCH, CatBoost, sigma2·Λ-decomposed} log-RV forecasts:
+- Aggregating Forecaster (`optimally-combining-forecasts`): rescale
+  preds+outcome to [0,1] via (x+M)/2M; per round:
+      r_t = 1/2 + (1/4)·( LogSumExp_i(-2L_i - 2(f_i-1)^2)
+                          - LogSumExp_i(-2L_i - 2 f_i^2) )
+      p_hat = clip(r_t, 0, 1);  L_i += (f_i - y)^2
+  Regret ≤ ln(N)/2 vs best fixed expert — minimax optimal under square
+  loss, ~60 lines, no tuning. Experts feed it daily/per-fold preds.
+- Polynomial discounting beta_k=(k+1)^{-a} when regimes switch — optimal
+  a tracks regime persistence (slow regimes → small a; too-large a chases
+  noise and UNDERPERFORMS static mix); sweep a in {0.1,0.3,0.9} on folds;
+  truncated window W for O(W) updates.
+- Alternative adaptive combiner: ARCOR (`model-that-adapts`):
+      w += Sigma x (y - w'x) / (r + x' Sigma x)
+      Sigma -= (Sigma x x' Sigma) / (r + x' Sigma x)     [Sherman-Morrison]
+      if lambda_min(Sigma) < eps: Sigma <- a·I           [reset, w kept]
+  Adapts aggressively post-break, freezes in stability. Also usable as
+  the EGARCH-X coefficient learner itself (replaces refit walk-forward).
 
 ## Phase 5 — intervals, not points
 
