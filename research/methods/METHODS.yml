@@ -77,5 +77,21 @@ methods:
   source: VertoxQuant order-flow + Phase-3 roadmap; EXP CNY 2025-10-21
   failure_modes: [degenerates to instantaneous kernel on identical ts —
                   collapse fills first; windowed fit only (regime mixing);
-                  TOD in mu unmodeled -> residual tau deviation]
+                  TOD in mu unmodeled -> residual tau deviation;
+                  OrderLog trade = taker leg + maker leg pair — taker side
+                  needs resting-set reconstruction, first row is B-leg on fx]
   minimal_test: "synthetic cluster process recovers branching<1; KS on u_i"
+  verdict: "CNY 2025-10-21/22: branching 0.40-0.58, kernels ~1ms+~40ms,
+           per-window KS 0.06-0.10 (vs 0.31-0.46 Poisson). Buy/sell split:
+           TOM buy agg 2.4x, TOD sell agg 3x excitation. mu lacks TOD."
+- name: egarch_x_driver_sweep
+  tags: [volatility, egarch-x, exog-drivers, walk-forward]
+  canonical_keywords: [egarch-x, exogenous variance channel, qlike,
+                       diebold-mariano, walk-forward]
+  status: experimental
+  source: VertoxQuant vol-HFT + Phase-2 roadmap; mm/vol.py + notebooks/vol/03
+  failure_modes: [theta*x explodes log-h recursion on heavy-tailed drivers —
+                  z-score on train + clip |z|>6 mandatory;
+                  x[t] must precede r[t] (causal lag 1);
+                  single-fold OOS unstable — needs multi-day panel]
+  minimal_test: "QLIKE + DM vs EWMA/EGARCH on walk-forward folds"
