@@ -112,3 +112,21 @@ methods:
            test shows memory>1lag (hidden states justified); GMM
            agreement 0.96-0.98 -> HMM mostly a smoother; run cv 1.4-5.8
            -> durations non-geometric, HSMM candidate"
+- name: forecast_combination_af_arcor
+  tags: [combination, online-learning, af, arcor]
+  canonical_keywords: [aggregating forecaster, exponential weights,
+                       arcor ridge, expert combination, polynomial
+                       discount]
+  status: experimental
+  source: optimally-combining-forecasts + model-that-adapts articles;
+          mm/combine.py + notebooks/vol/06
+  failure_modes: [AF rescale needs M >= range (clip anyway); O(T^2) if
+                  losses resummed per round — incremental L mandatory;
+                  raw-space ARCOR meaningless on skewed RV — combine in
+                  log space; discount a too large chases noise and
+                  underperforms static mix]
+  minimal_test: "AF tracks best expert within ~regret bound on synthetic;
+                 ARCOR-log beats best expert when experts decorrelate"
+  verdict: "CNY 21->22 Oct: ARCOR-log DM=-30.3 vs EGARCH on illiquid TOD
+           (experts diversify); TOM best-expert EWMA not beaten
+           (+1.29); AF_d03 tracks closer than static AF"
