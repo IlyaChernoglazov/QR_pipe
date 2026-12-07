@@ -1,0 +1,1 @@
+{"ts":"2026-02-11T00:00:00Z","exp":"vol-phase0-cleanup","method":"markov_transition_entropy","mode":"validation","verdict":"negative","notes":"EGARCH_X entropy drivers (H,HRES,HNZ,H2) + SINGHA bucket models removed after no stable OOS QLIKE gain on SiH6/USDRUBF; code deleted from vol.py/regimes.py, tests+notebooks updated"}

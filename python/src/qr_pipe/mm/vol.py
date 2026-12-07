@@ -1,30 +1,16 @@
-"""Volatility forecasting on the trade clock: two methods + an EGARCH-X
-bridge, one protocol.
+"""Volatility forecasting on the trade clock: EWMA and EGARCH, one
+protocol.
 
 Common target for every model: realized variance over the next N_TRADES
 aggressive orders, RV_n(i) = sum of squared per-trade log-mid returns
 r_j^2 for j = i+1..i+n, at decision rows = last trade of each packet
 inside tradable segments. All clocks are trade clocks:
 
-  - SINGHA (arXiv 2512.15720): 15-state Markov transition entropy on the
-    trade sequence (sign of mid change x volume quintile over trailing
-    ENT_W trades). Used (a) as reference bucket models SINGHA_Q /
-    SINGHA_FLAG and (b) as the exogenous driver of EGARCH-X.
   - VERTOX ("Volatility forecasting from HFT"): EWMA and EGARCH(1,1) on
     per-trade returns, scaled to RV_n by a train-fitted constant c.
-  - EGARCH-X bridge: EGARCH(1,1) with an exogenous shift term
-    theta * x_t in the log-variance recursion, where x is the (lagged,
-    train-standardized) trade entropy -- raw H for EGARCH_H, H
-    residualized on [flat_share, trade intensity] for EGARCH_HRES,
-    non-flat entropy Hnz for EGARCH_HNZ, or both H and Hnz jointly
-    (theta vector) for EGARCH_H2.
-
-Hnz is the SAME Singha chain computed on the subsequence of trades with
-r != 0 (flat trades removed): states = sign of mid change x volume
-quintile over the trailing w non-flat trades, mapped back to all trades
-by forward-fill (each trade carries the Hnz of the latest completed
-non-flat window). This restores the paper's "ordered/hidden order flow"
-setting where low entropy means directional, not inactive, flow.
+  - EGARCH-X machinery (exogenous shift term theta * x_t in the
+    log-variance recursion) is kept generic for future drivers
+    (e.g. trade intensity); the kernels accept an (n, k) exog matrix.
 
 Sample: only universe-manifest symbol-days; the store's day file holds the
 previous evening session, so session_mask keeps packets/events whose MSK
@@ -32,16 +18,14 @@ calendar date is D or prev(D) (largest store partition < D). Segments =
 tradable segments split at >GAP_SPLIT_S pauses, exactly as clocks.py v7.
 
 The per-day cache stores the trade frame only (one row per aggressive
-order, with mid/r/H/flat120/tint columns); no other grids are kept.
+order, with mid/r/flat120/tint columns); no other grids are kept.
 
 Exogeneity / causality convention
 ---------------------------------
 x_by_day passed to egarch_fit / egarch_forecast / egarch_forecast_n must
 be aligned with r_by_day, and x[t] must be known BEFORE r[t] is
-realized. fit_models builds x by lagging the raw per-trade series by one
-trade inside each day (H_t contains the sign of r_t itself, so the raw
-value is not pre-trade information). The kernels then literally use
-x_t as the time-t conditioning term:
+realized. The kernels then literally use x_t as the time-t conditioning
+term:
     log h_t = omega + beta*log h_{t-1} + alpha*(|z_{t-1}|-E|z|)
               + gamma*z_{t-1} + theta*x_t.
 For the n-trade-ahead forecast at decision row i the one-step term uses
@@ -64,7 +48,7 @@ import pandas as pd
 import polars as pl
 from numba import njit
 
-from . import clocks, data, regimes
+from . import clocks, data
 from .config import MMConfig
 from .tape import TRADE
 
@@ -72,9 +56,9 @@ NS_PER_S = clocks.NS_PER_S
 MSK_OFFSET_NS = clocks.MSK_OFFSET_NS
 DAY_NS = clocks.DAY_NS
 
-VOL_VERSION = "v9"  # v9: + Hnz (non-flat transition entropy) channel
+VOL_VERSION = "v10"  # v10: entropy channels removed (negative result)
 N_TRADES = int(os.environ.get("QR_VOL_N_TRADES", "50"))  # horizon, trades
-ENT_W = int(os.environ.get("QR_VOL_ENT_W", "120"))  # entropy window, trades
+TRAIL_W = int(os.environ.get("QR_VOL_TRAIL_W", "120"))  # trailing window, trades
 EWMA_LAMBDAS = tuple(np.round(np.arange(0.80, 0.996, 0.005), 3))
 
 
@@ -219,73 +203,7 @@ def trades_frame(fr: dict) -> pl.DataFrame:
         "vol": t_vol, "side": t_side.astype(np.int8), "mid": mid, "r": r})
 
 
-def trade_entropy(tr_mid: np.ndarray, tr_vol: np.ndarray,
-                  tr_ts: np.ndarray, tr_seg: np.ndarray,
-                  w: int = 120, min_transitions: int = 60,
-                  min_volume_obs: int = 5) -> np.ndarray:
-    """Singha entropy on the trade clock: state = sign(mid_j - mid_{j-1})
-    x quintile of vol_j among the trailing ``w`` trades; transition window
-    ``w`` rows, reset per segment. Returns H aligned to trades."""
-    H = np.full(len(tr_ts), np.nan)
-    bnd = np.flatnonzero(np.r_[True, np.diff(tr_seg) != 0])
-    bnd = np.r_[bnd, len(tr_ts)]
-    for a, b in zip(bnd[:-1], bnd[1:]):
-        if b - a < 2:
-            continue
-        idx = pd.DatetimeIndex(tr_ts[a:b])
-        h = regimes.markov_transition_entropy(
-            pd.Series(tr_mid[a:b], index=idx),
-            volume=pd.Series(np.asarray(tr_vol[a:b], float), index=idx),
-            window=w, volume_window=w,
-            min_transitions=min_transitions,
-            min_volume_obs=min_volume_obs)
-        H[a:b] = h.to_numpy()
-    return H
-
-
-def trade_entropy_nz(tr_mid: np.ndarray, tr_vol: np.ndarray,
-                     tr_ts: np.ndarray, tr_seg: np.ndarray,
-                     tr_r: np.ndarray, w: int = 120,
-                     min_transitions: int = 60,
-                     min_volume_obs: int = 5) -> np.ndarray:
-    """Non-flat Singha entropy: the same sign x volume-quintile chain as
-    ``trade_entropy`` but computed on the subsequence of trades with
-    ``r != 0`` (r in bp; exact zeros are the flat state), per segment.
-
-    Because consecutive flats share the same mid, the sign of each kept
-    mid diff equals the sign of the trade's own r, so states are purely
-    +/- directional. The resulting per-non-flat-trade series is mapped
-    back to ALL trades in the segment by asof/forward-fill: every trade
-    carries the Hnz of the latest completed non-flat window ending at or
-    before it (NaN before the first window completes). Causal only --
-    no future data; windows count non-flat trades, not clock positions.
-    """
-    tr_r = np.asarray(tr_r, float)
-    H = np.full(len(tr_ts), np.nan)
-    bnd = np.flatnonzero(np.r_[True, np.diff(tr_seg) != 0])
-    bnd = np.r_[bnd, len(tr_ts)]
-    for a, b in zip(bnd[:-1], bnd[1:]):
-        r = tr_r[a:b]
-        nz = np.flatnonzero(np.isfinite(r) & (r != 0.0))
-        if len(nz) < 2:
-            continue
-        nz_ts = tr_ts[a:b][nz]
-        idx = pd.DatetimeIndex(nz_ts)
-        h = regimes.markov_transition_entropy(
-            pd.Series(tr_mid[a:b][nz], index=idx),
-            volume=pd.Series(np.asarray(tr_vol[a:b][nz], float), index=idx),
-            window=w, volume_window=w,
-            min_transitions=min_transitions,
-            min_volume_obs=min_volume_obs).to_numpy()
-        pos = np.searchsorted(nz_ts, tr_ts[a:b], "right") - 1
-        out = np.full(b - a, np.nan)
-        hit = pos >= 0
-        out[hit] = h[pos[hit]]
-        H[a:b] = out
-    return H
-
-
-def flat_share(r: np.ndarray, seg: np.ndarray, w: int = 120) -> np.ndarray:
+def flat_share(r: np.ndarray, seg: np.ndarray, w: int = TRAIL_W) -> np.ndarray:
     """Share of sign-0 returns in the trailing ``w`` trades (per segment)."""
     flat = (r == 0).astype(float)
     out = np.full(len(r), np.nan)
@@ -300,7 +218,7 @@ def flat_share(r: np.ndarray, seg: np.ndarray, w: int = 120) -> np.ndarray:
 
 
 def trade_intensity(tr_ts: np.ndarray, tr_seg: np.ndarray,
-                    w: int = ENT_W) -> np.ndarray:
+                    w: int = TRAIL_W) -> np.ndarray:
     """Trades per second over the trailing ``w`` trades within a segment.
 
     tint_t = (m-1) / ((ts_t - ts_{t-m+1}) / 1e9) where m = number of
@@ -326,24 +244,16 @@ def build_day(cfg: MMConfig, day: str, symbol: str,
     """Build the cached (trades, meta) pair for one symbol-day.
 
     trades = per-aggressive-order clock with mid/r plus the per-trade
-    features H (Singha entropy), Hnz (non-flat entropy), flat120 (share
-    of flat returns) and tint (trailing trade intensity) used by the
-    EGARCH-X models.
+    features flat120 (share of flat returns) and tint (trailing trade
+    intensity) used by the EGARCH-X models.
     """
     fr = packet_frame(cfg, day, symbol, prev_day)
 
     tr = trades_frame(fr)
     if tr.height:
-        H = trade_entropy(tr["mid"].to_numpy(), tr["vol"].to_numpy(),
-                          tr["ts"].to_numpy(), tr["seg"].to_numpy(),
-                          w=ENT_W)
-        hnz = trade_entropy_nz(tr["mid"].to_numpy(), tr["vol"].to_numpy(),
-                               tr["ts"].to_numpy(), tr["seg"].to_numpy(),
-                               tr["r"].to_numpy(), w=ENT_W)
-        fs = flat_share(tr["r"].to_numpy(), tr["seg"].to_numpy(), w=ENT_W)
+        fs = flat_share(tr["r"].to_numpy(), tr["seg"].to_numpy())
         ti = trade_intensity(tr["ts"].to_numpy(), tr["seg"].to_numpy())
-        tr = tr.with_columns(pl.Series("H", H), pl.Series("Hnz", hnz),
-                             pl.Series("flat120", fs),
+        tr = tr.with_columns(pl.Series("flat120", fs),
                              pl.Series("tint", ti))
 
     tr = tr.with_columns(
@@ -361,9 +271,9 @@ def build_day(cfg: MMConfig, day: str, symbol: str,
 
 # ------------------------------------------------------------------- cache
 
-def vol_params(ent_w: int = ENT_W, n_trades: int = N_TRADES) -> str:
+def vol_params(trail_w: int = TRAIL_W, n_trades: int = N_TRADES) -> str:
     payload = {"vol": VOL_VERSION, "grid": clocks.GRID_VERSION,
-               "gap_s": clocks.GAP_SPLIT_S, "ent_w": ent_w,
+               "gap_s": clocks.GAP_SPLIT_S, "trail_w": trail_w,
                "n_trades": n_trades}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
 
@@ -407,13 +317,13 @@ def feature_rows(tr: pl.DataFrame, n: int = N_TRADES) -> pl.DataFrame:
     packet. Target RV_n(i) = sum r_j^2 over trades i+1..i+n inside the
     segment (row dropped if the window crosses a segment or hits NaN r);
     r_h = signed sum over the same window; dur_s = ts_{i+n} - ts_i.
-    Features at i (ts <= ts_i): H, flat120, tint, ret_trail = log mid over
+    Features at i (ts <= ts_i): flat120, tint, ret_trail = log mid over
     the last n trades, mid_t, hour_msk.
     """
     schema = {"t": pl.Int64, "seg": pl.Int64, "i": pl.Int64,
               "rv": pl.Float64, "r_h": pl.Float64, "dur_s": pl.Float64,
               "ret_trail": pl.Float64, "mid_t": pl.Float64,
-              "hour_msk": pl.Int64, "H": pl.Float64, "Hnz": pl.Float64,
+              "hour_msk": pl.Int64,
               "flat120": pl.Float64, "tint": pl.Float64}
     if tr is None or tr.height == 0:
         return pl.DataFrame(schema=schema)
@@ -450,10 +360,6 @@ def feature_rows(tr: pl.DataFrame, n: int = N_TRADES) -> pl.DataFrame:
         "rv": rv, "r_h": rh, "dur_s": dur,
         "ret_trail": ret_trail, "mid_t": mid_t,
         "hour_msk": ((ts[dec] + MSK_OFFSET_NS) // (3600 * NS_PER_S)) % 24})
-    if "H" in tr.columns:
-        out = out.with_columns(pl.Series("H", tr["H"].to_numpy()[dec]))
-    if "Hnz" in tr.columns:
-        out = out.with_columns(pl.Series("Hnz", tr["Hnz"].to_numpy()[dec]))
     if "flat120" in tr.columns:
         out = out.with_columns(
             pl.Series("flat120", tr["flat120"].to_numpy()[dec]))
@@ -780,16 +686,13 @@ def model_input(rows: pl.DataFrame, tr: pl.DataFrame) -> dict:
     """fit_models input for one day: decision rows + full trade sequence.
 
     Keys: rows (decision frame), r (per-trade returns), i (trade index of
-    each row), H / Hnz / flat / int (per-trade exog series aligned with
-    r -- raw, NOT lagged; fit_models applies the causality lag itself)."""
+    each row), flat / int (per-trade candidate exog series aligned with
+    r -- raw, NOT lagged; any EGARCH-X channel must apply the causality
+    lag itself)."""
     m = tr.height
     return {"rows": rows,
             "r": np.asarray(tr["r"], float),
             "i": rows["i"].to_numpy().astype(np.int64),
-            "H": np.asarray(tr["H"], float) if "H" in tr.columns
-            else np.full(m, np.nan),
-            "Hnz": np.asarray(tr["Hnz"], float) if "Hnz" in tr.columns
-            else np.full(m, np.nan),
             "flat": np.asarray(tr["flat120"], float) if "flat120" in tr.columns
             else np.full(m, np.nan),
             "int": np.asarray(tr["tint"], float) if "tint" in tr.columns
@@ -798,62 +701,23 @@ def model_input(rows: pl.DataFrame, tr: pl.DataFrame) -> dict:
 
 # ------------------------------------------------------------------- scoring
 
-def _stack_rows(days: list[dict], col: str) -> np.ndarray:
-    return np.concatenate([d["rows"][col].to_numpy() for d in days]) \
-        if days else np.empty(0)
-
-
-def _bucket_means(x_tr: np.ndarray, y_tr: np.ndarray,
-                  edges: np.ndarray) -> np.ndarray:
-    """Train-mean y per bucket defined by ``edges`` (NaN -> nan)."""
-    b = np.searchsorted(edges, x_tr)
-    m = np.isfinite(x_tr) & np.isfinite(y_tr)
-    means = np.full(len(edges) + 1, np.nan)
-    for k in range(len(means)):
-        sel = m & (b == k)
-        if sel.any():
-            means[k] = y_tr[sel].mean()
-    return means
-
-
-def _lag1(a: np.ndarray) -> np.ndarray:
-    """Shift a per-trade series one trade later within the day: out[t] =
-    a[t-1] (out[0] = NaN), so out[t] is known before r_t is realized."""
-    a = np.asarray(a, float)
-    out = np.full(len(a), np.nan)
-    out[1:] = a[:-1]
-    return out
-
 
 def fit_models(train: list[dict], test: list[dict],
                n: int = N_TRADES, n_starts: int = 8,
                seed: int = 0) -> tuple[pd.DataFrame, dict]:
     """Fit all models on train days, forecast test decision rows.
 
-    Each day is model_input(rows, trades): {"rows", "r", "i", "H", "Hnz",
-    "flat", "int"} where r is the full per-trade return array, i the
-    trade index of each row and H/Hnz/flat/int the per-trade exog series
-    aligned with r. Returns (predictions DataFrame [model,date,t,h],
+    Each day is model_input(rows, trades): {"rows", "r", "i", "flat",
+    "int"} where r is the full per-trade return array and i the trade
+    index of each row. Returns (predictions DataFrame [model,date,t,h],
     params dict); h is NaN where a model is undefined on the row --
-    callers intersect. Models: NULL, EWMA, EGARCH, EGARCH_H, EGARCH_HRES,
-    EGARCH_HNZ, EGARCH_H2, SINGHA_Q, SINGHA_FLAG.
-
-    EGARCH-X exog channels (see module docstring for the causality
-    convention): x[t] = (raw[t-1] - mean) / std with mean/std from the
-    TRAIN per-trade series; raw = H for EGARCH_H, residual of the train
-    OLS H ~ 1 + flat120 + tint for EGARCH_HRES, and raw = Hnz (non-flat
-    entropy) for EGARCH_HNZ. EGARCH_H2 uses both standardized channels
-    jointly (theta vector over the (H, Hnz) x-matrix).
+    callers intersect. Models: NULL, EWMA, EGARCH.
     """
     def cols(d, name):
         return [x["rows"][name].to_numpy() for x in d]
 
-    def day_series(d, key):
-        return np.asarray(d.get(key, np.full(len(d["r"]), np.nan)), float)
-
     r_tr = [d["r"] for d in train]; i_tr = [d["i"] for d in train]
     y_tr = cols(train, "rv")
-    H_tr = _stack_rows(train, "H")
     r_te = [d["r"] for d in test]; i_te = [d["i"] for d in test]
     ytr = np.concatenate(y_tr) if y_tr else np.array([0.0])
     mean_rv = float(np.nanmean(ytr))
@@ -887,105 +751,17 @@ def fit_models(train: list[dict], test: list[dict],
     ewma_te = ewma_fc_n(r_te, lam, init, n)
     eg_te = egarch_forecast_n(eg, r_te, n=n)
 
-    # --- exog channels for EGARCH-X -------------------------------------
-    def std_params(raw_by_day):
-        v = np.concatenate([_lag1(a) for a in raw_by_day]) \
-            if raw_by_day else np.empty(0)
-        v = v[np.isfinite(v)]
-        mu = float(v.mean()) if len(v) else 0.0
-        sd = float(v.std()) if len(v) and v.std() > 0 else 1.0
-        return {"mean": mu, "std": sd}
-
-    def x_of(raw_by_day, sp):
-        return [(_lag1(a) - sp["mean"]) / sp["std"] for a in raw_by_day]
-
-    # HRES: residual of H on [1, flat120, tint], OLS on train trades only
-    Hd = np.concatenate([day_series(d, "H") for d in train]) \
-        if train else np.empty(0)
-    Fd = np.concatenate([day_series(d, "flat") for d in train]) \
-        if train else np.empty(0)
-    Id = np.concatenate([day_series(d, "int") for d in train]) \
-        if train else np.empty(0)
-    mo = np.isfinite(Hd) & np.isfinite(Fd) & np.isfinite(Id)
-    if mo.sum() > 3 and np.std(Hd[mo]) > 0:
-        A = np.c_[np.ones(int(mo.sum())), Fd[mo], Id[mo]]
-        coef, *_ = np.linalg.lstsq(A, Hd[mo], rcond=None)
-    else:
-        coef = np.array([float(np.nanmean(Hd)) if len(Hd) else 0.0,
-                         0.0, 0.0])
-    ortho = {"const": float(coef[0]), "b_flat": float(coef[1]),
-             "b_int": float(coef[2])}
-
-    def hres(d):
-        return day_series(d, "H") - (coef[0] + coef[1] * day_series(d, "flat")
-                                     + coef[2] * day_series(d, "int"))
-
-    sp_H = std_params([day_series(d, "H") for d in train])
-    sp_R = std_params([hres(d) for d in train])
-    sp_N = std_params([day_series(d, "Hnz") for d in train])
-    xH_tr = x_of([day_series(d, "H") for d in train], sp_H)
-    xH_te = x_of([day_series(d, "H") for d in test], sp_H)
-    xR_tr = x_of([hres(d) for d in train], sp_R)
-    xR_te = x_of([hres(d) for d in test], sp_R)
-    xN_tr = x_of([day_series(d, "Hnz") for d in train], sp_N)
-    xN_te = x_of([day_series(d, "Hnz") for d in test], sp_N)
-    xH2_tr = [np.column_stack([a, b]) for a, b in zip(xH_tr, xN_tr)]
-    xH2_te = [np.column_stack([a, b]) for a, b in zip(xH_te, xN_te)]
-
-    egH = egarch_fit(r_tr, x_by_day=xH_tr, n_starts=n_starts, seed=seed)
-    egR = egarch_fit(r_tr, x_by_day=xR_tr, n_starts=n_starts, seed=seed)
-    egN = egarch_fit(r_tr, x_by_day=xN_tr, n_starts=n_starts, seed=seed)
-    eg2 = egarch_fit(r_tr, x_by_day=xH2_tr, n_starts=n_starts, seed=seed)
-    raw_egH = at_rows(egarch_forecast_n(egH, r_tr, x_by_day=xH_tr, n=n), i_tr)
-    mH = np.isfinite(raw_egH) & np.isfinite(ytr) & (raw_egH > 0)
-    c_egH = float(np.mean(ytr[mH]) / np.mean(raw_egH[mH])) if mH.any() else 1.0
-    raw_egR = at_rows(egarch_forecast_n(egR, r_tr, x_by_day=xR_tr, n=n), i_tr)
-    mR = np.isfinite(raw_egR) & np.isfinite(ytr) & (raw_egR > 0)
-    c_egR = float(np.mean(ytr[mR]) / np.mean(raw_egR[mR])) if mR.any() else 1.0
-    raw_egN = at_rows(egarch_forecast_n(egN, r_tr, x_by_day=xN_tr, n=n), i_tr)
-    mN = np.isfinite(raw_egN) & np.isfinite(ytr) & (raw_egN > 0)
-    c_egN = float(np.mean(ytr[mN]) / np.mean(raw_egN[mN])) if mN.any() else 1.0
-    raw_eg2 = at_rows(egarch_forecast_n(eg2, r_tr, x_by_day=xH2_tr, n=n), i_tr)
-    m2 = np.isfinite(raw_eg2) & np.isfinite(ytr) & (raw_eg2 > 0)
-    c_eg2 = float(np.mean(ytr[m2]) / np.mean(raw_eg2[m2])) if m2.any() else 1.0
-    egH_te = egarch_forecast_n(egH, r_te, x_by_day=xH_te, n=n)
-    egR_te = egarch_forecast_n(egR, r_te, x_by_day=xR_te, n=n)
-    egN_te = egarch_forecast_n(egN, r_te, x_by_day=xN_te, n=n)
-    eg2_te = egarch_forecast_n(eg2, r_te, x_by_day=xH2_te, n=n)
-    theta_se = {"H": egarch_theta_se(egH, r_tr, xH_tr),
-                "HRES": egarch_theta_se(egR, r_tr, xR_tr),
-                "HNZ": egarch_theta_se(egN, r_tr, xN_tr),
-                "H2": egarch_theta_se(eg2, r_tr, xH2_tr)}
-
-    qs = np.array([0.05, 0.2, 0.4, 0.6, 0.8])
-    Hq = np.quantile(H_tr[np.isfinite(H_tr)], qs) \
-        if np.isfinite(H_tr).sum() > 10 else np.array([])
-    Hb = _bucket_means(H_tr, ytr, Hq); Hb2 = _bucket_means(H_tr, ytr, Hq[:1])
-
     rows = []
     for di, d in enumerate(test):
         rr = d["rows"]; nn = rr.height
         t = rr["t"].to_numpy()
         date = rr["date"][0] if "date" in rr.columns else di
-        xHrow = rr["H"].to_numpy() if "H" in rr.columns else np.full(nn, np.nan)
         raw_e = ewma_te[di][i_te[di]]
         raw_g = eg_te[di][i_te[di]]
-        raw_h = egH_te[di][i_te[di]]
-        raw_r = egR_te[di][i_te[di]]
-        raw_n = egN_te[di][i_te[di]]
-        raw_2 = eg2_te[di][i_te[di]]
         cand = {
             "NULL": np.full(nn, mean_rv),
             "EWMA": np.where(np.isfinite(raw_e), c_ewma * raw_e, np.nan),
             "EGARCH": np.where(np.isfinite(raw_g), c_eg * raw_g, np.nan),
-            "EGARCH_H": np.where(np.isfinite(raw_h), c_egH * raw_h, np.nan),
-            "EGARCH_HRES": np.where(np.isfinite(raw_r), c_egR * raw_r, np.nan),
-            "EGARCH_HNZ": np.where(np.isfinite(raw_n), c_egN * raw_n, np.nan),
-            "EGARCH_H2": np.where(np.isfinite(raw_2), c_eg2 * raw_2, np.nan),
-            "SINGHA_Q": np.where(np.isfinite(xHrow),
-                                 Hb[np.searchsorted(Hq, xHrow)], np.nan),
-            "SINGHA_FLAG": np.where(np.isfinite(xHrow),
-                                    Hb2[np.searchsorted(Hq[:1], xHrow)], np.nan),
         }
         for model, h in cand.items():
             rows.append(pd.DataFrame({"model": model, "date": date,
@@ -993,13 +769,8 @@ def fit_models(train: list[dict], test: list[dict],
     preds = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
         columns=["model", "date", "t", "h"])
     params = {"mean_rv": mean_rv, "c_ewma": c_ewma, "c_eg": c_eg,
-              "c_egH": c_egH, "c_egHRES": c_egR,
-              "c_egHNZ": c_egN, "c_egH2": c_eg2,
-              "lambda": lam, "egarch": eg, "egarch_h": egH,
-              "egarch_hres": egR, "egarch_hnz": egN, "egarch_h2": eg2,
-              "theta_se": theta_se,
-              "init_var": init, "Hq": Hq, "H_buckets": Hb,
-              "x_H": sp_H, "x_HRES": sp_R, "x_HNZ": sp_N, "ortho": ortho}
+              "lambda": lam, "egarch": eg,
+              "init_var": init}
     return preds, params
 
 

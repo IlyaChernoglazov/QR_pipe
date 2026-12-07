@@ -1,7 +1,40 @@
 # Methods registry — one card per method used in experiments.
 # Usage log (append JSON lines): USAGE_LOG.ndjson
 #   {"ts": "...", "exp": "EXP-YYYYMMDD-NNN", "method": "...", "mode": "exploration|validation", "verdict": "...", "notes": "..."}
-methods: []
+methods:
+- name: markov_transition_entropy
+  tags: [entropy, microstructure, negative-result]
+  canonical_keywords: [singha, transition entropy, sign x volume chain]
+  status: deprecated
+  source: arXiv 2512.15720 (Singha); implemented in mm/vol.py v9, removed in v10
+  failure_modes: [flat-trade dominance on MOEX (58-92% empty seconds),
+                  large-tick instruments collapse to flat state,
+                  no QLIKE gain over plain EGARCH OOS]
+  minimal_test: "EGARCH-X with lagged H/Hnz vs plain EGARCH on same rows"
+  verdict: "NEGATIVE 2026-02: EGARCH_H/HRES/HNZ/H2 and SINGHA_Q/FLAG gave no
+           stable QLIKE improvement vs EGARCH on SiH6 and USDRUBF
+           (notebooks 06, vol v9). Matches VertoxQuant finding that
+           EGARCH beats entropy approaches. All entropy code removed."
+- name: ewma_volatility_trade_clock
+  tags: [volatility, baseline, trade-clock]
+  canonical_keywords: [ewma, lambda, realized variance]
+  status: validated
+  source: VertoxQuant "Volatility forecasting from HFT"; mm/vol.py
+  minimal_test: "QLIKE-tuned lambda, day-reset recursion, c-scaled RV_n"
+- name: egarch_trade_clock
+  tags: [volatility, champion, trade-clock]
+  canonical_keywords: [egarch, qml, asymmetric variance]
+  status: validated
+  source: VertoxQuant "Volatility forecasting from HFT"; mm/vol.py
+  minimal_test: "Gaussian QML multistart L-BFGS-B on per-trade returns"
+- name: hawkes_intensity
+  tags: [point-process, regime, intraday]
+  canonical_keywords: [hawkes, self-exciting, branching ratio]
+  status: experimental
+  source: VertoxQuant Dec-2025 intensity article; mm/regimes.py
+  failure_modes: [nonstationarity, edge effects at session bounds,
+                  window-fit averaging across regimes]
+  minimal_test: "tau-residual uniformity u_i = 1-exp(-Lambda_i)"
 # card template:
 # - name: hawkes_excitation
 #   tags: [point-process, regime, intraday]
