@@ -130,3 +130,18 @@ methods:
   verdict: "CNY 21->22 Oct: ARCOR-log DM=-30.3 vs EGARCH on illiquid TOD
            (experts diversify); TOM best-expert EWMA not beaten
            (+1.29); AF_d03 tracks closer than static AF"
+- name: quantile_heads_cqr_aci_evt
+  tags: [distributional, quantile, conformal, evt, intervals]
+  canonical_keywords: [pinball loss, cqr conformal, aci adaptive,
+                       gpd pot, conditional var es]
+  status: experimental
+  source: Phase-5 roadmap; notebooks/vol/07
+  failure_modes: [raw 90% band undercovers under shift (CNY 0.79/0.64
+                  vs nominal 0.90) -> CQR/ACI mandatory not optional;
+                  POT var_a formula: n/n_exc already carries (1-Fu) —
+                  extra (1-Fu) factor gives var_a < u bug]
+  minimal_test: "cov_cqr ~ 0.90 vs cov_raw under shift; VaR99_z > u_95"
+  verdict: "CNY 21->22: raw band covers 0.64-0.79 (undercovers), CQR
+           0.82-0.94, ACI online ~0.89 with alpha->0.01-0.04;
+           EVT xi ~0.15 both fx symbols (lighter than BTC 0.23),
+           VaR99_z ~3.9, ES99_z ~5.3"
