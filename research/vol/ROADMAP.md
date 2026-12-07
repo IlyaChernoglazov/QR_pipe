@@ -32,8 +32,22 @@ Log verdict in `research/methods/USAGE_LOG.ndjson`.
 - Signature plot: RV vs sampling frequency on mid -> noise floor.
 - Clock diagnostics (extend `07_sampling_clocks`): excess kurtosis ~3 in
   trade time, squared-return ACF decay, TOD seasonality removal.
-- TOD profiles: binned RV and binned trade counts by session phase
-  (MOEX morning/day/evening + auctions) -> deterministic seasonal factor.
+- **Seasonality discovery via pulsar epoch-folding**
+  (`pulsar-seasonality-detection`), replaces naive binned TOD profiles:
+  seasonalities on MOEX are bursts (open/close flows, hourly algos, CNY
+  fixing ~09:15 Beijing), not waves -> FFT/periodogram fails, epoch
+  folding finds onset+shape.
+  - Scan T = sum( x̄(τ) − mean )^2 / (sigma^2/K) ~ chi2_{P−1} over
+    P = 2..Pmax on session-clock indexes only (fold within tradable
+    segments, never across overnight gaps); Bonferroni threshold.
+  - Iterate: strongest P -> extract profile -> subtract -> rescan,
+    gcd dof-correction for subtracted periods (prevents divisor/multiple
+    ghosts).
+  - Series to scan: minutely |r| / RV (vol seasonal multiplier for
+    Phases 2-3), trade counts per minute (seasonal term for the GLM /
+    Hawkes baseline), sign-transformed returns (execution-bot bursts).
+  - Caveat from the article: folds must be ~independent -> prewhiten
+    (AR on log-RV) or permutation/block null, since vol is AR(1).
 
 ## Phase 2 — vol core (working: EWMA + EGARCH(1,1))
 
