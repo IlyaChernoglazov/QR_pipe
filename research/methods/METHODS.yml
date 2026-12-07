@@ -43,3 +43,29 @@ methods:
 #   source: docs/MM_RESEARCH.md
 #   failure_modes: [nonstationarity, edge effects at session bounds]
 #   minimal_test: "synthetic vs bars source agreement"
+- name: signature_plot
+  tags: [measurement, microstructure, noise-floor]
+  canonical_keywords: [rv signature, sampling frequency, realized variance]
+  status: experimental
+  source: VertoxQuant vol-HFT article; EXP-20261207-001
+  minimal_test: "RV(dt)/s vs dt grid on tradable mid; flat => no noise floor"
+- name: epoch_folding_seasonality
+  tags: [seasonality, periodogram, chi2]
+  canonical_keywords: [pulsar folding, epoch folding, chi2 fold statistic]
+  status: experimental
+  source: VertoxQuant pulsar-seasonality-detection
+  failure_modes: [weak power at few sessions, AR(1) inflates chi2 -> needs
+                  permutation/block null]
+  minimal_test: "fold scan T(P) vs Bonferroni + circular-shift null, iterate"
+- name: clock_diagnostics
+  tags: [sampling, trade-clock, kurtosis, acf]
+  canonical_keywords: [excess kurtosis, acf r2, zero share, intertrade time]
+  status: experimental
+  source: VertoxQuant trading-in-volume-time; EXP-20261207-001
+  minimal_test: "kurtosis + ACF(r^2) + zero_share in trade vs 1s clock"
+- name: volume_stylized_facts
+  tags: [volume, intensity, stylized-facts]
+  canonical_keywords: [count-volume convexity, volume mean reversion, acf]
+  status: experimental
+  source: VertoxQuant dance-of-volume-and-price; EXP-20261207-001
+  minimal_test: "corr(cnt,vol), corr(dvol_t,dvol_{t+1}), ACF lag1"

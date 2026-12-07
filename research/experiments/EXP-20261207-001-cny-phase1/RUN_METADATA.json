@@ -1,0 +1,22 @@
+{
+  "command": "python/.venv/Scripts/python.exe python/scripts/phase1_cny_measurements.py",
+  "started_at": "2026-12-07T~run",
+  "finished_at": "2026-12-07T~run",
+  "exit_code": 0,
+  "env": {
+    "python": "Python 3.12.10",
+    "rustc": "n/a",
+    "git_sha": "6fac654"
+  },
+  "datasets": {
+    "universe_key": "cny-vol-v1",
+    "partitions": [
+      "raw_events/market=fx/date=2025-10-2{1,2}",
+      "raw_events/market=futures/date=2025-10-2{1,2}",
+      "top_of_book/...same"
+    ]
+  },
+  "code_refs": [
+    "python/scripts/phase1_cny_measurements.py"
+  ]
+}
