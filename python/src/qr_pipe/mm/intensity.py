@@ -47,40 +47,62 @@ def collapse_events(ts_ns: np.ndarray, weights: np.ndarray | None = None):
 
 
 def taker_rows(tape) -> np.ndarray:
-    """Indices of TAKER (aggressor-first) trade rows in a RawTape.
+    """Indices of TAKER (aggressor) trade rows in a RawTape.
 
-    OrderLog writes each match as a (taker, maker) row pair: same
-    trade_id/ts/price/volume, opposite sides, taker first. Real trades =
-    raw TRADE rows / 2 (= bars.n_trades). On futures trade_id is the
-    aggressor's order id and is reused across matches, so pairing is
-    positional within (ts, tid) groups, not by tid alone.
-    Returns sorted indices of taker rows; ``side`` gives aggressor dir.
-    """
+    Match = 2 consecutive rows sharing (ts, trade_id, price, volume) with
+    opposite sides. The aggressor leg is the one whose order_id is NOT
+    resting in the book at match time (same rule as
+    ``qr_features::trade_aggressor``: non-resting side; tie-break =
+    larger order_id). NB: row order within a pair is fixed B-then-S on
+    MOEX, NOT aggressor-first — position alone cannot identify takers.
+    Returns sorted indices of taker rows; ``tape.side[rows]`` is the
+    aggressor direction (0=bid=buy, 1=ask=sell)."""
     import numpy as np
-    tr = np.flatnonzero(tape.action == 2)
-    ts = tape.ts[tr]
-    tid = tape.trade_id[tr]
-    side = tape.side[tr]
-    tp = tape.trade_price[tr]
-    vol = tape.volume[tr]
-    n = len(tr)
-    is_taker = np.zeros(n, dtype=bool)
-    unpaired = 0
+    n = len(tape.ts)
+    resting = set()
+    taker_idx = []
     i = 0
+    act = tape.action
     while i < n:
-        if (i + 1 < n and ts[i + 1] == ts[i] and tid[i + 1] == tid[i]
-                and tp[i + 1] == tp[i] and vol[i + 1] == vol[i]
-                and side[i + 1] != side[i]):
-            is_taker[i] = True  # first row of the pair is the taker leg
-            i += 2
-        else:
-            unpaired += 1  # row without a matching maker leg
-            is_taker[i] = True  # keep as its own event
+        a = int(act[i])
+        if a == 1:
+            if tape.volume[i] > 0:
+                resting.add(int(tape.order_id[i]))
             i += 1
-    if unpaired:
-        print(f"taker_rows: {unpaired} unpaired trade rows "
-              f"({unpaired / n:.2%})", flush=True)
-    return tr[is_taker]
+            continue
+        if a == 0:
+            resting.discard(int(tape.order_id[i]))
+            i += 1
+            continue
+        if a != 2:
+            i += 1
+            continue
+        # collect consecutive trade rows sharing (ts, tid, tp, vol)
+        j = i
+        while (j + 1 < n and int(act[j + 1]) == 2
+               and tape.ts[j + 1] == tape.ts[i]
+               and tape.trade_id[j + 1] == tape.trade_id[i]
+               and tape.trade_price[j + 1] == tape.trade_price[i]
+               and tape.volume[j + 1] == tape.volume[i]):
+            j += 1
+        # pair off rows in order; pick the non-resting leg as taker
+        k = i
+        while k + 1 <= j:
+            oa, ob = int(tape.order_id[k]), int(tape.order_id[k + 1])
+            ra, rb = oa in resting, ob in resting
+            if ra and not rb:
+                taker_idx.append(k)
+            elif rb and not ra:
+                taker_idx.append(k + 1)
+            else:
+                taker_idx.append(k if oa > ob else k + 1)  # newer oid
+            resting.add(oa)
+            resting.add(ob)
+            k += 2
+        if (j - i + 1) % 2:
+            taker_idx.append(j)  # unpaired tail row, keep as event
+        i = j + 1
+    return np.asarray(taker_idx, dtype=np.int64)
 
 
 def tau_test(u: np.ndarray) -> dict:
@@ -284,3 +306,129 @@ def hawkes_tau(ts_s: np.ndarray, mu: float, a1: float, b1: float,
 def predict_exceedance(n_events_draws: np.ndarray, K: int) -> float:
     """P(N > K) from simulated/expected count draws."""
     return float((np.asarray(n_events_draws) > K).mean())
+
+
+# ------------------------------------- buy/sell asymmetric marked Hawkes
+
+@njit(cache=True)
+def _hawkes_ll_side(ts: np.ndarray, marks: np.ndarray, side: np.ndarray,
+                    mu: float, a1b: float, a1s: float, b1: float,
+                    a2: float, b2: float) -> float:
+    """log p for side-split fast kernel: kick = mark * a_{side} * e^{-b dt}.
+
+    ``side``: +1 buy aggressor, -1 sell. Fast kernel keeps separate
+    amplitudes a1b/a1s (tells whether buys excite the flow more than
+    sells); slow kernel shared (a2, b2)."""
+    n = len(ts)
+    s1b = s1s = s2 = 0.0
+    tot = 0.0
+    for i in range(n):
+        if i:
+            dt = ts[i] - ts[i - 1]
+            e1 = np.exp(-b1 * dt)
+            s1b *= e1
+            s1s *= e1
+            s2 *= np.exp(-b2 * dt)
+        lam = mu + s1b + s1s + s2
+        tot += np.log(max(lam, 1e-300))
+        if side[i] > 0:
+            s1b += a1b * marks[i]
+        else:
+            s1s += a1s * marks[i]
+        s2 += a2 * marks[i]
+    T = ts[-1] - ts[0]
+    integ = mu * T
+    for j in range(n - 1):
+        rem = T - ts[j]
+        a1 = a1b if side[j] > 0 else a1s
+        integ += marks[j] * (a1 / b1) * (1.0 - np.exp(-b1 * rem))
+        integ += marks[j] * (a2 / b2) * (1.0 - np.exp(-b2 * rem))
+    return tot - integ
+
+
+def hawkes_fit_side(ts_s: np.ndarray, marks: np.ndarray, sides: np.ndarray,
+                    *, window_s: float | None = None, n_starts: int = 6,
+                    seed: int = 0) -> dict:
+    """Windowed MLE with side-split fast-kernel amplitudes.
+
+    Returns per-window (mu, a1b, a1s, b1, a2, b2) + branching =
+    E[mark] * (a1bar/b1 + a2/b2) with a1bar the side-mean amplitude."""
+    rng = np.random.default_rng(seed)
+    t = np.asarray(ts_s, dtype=float)
+    m = np.asarray(marks, dtype=float)
+    s = np.asarray(sides, dtype=float)
+    if window_s is None:
+        window_s = max(t[-1] - t[0], 1.0)
+    edges = np.arange(0.0, t[-1] + window_s, window_s)
+    w_lo = np.searchsorted(t, edges[:-1], side="left")
+    w_hi = np.searchsorted(t, edges[1:], side="left")
+
+    bounds = [(1e-6, None)] * 3 + [(1e-4, None)] + [(1e-6, None), (1e-4, None)]
+    fits = []
+    for lo, hi in zip(w_lo, w_hi):
+        tw = t[lo:hi]
+        if len(tw) < 50:
+            continue
+        tw = tw - tw[0]
+        mw, sw = m[lo:hi], s[lo:hi]
+        mean_m = float(mw.mean())
+        rate = len(tw) / max(tw[-1], 1e-9)
+        best = None
+        for k in range(n_starts):
+            if k == 0:
+                x0 = [0.5 * rate, 0.5 * rate, 0.5 * rate, 2.0, 0.3 * rate, 0.2]
+            else:
+                a0 = rate * rng.uniform(0.1, 1.0)
+                x0 = [rate * rng.uniform(0.1, 1.5),
+                      a0 * rng.uniform(0.7, 1.3), a0 * rng.uniform(0.7, 1.3),
+                      10 ** rng.uniform(-1, 1.5),
+                      rate * rng.uniform(0.05, 0.5), 10 ** rng.uniform(-2, 0.7)]
+            r = minimize(lambda x: -_hawkes_ll_side(tw, mw, sw, *x), x0,
+                         method="L-BFGS-B", bounds=bounds)
+            if best is None or r.fun < best.fun:
+                best = r
+        mu, a1b, a1s, b1, a2, b2 = best.x
+        w_b = float((sw > 0).mean())
+        a1bar = w_b * a1b + (1 - w_b) * a1s
+        fits.append({"n_events": int(len(tw)),
+                     "mu": mu, "a1b": a1b, "a1s": a1s, "b1": b1,
+                     "a2": a2, "b2": b2,
+                     "buy_share": w_b,
+                     "side_ratio": a1b / a1s if a1s > 0 else np.nan,
+                     "kernel_mass": a1bar / b1 + a2 / b2,
+                     "branching": mean_m * (a1bar / b1 + a2 / b2),
+                     "loglik": -best.fun})
+    med = {k: float(np.nanmedian([f[k] for f in fits])) for k in
+           ("mu", "a1b", "a1s", "b1", "a2", "b2", "side_ratio",
+            "branching")} if fits else {}
+    return {"windows": fits, "median": med}
+
+
+def hawkes_tau_side(ts_s: np.ndarray, marks: np.ndarray, sides: np.ndarray,
+                    mu: float, a1b: float, a1s: float, b1: float,
+                    a2: float, b2: float) -> dict:
+    """Tau-residuals for the side-split Hawkes path."""
+    t = np.asarray(ts_s, dtype=float)
+    m = np.asarray(marks, dtype=float)
+    s = np.asarray(sides, dtype=float)
+    n = len(t)
+    comp = np.empty(n)
+    comp[0] = mu * t[0]
+    s1b = a1b * m[0] if s[0] > 0 else 0.0
+    s1s = a1s * m[0] if s[0] <= 0 else 0.0
+    s2 = a2 * m[0]
+    for i in range(1, n):
+        dt = t[i] - t[i - 1]
+        comp[i] = (mu * dt
+                   + ((s1b + s1s) / b1) * (1.0 - np.exp(-b1 * dt))
+                   + (s2 / b2) * (1.0 - np.exp(-b2 * dt)))
+        e1 = np.exp(-b1 * dt)
+        s1b *= e1
+        s1s *= e1
+        s2 = s2 * np.exp(-b2 * dt) + a2 * m[i]
+        if s[i] > 0:
+            s1b += a1b * m[i]
+        else:
+            s1s += a1s * m[i]
+    u = 1.0 - np.exp(-comp)
+    return {"u": u[1:], "tau": tau_test(u[1:])}
