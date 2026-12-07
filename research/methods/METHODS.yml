@@ -95,3 +95,20 @@ methods:
                   x[t] must precede r[t] (causal lag 1);
                   single-fold OOS unstable — needs multi-day panel]
   minimal_test: "QLIKE + DM vs EWMA/EGARCH on walk-forward folds"
+- name: diag_gaussian_hmm
+  tags: [regime, hmm, baum-welch, microstructure]
+  canonical_keywords: [hidden markov, emission vector, log-space
+                       forward-backward, viterbi, regime durations]
+  status: experimental
+  source: regime-switching + fitting-regime articles; mm/hmm.py +
+          notebooks/vol/05; EXP CNY 2025-10-21/22
+  failure_modes: [underflow without log-space fwd/bwd; local maxima —
+                  GMM init + multi-start mandatory; singular states —
+                  var floor 1e-6; proxy first-order test must precede fit]
+  minimal_test: "synthetic 2-regime recovery acc>0.9, A diag within 0.05;
+                 EM ll nondecreasing"
+  verdict: "CNY 21/22 Oct: K=2 decodes liquid vs illiquid/wide-spread
+           state (depth z -3.6 on fut); durations 100-1200 bars; proxy
+           test shows memory>1lag (hidden states justified); GMM
+           agreement 0.96-0.98 -> HMM mostly a smoother; run cv 1.4-5.8
+           -> durations non-geometric, HSMM candidate"
