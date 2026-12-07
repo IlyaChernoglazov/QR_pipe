@@ -69,3 +69,13 @@ methods:
   status: experimental
   source: VertoxQuant dance-of-volume-and-price; EXP-20261207-001
   minimal_test: "corr(cnt,vol), corr(dvol_t,dvol_{t+1}), ACF lag1"
+- name: marked_hawkes_mle
+  tags: [intensity, point-process, hawkes, tau-diagnostics]
+  canonical_keywords: [marked hawkes, double-exp kernel, branching ratio,
+                       time-rescaling, compensator]
+  status: experimental
+  source: VertoxQuant order-flow + Phase-3 roadmap; EXP CNY 2025-10-21
+  failure_modes: [degenerates to instantaneous kernel on identical ts —
+                  collapse fills first; windowed fit only (regime mixing);
+                  TOD in mu unmodeled -> residual tau deviation]
+  minimal_test: "synthetic cluster process recovers branching<1; KS on u_i"
