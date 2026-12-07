@@ -103,9 +103,17 @@ Products: lambda nowcast, P(N_{t,t+h} > K), branching ratio, surprise N - Lambda
 
 ## Phase 5 — intervals, not points
 
-- Distributional regression (NGBoost Student-t mu/sigma/nu) -> vol + tails + ES.
+- Distributional regression = upgrade of the Phase-2b GBM track: predict
+  the whole law RV_n | X ~ D(mu(x), sigma(x), nu(x)) by joint MLE, not
+  mean-then-sigma. NGBoost (`ngboost` pkg, Student-t with log-sigma /
+  log-nu links; natural-gradient boosting, one tree per parameter) or
+  CatBoost with a per-parameter NLL objective. Scoring by proper rules
+  (NLL/CRPS), calibration via PIT histogram. Read off: sigma-forecast,
+  quantiles, P(RV > K), tail probs, ES — dispersion *with confidence*,
+  which is exactly the quoting-width input of Phase 6.
 - Conformal/CQR + ACI on top of any forecaster -> coverage-guaranteed bands
-  under regime shift.
+  under regime shift (model-free complement; also usable on the
+  NGBoost quantiles themselves).
 
 ## Phase 6 — downstream (MM hooks)
 
