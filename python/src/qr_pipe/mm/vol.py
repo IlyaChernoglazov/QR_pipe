@@ -37,6 +37,7 @@ to mean-revert. Rows with NaN x get a zero theta-term (pure EGARCH).
 from __future__ import annotations
 
 import hashlib
+import math
 import json
 import os
 import time
@@ -369,7 +370,116 @@ def feature_rows(tr: pl.DataFrame, n: int = N_TRADES) -> pl.DataFrame:
     return out
 
 
+PK_FEAT_COLS = ["ts_ns", "spread", "imb_l1", "imb_l5", "depth_bid_l5",
+                "depth_ask_l5", "ofi_sum_10s", "signed_volume_10s",
+                "trade_count_10s", "realized_var_10s", "volume",
+                "buy_aggr_volume", "sell_aggr_volume"]
+
+CB_FEATURES = ["flat120", "tint", "ret_trail", "hour_msk",
+               "logrv_50", "logrv_100", "logrv_200", "dur_back_s",
+               "vol_trail", "buy_share", "spread", "imb_l1", "imb_l5",
+               "log_depth_l5", "ofi_sum_10s", "signed_volume_10s",
+               "trade_count_10s", "rv_10s", "aggr_buy_share"]
+
+
+def cb_features(cfg: MMConfig, day: str, symbol: str,
+                n: int = N_TRADES) -> pl.DataFrame:
+    """Phase-2b decision-row feature matrix for nonlinear forecasters.
+
+    Rows = feature_rows() decision rows (target ``rv``, plus ``r_h``,
+    ``dur_s``, ``mid_t``). All features are causal (ts <= ts_i):
+
+      flat120, tint, ret_trail, hour_msk   -- from feature_rows
+      logrv_{n,2n,4n}  -- log1p trailing RV over last w trades, same-seg
+      dur_back_s       -- seconds covered by the last n trades
+      vol_trail        -- mean taker volume over last n trades
+      buy_share        -- aggressor buy share over last n trades
+      spread, imb_l1, imb_l5, log_depth_l5, ofi_sum_10s,
+      signed_volume_10s, trade_count_10s, rv_10s, aggr_buy_share
+                         -- packet state, asof last packet with ts <= t_i
+    """
+    tr, _ = day_frames(cfg, day, symbol)
+    rows = feature_rows(tr, n)
+    if rows.height == 0:
+        return rows
+    ts = tr["ts"].to_numpy(); sg = tr["seg"].to_numpy()
+    r = tr["r"].to_numpy(); vol = tr["vol"].to_numpy()
+    side = tr["side"].to_numpy()
+    i = rows["i"].to_numpy(); seg_i = rows["seg"].to_numpy()
+
+    cs_r2 = np.r_[0.0, np.cumsum(np.where(np.isfinite(r), r, 0.0) ** 2)]
+    cs_vol = np.r_[0.0, np.cumsum(np.nan_to_num(vol))]
+    cs_buy = np.r_[0.0, np.cumsum((side > 0).astype(float))]
+
+    def trail(cs, w):
+        j = i - w + 1
+        ok = (j >= 0) & (sg[np.clip(j, 0, None)] == seg_i)
+        v = cs[i + 1] - cs[np.clip(j, 0, None)]
+        return np.where(ok, v, np.nan)
+
+    feats = {}
+    for w in (n, 2 * n, 4 * n):
+        feats[f"logrv_{w}"] = np.log1p(trail(cs_r2, w))
+    j = i - n + 1
+    feats["dur_back_s"] = np.where(
+        (j >= 0) & (sg[np.clip(j, 0, None)] == seg_i),
+        (ts[i] - ts[np.clip(j, 0, None)]) / NS_PER_S, np.nan)
+    feats["vol_trail"] = trail(cs_vol, n) / n
+    feats["buy_share"] = trail(cs_buy, n) / n
+
+    pk = data.load_packets(cfg, day, symbol, PK_FEAT_COLS)
+    if pk.height:
+        pts = pk["ts_ns"].cast(pl.Int64).to_numpy()
+        j = np.clip(np.searchsorted(pts, rows["t"].to_numpy(),
+                                    "right") - 1, 0, None)
+        spread = pk["spread"].to_numpy().astype(float)[j]
+        depth = (pk["depth_bid_l5"].to_numpy().astype(float)[j]
+                 + pk["depth_ask_l5"].to_numpy().astype(float)[j])
+        bag = pk["buy_aggr_volume"].to_numpy().astype(float)[j]
+        sag = pk["sell_aggr_volume"].to_numpy().astype(float)[j]
+        feats["spread"] = spread
+        feats["imb_l1"] = pk["imb_l1"].to_numpy().astype(float)[j]
+        feats["imb_l5"] = pk["imb_l5"].to_numpy().astype(float)[j]
+        feats["log_depth_l5"] = np.log1p(depth)
+        feats["ofi_sum_10s"] = pk["ofi_sum_10s"].to_numpy().astype(float)[j]
+        feats["signed_volume_10s"] = \
+            pk["signed_volume_10s"].to_numpy().astype(float)[j]
+        feats["trade_count_10s"] = \
+            pk["trade_count_10s"].to_numpy().astype(float)[j]
+        feats["rv_10s"] = pk["realized_var_10s"].to_numpy().astype(float)[j]
+        feats["aggr_buy_share"] = np.where(bag + sag > 0,
+                                           bag / (bag + sag), np.nan)
+    return rows.hstack(pl.DataFrame(feats))
+
+
 # ------------------------------------------------------------------- models
+
+class QlikeLoss:
+    """CatBoost custom objective: stabilized QLIKE on log-RV targets.
+
+    Target t = log y (y = realized var > 0). Approx a ~= log h.
+    L(a, t) = e^{t-a} + a;  dL/da = 1 - e^{t-a};  d2L/da2 = e^{t-a}.
+    Stabilization (QLIKE Hessian -> 0 when e^{t-a} -> 0 makes Newton steps
+    -der1/der2 diverge): exponent clipped to [-20, 10], Hessian floored
+    at 0.1 -> per-leaf step bounded ~ +-10. Still exact up to the clips.
+    Must stay numba-compatible — CatBoost njit-compiles this method.
+    File-based because CatBoost inspects the class source to JIT it.
+    """
+
+    def calc_ders_range(self, approxes, targets, weights):
+        result = []
+        for j in range(len(targets)):
+            u = targets[j] - approxes[j]
+            if u > 10.0:
+                u = 10.0
+            elif u < -20.0:
+                u = -20.0
+            e = math.exp(u)
+            if e < 0.1:
+                e = 0.1
+            result.append((1.0 - e, e))
+        return result
+
 
 def qlike_star(y: np.ndarray, h: np.ndarray) -> np.ndarray:
     """QLIKE* = y/h + log h (defined at y=0; pairwise diffs = QLIKE diffs)."""
