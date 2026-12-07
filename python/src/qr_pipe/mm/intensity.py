@@ -33,10 +33,10 @@ def collapse_events(ts_ns: np.ndarray, weights: np.ndarray | None = None):
     """Collapse identical timestamps into one event with marks.
 
     MOEX OrderLog stamps every fill of a single aggressor sweep with the
-    same ts (69% of CNY trades share a timestamp) — fitting point-process
-    MLE on raw fills degenerates the kernel to instantaneous (a,b -> inf).
-    Collapsed events get ``n_fills`` and ``weight`` marks (e.g. total
-    volume); returns (ts_ns_unique, n_fills, weights)."""
+    same ts — fitting point-process MLE on raw fills degenerates the
+    kernel to instantaneous (a,b -> inf). Collapsed events get
+    ``n_fills`` and ``weight`` marks (e.g. total volume); returns
+    (ts_ns_unique, n_fills, weights)."""
     ts = np.asarray(ts_ns, dtype=np.int64)
     u, inv, cnt = np.unique(ts, return_inverse=True, return_counts=True)
     if weights is None:
@@ -44,6 +44,43 @@ def collapse_events(ts_ns: np.ndarray, weights: np.ndarray | None = None):
     else:
         w = np.bincount(inv, weights=np.asarray(weights, dtype=float))
     return u, cnt.astype(float), w
+
+
+def taker_rows(tape) -> np.ndarray:
+    """Indices of TAKER (aggressor-first) trade rows in a RawTape.
+
+    OrderLog writes each match as a (taker, maker) row pair: same
+    trade_id/ts/price/volume, opposite sides, taker first. Real trades =
+    raw TRADE rows / 2 (= bars.n_trades). On futures trade_id is the
+    aggressor's order id and is reused across matches, so pairing is
+    positional within (ts, tid) groups, not by tid alone.
+    Returns sorted indices of taker rows; ``side`` gives aggressor dir.
+    """
+    import numpy as np
+    tr = np.flatnonzero(tape.action == 2)
+    ts = tape.ts[tr]
+    tid = tape.trade_id[tr]
+    side = tape.side[tr]
+    tp = tape.trade_price[tr]
+    vol = tape.volume[tr]
+    n = len(tr)
+    is_taker = np.zeros(n, dtype=bool)
+    unpaired = 0
+    i = 0
+    while i < n:
+        if (i + 1 < n and ts[i + 1] == ts[i] and tid[i + 1] == tid[i]
+                and tp[i + 1] == tp[i] and vol[i + 1] == vol[i]
+                and side[i + 1] != side[i]):
+            is_taker[i] = True  # first row of the pair is the taker leg
+            i += 2
+        else:
+            unpaired += 1  # row without a matching maker leg
+            is_taker[i] = True  # keep as its own event
+            i += 1
+    if unpaired:
+        print(f"taker_rows: {unpaired} unpaired trade rows "
+              f"({unpaired / n:.2%})", flush=True)
+    return tr[is_taker]
 
 
 def tau_test(u: np.ndarray) -> dict:

@@ -1,0 +1,13 @@
+{
+  "experiment": "EXP-20261207-002",
+  "title": "CNY intensity ladder + deep data validation",
+  "dates": ["2025-10-21", "2025-10-22"],
+  "symbols": ["CNYRUB_TOM", "CNY000000TOD", "CNYRUBF", "CRZ5"],
+  "inputs": ["raw_events", "top_of_book", "features/bar=1s", "features/bar=event"],
+  "scripts": ["python/scripts/validate_cny_data.py",
+              "python/scripts/phase3_cny_intensity.py"],
+  "module": "python/src/qr_pipe/mm/intensity.py",
+  "artifacts": "C:/QR_pipe/store/research/vol/EXP-20261207-002/",
+  "mode": "exploration",
+  "created": "2026-12-07"
+}
