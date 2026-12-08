@@ -86,6 +86,10 @@ break, not missing data.
 over `qr_pipe.mm` — all results land inside the executed copies.
 Suggested order & env (one market run at a time; symbols comma-sep):
 
+Futures symbol note: the CRM6 ticker in MOEX lists lands in the OrderLog
+as `CRZ5` (December contract, front month in October) — use
+`CNYRUBF,CRZ5` for the CNY futures set.
+
 ```bash
 cd python/notebooks/vol
 run() { $PY -m jupyter nbconvert --to notebook --execute \
