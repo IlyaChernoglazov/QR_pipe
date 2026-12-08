@@ -83,36 +83,51 @@ break, not missing data.
 ## 4. The vol/ notebook run (the actual long job)
 
 `python/notebooks/vol/`, headless, outputs to `_runs/vol/`. Thin wrappers
-over `qr_pipe.mm` — all results land inside the executed copies.
-Suggested order & env (one market run at a time; symbols comma-sep):
+over `qr_pipe.mm` — all results land inside the executed copies. One run
+covers all CNY instruments at once: fx `CNYRUB_TOM` + `CNY000000TOD`,
+futures `CNYRUBF` + family `CR` (front contract picked per day by
+own-date trade count — e.g. `CRZ5` in October; `MMConfig.family("CRZ5")
+== "CR"`, rolls are printed in the report). Selection is env-driven:
 
-Futures symbol note: the CRM6 ticker in MOEX lists lands in the OrderLog
-as `CRZ5` (December contract, front month in October) — use
-`CNYRUBF,CRZ5` for the CNY futures set.
+- `QR_VOL_INSTRUMENTS` — comma list `market:name` (default = the 4 CNY
+  instruments).
+- `QR_VOL_MIN_TRADES` — minimum own-date trades to keep a day
+  (default 500).
+- `QR_START` / `QR_END` or `QR_MM_DATES` — date range.
+- `QR_VOL_COMMON_DAYS` (default 1) — analyse only dates kept for ALL
+  listed instruments (a TOD holiday or a futures-only weekend drops the
+  date for every instrument, reason `not_common(...)`); folds are then the
+  same date pairs for all instruments. `0` = each instrument on its own
+  days. The session filter (prev evening) stays per instrument.
+
+Each notebook starts with `SMP = S.build_sample(require=...)` +
+`SMP.report()`: **check the report first** — it lists every dropped
+(instrument, day) with the reason (`no_symbol`, `no_own_trades`,
+`n_trades<N`, `no_tob`, `no_features_event`, `no_bar1s`), contract
+rolls, and warnings when a dropped/weekend partition carries trades of
+a neighbouring session. Days without the instrument (e.g. TOD absent on
+thin days) are skipped, not crashed on.
 
 ```bash
 cd python/notebooks/vol
-run() { $PY -m jupyter nbconvert --to notebook --execute \
-    --ExecutePreprocessor.timeout=-1 --output-dir /c/QR_pipe/_runs/vol \
-    --output "$1_${2}.ipynb" "$1.ipynb"; }
-
-export QR_MM_MARKET=fx
-export QR_MM_SYMBOLS=CNYRUB_TOM,CNY000000TOD
-export QR_MM_DATES=2025-10-01,2025-10-02,...,2025-10-31   # full range
-run 01_measurements fx
-run 02_intensity fx
-run 03_egarchx fx
-run 04_catboost fx
-run 05_regimes fx
-run 06_combine fx
-run 07_intervals fx
-# then QR_MM_MARKET=futures QR_MM_SYMBOLS=CNYRUBF,CRZ5, same 7 runs
+export QR_START=2026-03-19 QR_END=2026-06-01
+for nb in 01_measurements 02_intensity 03_egarchx 04_catboost \
+          05_regimes 06_combine 07_intervals; do
+  $PY -m jupyter nbconvert --to notebook --execute \
+      --ExecutePreprocessor.timeout=-1 \
+      --output-dir /c/QR_pipe/_runs/vol $nb.ipynb
+done
 ```
 
+`prev` session handling changed in VOL_VERSION v11: prev(D) is the most
+recent partition where the symbol has own-date trades (weekend/holiday
+partitions skipped; looked up over the whole store, so the first day of
+the range also gets its previous evening session) — old
+`store/mm/v1/vol/v10*` day caches are NOT reused; the first v11 run
+rebuilds them.
+
 Folds inside 03/04/06/07 are pairwise walk-forward day_i -> day_{i+1}
-by default — with ~20+ days that is already a real panel; for the
-canonical protocol switch to `vol.folds(days, train=10, test=5, step=5)`
-(edit the `folds =` line in the notebooks).
+per instrument on its own kept days.
 
 ## 5. What to look at (gates, in priority order)
 

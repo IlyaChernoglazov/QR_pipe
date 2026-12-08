@@ -79,9 +79,10 @@ def ensure_features(cfg: MMConfig, day: str, force: bool = False) -> bool:
     ``force=True`` skips the "already exists" check and rebuilds the day's
     features/labels partitions with the current spec (e.g. after an instrument
     tick changed). Only days that actually contain one of ``cfg.symbols`` in
-    raw_events are rebuilt; the rebuild preserves every symbol already present
-    in the day's features partition (``qr features`` rewrites the whole shared
-    day file, so e.g. CNYRUB_TOM alongside CNY000000TOD must not be dropped).
+    raw_events are rebuilt; the rebuild ALWAYS preserves every symbol already
+    present in the day's features partition (``qr features`` rewrites the
+    whole shared day file, so a non-force build for CRZ5 must not drop
+    CNYRUBF, and CNYRUB_TOM must survive alongside CNY000000TOD).
 
     Returns True if a qr features run happened.
     """
@@ -91,11 +92,10 @@ def ensure_features(cfg: MMConfig, day: str, force: bool = False) -> bool:
     if not force and _partition_ok(cfg, day, present):
         return False
     build = present
-    if force:
-        fp = cfg.store / "features" / "bar=event" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
-        existing = _partition_symbols(fp)
-        if existing:
-            build = sorted(set(present) | existing)
+    fp = cfg.store / "features" / "bar=event" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
+    existing = _partition_symbols(fp)
+    if existing:
+        build = sorted(set(present) | existing)
     cmd = [
         str(cfg.qr_bin), "features",
         "--store", str(cfg.store),

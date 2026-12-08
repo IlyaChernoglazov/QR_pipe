@@ -62,6 +62,11 @@ Docs: `docs/MM_RESEARCH.md` (mm pipeline), `docs/RESEARCH.md`, `docs/SYNC.md`.
 ## Rules
 
 - Notebooks are committed WITHOUT outputs; executed copies go to `_runs/`.
+- vol notebooks run all CNY instruments at once via
+  `mm.sample.build_sample` (`QR_VOL_INSTRUMENTS`, `QR_VOL_MIN_TRADES`);
+  `SMP.report()` lists dropped instrument-days and contract rolls;
+  by default only dates available for ALL instruments are used
+  (`QR_VOL_COMMON_DAYS=1`).
 - Never build features for 2025-01-03/06/08/22 on the local store (other data).
 
 ## Devin agent setup

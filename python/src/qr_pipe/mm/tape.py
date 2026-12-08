@@ -45,3 +45,12 @@ class RawTape:
             trade_price=pc.fill_null(table["trade_price"], -1).to_numpy().astype(np.int64),
 
         )
+
+    def subset(self, mask: np.ndarray) -> "RawTape":
+        """Row subset by a boolean mask (seq order preserved)."""
+        return RawTape(
+            ts=self.ts[mask], action=self.action[mask],
+            side=self.side[mask], order_id=self.order_id[mask],
+            price=self.price[mask], volume=self.volume[mask],
+            trade_id=self.trade_id[mask], trade_price=self.trade_price[mask],
+        )

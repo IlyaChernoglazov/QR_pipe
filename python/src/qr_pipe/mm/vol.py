@@ -14,8 +14,10 @@ inside tradable segments. All clocks are trade clocks:
 
 Sample: only universe-manifest symbol-days; the store's day file holds the
 previous evening session, so session_mask keeps packets/events whose MSK
-calendar date is D or prev(D) (largest store partition < D). Segments =
-tradable segments split at >GAP_SPLIT_S pauses, exactly as clocks.py v7.
+calendar date is D or prev(D) (the most recent partition before D where the
+symbol has own-date trades -- weekend/holiday partitions are skipped).
+Segments = tradable segments split at >GAP_SPLIT_S pauses, exactly as
+clocks.py v7.
 
 The per-day cache stores the trade frame only (one row per aggressive
 order, with mid/r/flat120/tint columns); no other grids are kept.
@@ -57,7 +59,9 @@ NS_PER_S = clocks.NS_PER_S
 MSK_OFFSET_NS = clocks.MSK_OFFSET_NS
 DAY_NS = clocks.DAY_NS
 
-VOL_VERSION = "v10"  # v10: entropy channels removed (negative result)
+VOL_VERSION = "v11"  # v11: prev session day = previous partition with
+# own-date trades of the symbol (weekend/holiday partitions skipped);
+# v10: entropy channels removed (negative result)
 N_TRADES = int(os.environ.get("QR_VOL_N_TRADES", "50"))  # horizon, trades
 TRAIL_W = int(os.environ.get("QR_VOL_TRAIL_W", "120"))  # trailing window, trades
 EWMA_LAMBDAS = tuple(np.round(np.arange(0.80, 0.996, 0.005), 3))
@@ -71,17 +75,22 @@ def _ord(day: str) -> int:
 
 def session_mask(ts_ns: np.ndarray, day: str, prev_day: str | None) -> np.ndarray:
     """Keep timestamps whose MSK calendar date is ``day`` or ``prev_day``
-    (the previous store partition). prev_day may be None -> only ``day``."""
-    keep = {_ord(day)}
-    if prev_day is not None:
-        keep.add(_ord(prev_day))
-    epoch_ord = 719163  # toordinal() of 1970-01-01
-    msk_ord = (np.asarray(ts_ns, dtype=np.int64) + MSK_OFFSET_NS) // DAY_NS
-    return np.isin(msk_ord + epoch_ord, sorted(keep))
+    (the previous session partition). prev_day may be None -> only ``day``."""
+    from . import sample
+    return sample.msk_date_mask(ts_ns, sample.keep_dates(day, prev_day))
 
 
-def prev_store_day(cfg: MMConfig, day: str) -> str | None:
-    """Largest store partition strictly before ``day`` (None if none)."""
+def prev_store_day(cfg: MMConfig, day: str,
+                   symbol: str | None = None) -> str | None:
+    """Previous session partition before ``day``.
+
+    With ``symbol``: most recent partition where the symbol has own-date
+    trades (sample.prev_session_day -- walks the full store, skipping
+    weekend/holiday partitions). Without: largest partition strictly
+    before ``day`` (legacy range-limited behavior)."""
+    if symbol is not None:
+        from . import sample
+        return sample.prev_session_day(cfg, day, symbol)
     days = [d for d in data.trading_days(cfg) if d < day]
     return days[-1] if days else None
 
@@ -95,7 +104,7 @@ def packet_frame(cfg: MMConfig, day: str, symbol: str,
     > GAP_SPLIT_S holes.
     """
     if prev_day is None:
-        prev_day = prev_store_day(cfg, day)
+        prev_day = prev_store_day(cfg, day, symbol)
 
     tape = data.load_raw_tape(cfg, day, symbol)
     keep_ev = session_mask(tape.ts, day, prev_day)
@@ -383,7 +392,8 @@ CB_FEATURES = ["flat120", "tint", "ret_trail", "hour_msk",
 
 
 def cb_features(cfg: MMConfig, day: str, symbol: str,
-                n: int = N_TRADES) -> pl.DataFrame:
+                n: int = N_TRADES,
+                prev_day: str | None = None) -> pl.DataFrame:
     """Phase-2b decision-row feature matrix for nonlinear forecasters.
 
     Rows = feature_rows() decision rows (target ``rv``, plus ``r_h``,
@@ -398,7 +408,7 @@ def cb_features(cfg: MMConfig, day: str, symbol: str,
       signed_volume_10s, trade_count_10s, rv_10s, aggr_buy_share
                          -- packet state, asof last packet with ts <= t_i
     """
-    tr, _ = day_frames(cfg, day, symbol)
+    tr, _ = day_frames(cfg, day, symbol, prev_day=prev_day)
     rows = feature_rows(tr, n)
     if rows.height == 0:
         return rows

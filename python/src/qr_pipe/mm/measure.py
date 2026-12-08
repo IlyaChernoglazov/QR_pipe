@@ -7,12 +7,24 @@ vol notebooks on any machine (store path is a parameter).
 """
 from __future__ import annotations
 
+from datetime import date as _date
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import polars as pl
 
 PXL = 1e-8  # price scale (raw int64 -> price)
+
+_MSK_OFF = 3 * 3600 * 1_000_000_000
+_DAY = 24 * 3600 * 1_000_000_000
+_EPOCH = 719163  # toordinal() of 1970-01-01
+
+
+def _msk_day_filter(dates: Sequence[str]) -> pl.Expr:
+    """Rows whose MSK calendar date is in ``dates`` (ts_ns Datetime or Int)."""
+    ords = [_date.fromisoformat(d).toordinal() - _EPOCH for d in dates]
+    return ((pl.col("ts_ns").cast(pl.Int64) + _MSK_OFF) // _DAY).is_in(ords)
 
 SIG_DTS_S = [0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600]
 ACF_LAGS = list(range(1, 51))
@@ -20,7 +32,8 @@ ACF_LAGS = list(range(1, 51))
 
 # ---------------------------------------------------------------- loaders
 
-def load_trades(store, market: str, day: str, symbol: str) -> pl.DataFrame:
+def load_trades(store, market: str, day: str, symbol: str,
+                keep_dates: Sequence[str] | None = None) -> pl.DataFrame:
     """Match-level trades: one row per (trade_id group), taker side kept.
 
     OrderLog writes taker leg first + maker leg(s) after; grouping by
@@ -37,6 +50,8 @@ def load_trades(store, market: str, day: str, symbol: str) -> pl.DataFrame:
         .collect(engine="in-memory")
         .sort("ts_ns")
     )
+    if keep_dates:
+        df = df.filter(_msk_day_filter(keep_dates))
     return (
         df.group_by("trade_id", maintain_order=True)
         .agg(
@@ -49,14 +64,19 @@ def load_trades(store, market: str, day: str, symbol: str) -> pl.DataFrame:
     )
 
 
-def load_tob(store, market: str, day: str, symbol: str) -> pl.DataFrame:
+def load_tob(store, market: str, day: str, symbol: str,
+             keep_dates: Sequence[str] | None = None) -> pl.DataFrame:
     p = (Path(store) / "top_of_book" / f"market={market}"
          / f"date={day}" / "part-0.parquet")
-    return (
+    df = (
         pl.scan_parquet(p)
         .filter((pl.col("symbol") == symbol) & pl.col("tradable"))
         .select("ts_ns", "bid_px", "ask_px", "bid_qty", "ask_qty", "phase")
         .collect(engine="in-memory")
+    )
+    if keep_dates:
+        df = df.filter(_msk_day_filter(keep_dates))
+    return (df
         .sort("ts_ns")
         .with_columns(
             ((pl.col("bid_px") + pl.col("ask_px")) / 2 * PXL).alias("mid"),
