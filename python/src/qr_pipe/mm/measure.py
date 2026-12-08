@@ -105,11 +105,14 @@ def clock_diag(trades: pl.DataFrame, tob: pl.DataFrame,
     r_trade = np.diff(np.log(px))
 
     t_mid = ts_ns_to_sec(tob["ts_ns"])
-    mid = tob["mid"].to_numpy()
+    if len(tob) and tob["mid"].is_null().sum() == len(tob):
+        mid = np.array([])
+    else:
+        mid = tob["mid"].to_numpy()
     b1 = np.floor(t_mid).astype(np.int64)
     idx = np.flatnonzero(np.diff(b1)) + 1
     idx = np.r_[0, idx]
-    r_1s = np.diff(np.log(mid[idx]))
+    r_1s = np.diff(np.log(mid[idx])) if len(mid) else np.array([])
 
     kt = float(pl.Series(r_trade).kurtosis(fisher=True) or np.nan) if len(r_trade) > 8 else np.nan
     ks = float(pl.Series(r_1s).kurtosis(fisher=True) or np.nan) if len(r_1s) > 8 else np.nan
@@ -132,6 +135,15 @@ def minute_series(trades: pl.DataFrame, tob: pl.DataFrame):
     """Minute-level |r| (mid) and trade-count/volume series on session clock."""
     t_mid = ts_ns_to_sec(tob["ts_ns"])
     mid = tob["mid"].to_numpy()
+    if len(t_mid) == 0:
+        t_tr = ts_ns_to_sec(trades["ts_ns"])
+        n_minutes = 0
+        counts = np.bincount(
+            np.floor(t_tr / 60).astype(np.int64)
+        ).astype(float) if len(t_tr) else np.array([])
+        vols = np.array([])
+        abs_r = np.array([])
+        return abs_r, counts, vols, np.nan
     anchor = t_mid[0]
     min_idx_mid = np.floor((t_mid - anchor) / 60).astype(np.int64)
     idx = np.flatnonzero(np.diff(min_idx_mid)) + 1
@@ -155,9 +167,11 @@ def minute_series(trades: pl.DataFrame, tob: pl.DataFrame):
 def fold_scan(x: np.ndarray, p_max: int) -> tuple[np.ndarray, np.ndarray]:
     """T(P) = sum_bins (mean_b - grand)^2 / (s2/K_b), P = 2..p_max."""
     n = len(x)
+    periods = np.arange(2, p_max + 1)
+    if n == 0:
+        return periods, np.full(len(periods), np.nan)
     grand = x.mean()
     s2 = x.var(ddof=1)
-    periods = np.arange(2, p_max + 1)
     tstat = np.empty(len(periods))
     idx = np.arange(n)
     for k, p in enumerate(periods):
@@ -203,15 +217,18 @@ def epoch_fold(x: np.ndarray, p_max: int, n_iter: int, alpha: float = 0.05):
 
 def perm_null_tstat(x: np.ndarray, p: int, n_perm: int, seed: int = 7) -> float:
     """Block-permutation null (circular shift) for T at period p."""
+    n = len(x)
+    if n == 0:
+        return np.nan
     rng = np.random.default_rng(seed)
     grand = x.mean()
     s2 = x.var(ddof=1)
-    idx = np.arange(len(x))
+    idx = np.arange(n)
     phase = idx % p
     cnt = np.bincount(phase, minlength=p)
     ts = []
     for _ in range(n_perm):
-        xs = np.roll(x, rng.integers(1, len(x)))
+        xs = np.roll(x, rng.integers(1, n))
         prof = np.bincount(phase, weights=xs, minlength=p) / cnt
         ts.append(float(np.sum(cnt * (prof - grand) ** 2) / s2))
     return float(np.quantile(ts, 0.95))
@@ -223,14 +240,29 @@ def volume_facts(counts: np.ndarray, vols: np.ndarray, abs_r: np.ndarray) -> dic
     nz = counts > 0
     c, v, a = counts[nz], vols[nz], abs_r[nz]
     dc = np.diff(v)
+
+    def corr(x, y):
+        return float(np.corrcoef(x, y)[0, 1]) if len(x) > 1 and x.std() > 0 and y.std() > 0 else np.nan
+
+    if len(c) == 0:
+        return {
+            "mean_count_min": np.nan,
+            "mean_vol_min": np.nan,
+            "acf_count_lag1": np.nan,
+            "acf_vol_lag1": np.nan,
+            "corr_dvol_reversion": np.nan,
+            "corr_vol_count": np.nan,
+            "corr_absr_vol": np.nan,
+            "convexity_vol_by_count_decile": [],
+        }
     return {
         "mean_count_min": float(c.mean()),
         "mean_vol_min": float(v.mean()),
         "acf_count_lag1": acf(c, [1])[0],
         "acf_vol_lag1": acf(v, [1])[0],
-        "corr_dvol_reversion": float(np.corrcoef(dc[:-1], dc[1:])[0, 1]),
-        "corr_vol_count": float(np.corrcoef(v, c)[0, 1]),
-        "corr_absr_vol": float(np.corrcoef(a, v)[0, 1]),
+        "corr_dvol_reversion": corr(dc[:-1], dc[1:]),
+        "corr_vol_count": corr(v, c),
+        "corr_absr_vol": corr(a, v),
         "convexity_vol_by_count_decile": [
             float(v[(c >= lo) & (c < hi)].mean()) if ((c >= lo) & (c < hi)).any() else None
             for lo, hi in zip(

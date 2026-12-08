@@ -168,14 +168,25 @@ def _verdict(m: dict, cfg: MMConfig) -> tuple[bool, str]:
     return (len(reasons) == 0, "; ".join(reasons))
 
 
-def quick_check(cfg: MMConfig, days: list[str]) -> pl.DataFrame:
+def quick_check(cfg: MMConfig, days: list[str], force: bool = False) -> pl.DataFrame:
     """Quality table keyed by (date, symbol); cached at cache/quality.parquet.
 
-    Only (date, symbol) pairs missing from the cache are recomputed.
+    Only (date, symbol) pairs missing from the cache are recomputed. With
+    ``force=True`` the cached rows for the requested (date, symbol) pairs are
+    dropped first, so they are recomputed against the current spec (use after
+    a features rebuild, e.g. when an instrument tick changed).
     """
     cache_p = cfg.cache / QUALITY_PATH
     cached = pl.read_parquet(cache_p) if cache_p.exists() else pl.DataFrame(
         schema={"date": pl.String, "symbol": pl.String})
+    if force and cached.height:
+        # Drop cached rows for the requested (date, symbol) pairs so they are
+        # recomputed against the current spec (post-rebuild).
+        drop = pl.DataFrame(
+            {"date": [d for d in days for _ in cfg.symbols],
+             "symbol": [s for _ in days for s in cfg.symbols]},
+        )
+        cached = cached.join(drop, on=["date", "symbol"], how="anti")
     have = set(map(tuple, cached.select(["date", "symbol"]).rows())) if cached.height else set()
 
     rows = []

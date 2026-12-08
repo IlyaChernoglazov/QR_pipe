@@ -48,6 +48,15 @@ def raw_symbols(cfg: MMConfig, day: str) -> list[str]:
     return sorted(s for s in syms if s in want)
 
 
+def _partition_symbols(fp: Path) -> set[str]:
+    """Symbols present in a features/labels partition file (empty if missing)."""
+    if not fp.exists():
+        return set()
+    return set(
+        pl.scan_parquet(fp).select("symbol").unique().collect()["symbol"].to_list()
+    )
+
+
 def _partition_ok(cfg: MMConfig, day: str, present: list[str]) -> bool:
     """Features+labels exist, cover every cfg symbol present in raw_events, and
     carry the MM sentinel columns (l3_/ideas_ in features, label col in labels)."""
@@ -61,28 +70,38 @@ def _partition_ok(cfg: MMConfig, day: str, present: list[str]) -> bool:
         return False
     if LABEL_SENTINEL not in lcols:
         return False
-    have = set(pl.scan_parquet(fp).select("symbol").unique().collect()["symbol"].to_list())
-    return all(s in have for s in present)
+    return all(s in _partition_symbols(fp) for s in present)
 
 
-def ensure_features(cfg: MMConfig, day: str) -> bool:
+def ensure_features(cfg: MMConfig, day: str, force: bool = False) -> bool:
     """Build features+labels for the day if missing or incomplete.
 
-    Returns True if a qr features run happened. The run replaces the whole
-    day's features/labels partitions and includes all cfg.symbols that are
-    present in that day's raw_events (absent ones are simply skipped).
+    ``force=True`` skips the "already exists" check and rebuilds the day's
+    features/labels partitions with the current spec (e.g. after an instrument
+    tick changed). Only days that actually contain one of ``cfg.symbols`` in
+    raw_events are rebuilt; the rebuild preserves every symbol already present
+    in the day's features partition (``qr features`` rewrites the whole shared
+    day file, so e.g. CNYRUB_TOM alongside CNY000000TOD must not be dropped).
+
+    Returns True if a qr features run happened.
     """
     present = raw_symbols(cfg, day)
-    if _partition_ok(cfg, day, present):
-        return False
     if not present:
         return False
+    if not force and _partition_ok(cfg, day, present):
+        return False
+    build = present
+    if force:
+        fp = cfg.store / "features" / "bar=event" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
+        existing = _partition_symbols(fp)
+        if existing:
+            build = sorted(set(present) | existing)
     cmd = [
         str(cfg.qr_bin), "features",
         "--store", str(cfg.store),
         "--market", cfg.market,
         "--date", day,
-        "--symbols", ",".join(present),
+        "--symbols", ",".join(build),
         "--profile", str(cfg.profile),
         "--calendar", str(cfg.calendar),
         "--section-map", str(cfg.section_map),
@@ -93,7 +112,7 @@ def ensure_features(cfg: MMConfig, day: str) -> bool:
     wall = time.monotonic() - t0
     if result.returncode != 0:
         raise RuntimeError(f"qr features failed for {day} ({wall:.0f}s):\n{result.stdout}\n{result.stderr}")
-    print(f"[ensure_features] {day}: built {','.join(present)} in {wall:.0f}s")
+    print(f"[ensure_features] {day}: built {','.join(build)} in {wall:.0f}s")
     return True
 
 

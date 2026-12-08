@@ -189,3 +189,36 @@ def test_quick_check_gap_warn(tmp_path):
     pk2.write_parquet(feat / "part-0.parquet")
     q2 = checks.quick_check(cfg, [day])
     assert not bool(q2["gap_warn"][0])
+
+
+def test_quick_check_force_recomputes(tmp_path):
+    cfg = mk_cfg(tmp_path, symbols=("XX",), min_trades=0)
+    day = "2025-01-13"
+    raw = cfg.store / "raw_events" / f"market={cfg.market}" / f"date={day}"
+    raw.mkdir(parents=True)
+    pl.DataFrame({"symbol": ["XX"]}).write_parquet(raw / "part-0.parquet")
+    feat = cfg.store / "features" / "bar=event" / f"market={cfg.market}" / f"date={day}"
+    lab = cfg.store / "labels" / "bar=event" / f"market={cfg.market}" / f"date={day}"
+    feat.mkdir(parents=True); lab.mkdir(parents=True)
+
+    # first run populates the cache with an offgrid row
+    bad = mk_packets(n=10).with_columns(
+        (pl.col("bid_px") + MM_TICK // 2).alias("bid_px"),
+        pl.lit("XX").alias("symbol"),
+    )
+    bad.write_parquet(feat / "part-0.parquet")
+    pl.DataFrame({"symbol": ["XX"]}).write_parquet(lab / "part-0.parquet")
+    q1 = checks.quick_check(cfg, [day])
+    assert q1.height == 1 and not bool(q1["pass"][0])
+
+    # replace partitions with on-grid packets; without force the cached row
+    # (still offgrid) survives, with force it is recomputed
+    good = mk_packets(n=10).with_columns(pl.lit("XX").alias("symbol"))
+    good.write_parquet(feat / "part-0.parquet")
+    pl.DataFrame({"symbol": ["XX"]}).write_parquet(lab / "part-0.parquet")
+
+    q_cached = checks.quick_check(cfg, [day])
+    assert not bool(q_cached["pass"][0])  # stale offgrid row from cache
+
+    q_force = checks.quick_check(cfg, [day], force=True)
+    assert q_force.height == 1 and bool(q_force["pass"][0])

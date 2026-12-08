@@ -26,6 +26,8 @@ DAY_S = 86_400.0
 def event_seconds(ts_ns: np.ndarray) -> np.ndarray:
     """int64 ns -> float64 seconds relative to the first event."""
     ts = np.asarray(ts_ns, dtype=np.int64)
+    if ts.size == 0:
+        return np.array([], dtype=np.float64)
     return (ts - ts[0]) / 1e9
 
 
@@ -119,6 +121,14 @@ def tau_test(u: np.ndarray) -> dict:
 def poisson_fit(ts_s: np.ndarray) -> dict:
     """Homogeneous Poisson: lambda = N/T. Expected to FAIL the tau test."""
     t = np.asarray(ts_s, dtype=float)
+    if len(t) == 0:
+        return {"lambda": np.nan, "u": np.array([]), "tau": {
+            "ks_stat": np.nan, "ks_pvalue": np.nan,
+            "hist10": [], "mean_u": np.nan}}
+    if len(t) == 1:
+        return {"lambda": np.nan, "u": np.array([]), "tau": {
+            "ks_stat": np.nan, "ks_pvalue": np.nan,
+            "hist10": [], "mean_u": np.nan}}
     lam = len(t) / (t[-1] - t[0])
     lam_i = lam * np.diff(np.r_[0.0, t])
     u = 1.0 - np.exp(-lam_i)
