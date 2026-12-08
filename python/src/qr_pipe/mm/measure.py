@@ -175,9 +175,14 @@ def minute_series(trades: pl.DataFrame, tob: pl.DataFrame):
     t_tr = ts_ns_to_sec(trades["ts_ns"])
     min_idx_tr = np.floor((t_tr - anchor) / 60).astype(np.int64)
     n_minutes = int(min_idx_mid.max()) + 1
+    # Drop trades before the first mid quote (negative minute index): the
+    # session window starts at the first TOB mid timestamp.
+    in_session = (min_idx_tr >= 0) & (min_idx_tr < n_minutes)
+    min_idx_tr = min_idx_tr[in_session]
+    qty_tr = trades["qty"].to_numpy()[in_session]
     counts = np.bincount(min_idx_tr, minlength=n_minutes).astype(float)
     vols = np.bincount(
-        min_idx_tr, weights=trades["qty"].to_numpy(), minlength=n_minutes
+        min_idx_tr, weights=qty_tr, minlength=n_minutes
     )
     abs_r = np.zeros(n_minutes)
     abs_r[minute_pos[1:]] = np.abs(r_min)
@@ -238,18 +243,20 @@ def epoch_fold(x: np.ndarray, p_max: int, n_iter: int, alpha: float = 0.05):
 def perm_null_tstat(x: np.ndarray, p: int, n_perm: int, seed: int = 7) -> float:
     """Block-permutation null (circular shift) for T at period p."""
     n = len(x)
-    if n == 0:
+    if n < 2:
         return np.nan
     rng = np.random.default_rng(seed)
     grand = x.mean()
     s2 = x.var(ddof=1)
+    if not np.isfinite(s2) or s2 == 0:
+        return np.nan
     idx = np.arange(n)
     phase = idx % p
     cnt = np.bincount(phase, minlength=p)
     ts = []
     for _ in range(n_perm):
         xs = np.roll(x, rng.integers(1, n))
-        prof = np.bincount(phase, weights=xs, minlength=p) / cnt
+        prof = np.bincount(phase, weights=xs, minlength=p) / np.maximum(cnt, 1)
         ts.append(float(np.sum(cnt * (prof - grand) ** 2) / s2))
     return float(np.quantile(ts, 0.95))
 

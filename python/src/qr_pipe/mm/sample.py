@@ -230,12 +230,36 @@ def load_tape(cfg: MMConfig, day: str, symbol: str,
 
 # ------------------------------------------------------------------- sample
 
-def _partition_has_symbol(fp: Path, symbol: str) -> bool:
+# Cache of symbol sets per partition, keyed by (path, size, mtime_ns).
+# Scanning a whole parquet partition (e.g. top_of_book, multi-million rows)
+# just to check one symbol is the dominant cost of build_sample with
+# require=("tob",); files are shared per market-day, so the result is
+# memoized and reused for every instrument on the same unchanged file.
+_PART_SYMS_CACHE: dict[tuple[Path, int, int], frozenset[str]] = {}
+
+
+def _partition_symbol_set(fp: Path) -> frozenset[str]:
     if not fp.exists():
-        return False
+        return frozenset()
+    st = fp.stat()
+    key = (fp, st.st_size, st.st_mtime_ns)
+    got = _PART_SYMS_CACHE.get(key)
+    if got is not None:
+        return got
+    # `.unique().collect()` on these large raw partitions can panic the
+    # streaming engine, so force the in-memory engine for this small agg.
     syms = (pl.scan_parquet(fp).select("symbol").unique()
             .collect(engine="in-memory")["symbol"].cast(pl.String).to_list())
-    return symbol in set(syms)
+    got = frozenset(syms)
+    _PART_SYMS_CACHE[key] = got
+    return got
+
+
+def _partition_has_symbol(fp: Path, symbol: str) -> bool:
+    return symbol in _partition_symbol_set(fp)
+
+
+SAMPLE_REL = Path("research") / "vol" / "sample"
 
 
 class Sample:
@@ -251,6 +275,25 @@ class Sample:
 
     def cfg(self, market: str) -> MMConfig:
         return self._cfgs[market]
+
+    def save(self, path: str | Path | None = None) -> Path:
+        """Persist the validated sample so downstream notebooks can reload
+        it with ``load_sample`` instead of re-scanning raw/tob/feature
+        partitions on every kernel. Default path = cfg.store/research/vol/sample."""
+        path = Path(path) if path is not None \
+            else self._cfgs[next(iter(self._cfgs))].store / SAMPLE_REL
+        path.mkdir(parents=True, exist_ok=True)
+        self.rows.write_parquet(path / "rows.parquet")
+        first = self._cfgs[next(iter(self._cfgs))]
+        meta = {
+            "instruments": [f"{i.market}:{i.name}" for i in self.instruments],
+            "start": first.start,
+            "end": first.end,
+            "dates": list(first.dates) if first.dates else None,
+            "min_trades": self.min_trades,
+        }
+        (path / "meta.json").write_text(json.dumps(meta, indent=1))
+        return path
 
     @property
     def inst_keys(self) -> list[str]:
@@ -509,3 +552,29 @@ def build_sample(instruments=None, start=None, end=None, dates=None,
         "n_trades_outside": pl.Int64, "day_type": pl.String,
         "keep": pl.Boolean, "reason": pl.String})
     return Sample(insts, cfgs, frame, min_trades)
+
+
+def load_sample(path: str | Path | None = None, root=None) -> Sample:
+    """Reload a sample previously written by ``Sample.save``.
+
+    ``path`` defaults to the same store location used by save
+    (cfg.store/research/vol/sample). Rebuilds per-market ``MMConfig``
+    objects from the persisted meta so ``SMP.cfg(market)`` still works in
+    downstream notebooks without any raw/tob/feature scanning."""
+    if path is None:
+        base = Path(root) if root is not None \
+            else Path(os.environ.get("QR_ROOT", r"C:\QR_pipe"))
+        path = base / "store" / SAMPLE_REL
+    path = Path(path)
+    rows = pl.read_parquet(path / "rows.parquet")
+    meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
+    insts = [parse_instruments(x)[0] for x in meta["instruments"]]
+    cfgs = {}
+    for i in insts:
+        if i.market in cfgs:
+            continue
+        c = _mk_cfg(i.market, [x.name for x in insts if x.market == i.market],
+                    meta.get("start"), meta.get("end"), meta.get("dates"),
+                    root)
+        cfgs[i.market] = c
+    return Sample(insts, cfgs, rows, meta.get("min_trades", 500))
