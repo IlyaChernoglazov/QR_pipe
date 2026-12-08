@@ -96,18 +96,23 @@ def prev_store_day(cfg: MMConfig, day: str,
 
 
 def packet_frame(cfg: MMConfig, day: str, symbol: str,
-                 prev_day: str | None = None) -> dict:
+                 prev_day: str | None = None,
+                 sessions: tuple | None = None) -> dict:
     """Session-filtered packet grid (clocks v7 semantics).
 
     Same arrays as clocks.event_frame plus ``seg`` built AFTER dropping
     non-session packets/events and splitting tradable segments at
-    > GAP_SPLIT_S holes.
+    > GAP_SPLIT_S holes. ``sessions`` selects the clock window
+    (default: sample.active_sessions(), i.e. the fx main session).
     """
+    from . import sample
     if prev_day is None:
         prev_day = prev_store_day(cfg, day, symbol)
+    sessions = tuple(sessions) if sessions else sample.active_sessions()
 
     tape = data.load_raw_tape(cfg, day, symbol)
-    keep_ev = session_mask(tape.ts, day, prev_day)
+    keep_ev = sample.session_mask(tape.ts, day, prev_day, sessions,
+                                  cfg.calendar)
     keep_leg = clocks.dedupe_trade_legs(tape)
     ev_ts = tape.ts[keep_ev & keep_leg]
     ev_trade = np.cumsum(
@@ -116,7 +121,7 @@ def packet_frame(cfg: MMConfig, day: str, symbol: str,
 
     packets = data.load_packets(cfg, day, symbol, clocks.PACKET_COLS)
     pts = packets["ts_ns"].cast(pl.Int64).to_numpy()
-    pm = session_mask(pts, day, prev_day)
+    pm = sample.session_mask(pts, day, prev_day, sessions, cfg.calendar)
     packets = packets.filter(pl.Series(pm))
     pts = pts[pm]
     trad = packets["tradable"].to_numpy()
@@ -250,14 +255,15 @@ def trade_intensity(tr_ts: np.ndarray, tr_seg: np.ndarray,
 
 
 def build_day(cfg: MMConfig, day: str, symbol: str,
-              prev_day: str | None = None):
+              prev_day: str | None = None,
+              sessions: tuple | None = None):
     """Build the cached (trades, meta) pair for one symbol-day.
 
     trades = per-aggressive-order clock with mid/r plus the per-trade
     features flat120 (share of flat returns) and tint (trailing trade
     intensity) used by the EGARCH-X models.
     """
-    fr = packet_frame(cfg, day, symbol, prev_day)
+    fr = packet_frame(cfg, day, symbol, prev_day, sessions)
 
     tr = trades_frame(fr)
     if tr.height:
@@ -281,10 +287,13 @@ def build_day(cfg: MMConfig, day: str, symbol: str,
 
 # ------------------------------------------------------------------- cache
 
-def vol_params(trail_w: int = TRAIL_W, n_trades: int = N_TRADES) -> str:
+def vol_params(trail_w: int = TRAIL_W, n_trades: int = N_TRADES,
+               sessions: tuple | None = None) -> str:
+    from . import sample
+    sess = sorted(sessions) if sessions else sorted(sample.active_sessions())
     payload = {"vol": VOL_VERSION, "grid": clocks.GRID_VERSION,
                "gap_s": clocks.GAP_SPLIT_S, "trail_w": trail_w,
-               "n_trades": n_trades}
+               "n_trades": n_trades, "sessions": sess}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -302,8 +311,11 @@ def _write_day_cache(cfg: MMConfig, phash: str | None, day: str,
 
 def day_frames(cfg: MMConfig, day: str, symbol: str,
                prev_day: str | None = None, phash: str | None = None,
-               verbose: bool = True):
+               verbose: bool = True,
+               sessions: tuple | None = None):
     """Cached build of (trades, meta) for one symbol-day."""
+    if phash is None:
+        phash = vol_params(sessions=sessions)
     d = vol_dir(cfg, phash)
     pt = d / f"{symbol}_{day}_trades.parquet"
     pj = d / f"{symbol}_{day}_meta.json"
@@ -311,7 +323,7 @@ def day_frames(cfg: MMConfig, day: str, symbol: str,
         meta = json.loads(pj.read_text()) if pj.exists() else {}
         return pl.read_parquet(pt), meta
     t0 = time.time()
-    tr, meta = build_day(cfg, day, symbol, prev_day)
+    tr, meta = build_day(cfg, day, symbol, prev_day, sessions)
     _write_day_cache(cfg, phash, day, symbol, tr, meta)
     if verbose:
         print(f"[vol] {symbol} {day}: {meta['n_events']} events, "
@@ -393,7 +405,8 @@ CB_FEATURES = ["flat120", "tint", "ret_trail", "hour_msk",
 
 def cb_features(cfg: MMConfig, day: str, symbol: str,
                 n: int = N_TRADES,
-                prev_day: str | None = None) -> pl.DataFrame:
+                prev_day: str | None = None,
+                sessions: tuple | None = None) -> pl.DataFrame:
     """Phase-2b decision-row feature matrix for nonlinear forecasters.
 
     Rows = feature_rows() decision rows (target ``rv``, plus ``r_h``,
@@ -408,7 +421,8 @@ def cb_features(cfg: MMConfig, day: str, symbol: str,
       signed_volume_10s, trade_count_10s, rv_10s, aggr_buy_share
                          -- packet state, asof last packet with ts <= t_i
     """
-    tr, _ = day_frames(cfg, day, symbol, prev_day=prev_day)
+    tr, _ = day_frames(cfg, day, symbol, prev_day=prev_day,
+                       sessions=sessions)
     rows = feature_rows(tr, n)
     if rows.height == 0:
         return rows

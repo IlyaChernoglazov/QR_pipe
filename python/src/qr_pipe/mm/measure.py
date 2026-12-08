@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import date as _date
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 import polars as pl
@@ -32,8 +32,20 @@ ACF_LAGS = list(range(1, 51))
 
 # ---------------------------------------------------------------- loaders
 
+def _apply_ts_filter(df: pl.DataFrame,
+                     ts_filter: Callable[[np.ndarray], np.ndarray] | None
+                     ) -> pl.DataFrame:
+    """Apply a boolean mask computed on ts_ns cast to Int64 ns."""
+    if ts_filter is None or df.height == 0:
+        return df
+    m = ts_filter(df["ts_ns"].cast(pl.Int64).to_numpy())
+    return df.filter(pl.Series(m))
+
+
 def load_trades(store, market: str, day: str, symbol: str,
-                keep_dates: Sequence[str] | None = None) -> pl.DataFrame:
+                keep_dates: Sequence[str] | None = None,
+                ts_filter: Callable[[np.ndarray], np.ndarray] | None = None
+                ) -> pl.DataFrame:
     """Match-level trades: one row per (trade_id group), taker side kept.
 
     OrderLog writes taker leg first + maker leg(s) after; grouping by
@@ -52,6 +64,7 @@ def load_trades(store, market: str, day: str, symbol: str,
     )
     if keep_dates:
         df = df.filter(_msk_day_filter(keep_dates))
+    df = _apply_ts_filter(df, ts_filter)
     return (
         df.group_by("trade_id", maintain_order=True)
         .agg(
@@ -65,7 +78,9 @@ def load_trades(store, market: str, day: str, symbol: str,
 
 
 def load_tob(store, market: str, day: str, symbol: str,
-             keep_dates: Sequence[str] | None = None) -> pl.DataFrame:
+             keep_dates: Sequence[str] | None = None,
+             ts_filter: Callable[[np.ndarray], np.ndarray] | None = None
+             ) -> pl.DataFrame:
     p = (Path(store) / "top_of_book" / f"market={market}"
          / f"date={day}" / "part-0.parquet")
     df = (
@@ -76,6 +91,7 @@ def load_tob(store, market: str, day: str, symbol: str,
     )
     if keep_dates:
         df = df.filter(_msk_day_filter(keep_dates))
+    df = _apply_ts_filter(df, ts_filter)
     return (df
         .sort("ts_ns")
         .with_columns(

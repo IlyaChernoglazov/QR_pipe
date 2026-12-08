@@ -21,7 +21,9 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import date as _date
+from functools import lru_cache
 from pathlib import Path
+from typing import Callable, Sequence
 
 import numpy as np
 import polars as pl
@@ -104,6 +106,96 @@ def msk_date_mask(ts_ns: np.ndarray, dates) -> np.ndarray:
     """Keep timestamps whose MSK calendar date is in ``dates``."""
     keep = {_ord(d) for d in dates}
     return np.isin(_msk_ord(ts_ns) + _EPOCH_ORD, sorted(keep))
+
+
+# ------------------------------------------------------------- session clock
+
+SESSIONS = ("morning", "main", "evening")
+
+
+def active_sessions() -> tuple[str, ...]:
+    """Sessions selected by ``QR_VOL_SESSIONS`` (comma list, default main)."""
+    env = os.environ.get("QR_VOL_SESSIONS")
+    names = tuple(x.strip() for x in env.split(",") if x.strip()) \
+        if env else ("main",)
+    bad = [s for s in names if s not in SESSIONS]
+    if bad:
+        raise ValueError(f"unknown session(s) {bad} in QR_VOL_SESSIONS "
+                         f"(expected subset of {SESSIONS})")
+    return names
+
+
+@lru_cache(maxsize=8)
+def _calendar_days(path_str: str) -> dict:
+    try:
+        return json.loads(Path(path_str).read_text(encoding="utf-8"))["days"]
+    except Exception:
+        return {}
+
+
+def _default_calendar() -> Path:
+    return Path(os.environ.get("QR_CALENDAR",
+                               r"C:\QR_pipe\moex_schedule.json"))
+
+
+def fx_main_window(day: str, calendar_path) -> tuple[int, int]:
+    """(start_min, end_min) of the fx main session on ``day`` in minutes
+    after MSK midnight. Falls back to 10:00-19:00 when the day or the
+    fx/main entry is missing from the calendar."""
+    secs = (_calendar_days(str(calendar_path)).get(day, {})
+            .get("sections", {}).get("fx", {}).get("sessions") or [])
+    for s in secs:
+        if s.get("session") == "main":
+            h0, m0 = (int(x) for x in s["start"].split(":"))
+            h1, m1 = (int(x) for x in s["end"].split(":"))
+            return 60 * h0 + m0, 60 * h1 + m1
+    return 600, 1140
+
+
+def session_labels(ts_ns: np.ndarray, day: str, prev: str | None,
+                   calendar_path) -> np.ndarray:
+    """Session label per timestamp: 'morning'/'main'/'evening' inside
+    ``day`` split at that MSK date's fx main window; prev-date events
+    (the previous session evening inside file ``day``) are 'evening'
+    when at/after prev's fx main end; anything else '' (outside)."""
+    ts = np.asarray(ts_ns, dtype=np.int64)
+    msk = ts + MSK_OFFSET_NS
+    ords = msk // DAY_NS
+    clk = (msk % DAY_NS) // (60 * clocks.NS_PER_S)
+    lab = np.full(len(ts), "", dtype="<U7")
+    s0, s1 = fx_main_window(day, calendar_path)
+    m = ords == (_ord(day) - _EPOCH_ORD)
+    lab[m & (clk < s0)] = "morning"
+    lab[m & (clk >= s0) & (clk < s1)] = "main"
+    lab[m & (clk >= s1)] = "evening"
+    if prev is not None:
+        pm = ords == (_ord(prev) - _EPOCH_ORD)
+        _, p1 = fx_main_window(prev, calendar_path)
+        lab[pm & (clk >= p1)] = "evening"
+    return lab
+
+
+def session_mask(ts_ns: np.ndarray, day: str, prev: str | None,
+                 sessions: Sequence[str] | None = None,
+                 calendar_path=None) -> np.ndarray:
+    """Keep timestamps whose session label is in ``sessions``
+    (default: active_sessions())."""
+    lab = session_labels(ts_ns, day, prev,
+                         calendar_path or _default_calendar())
+    return np.isin(lab, list(sessions or active_sessions()))
+
+
+def session_filter(day: str, prev: str | None,
+                   sessions: Sequence[str] | None = None,
+                   calendar_path=None) -> Callable[[np.ndarray], np.ndarray]:
+    """Closure ts_ns -> bool mask, for measure loaders."""
+    cal = calendar_path or _default_calendar()
+    sess = tuple(sessions) if sessions else active_sessions()
+
+    def _f(ts_ns: np.ndarray) -> np.ndarray:
+        return session_mask(ts_ns, day, prev, sess, cal)
+
+    return _f
 
 
 # ----------------------------------------------------------------- day index
@@ -222,10 +314,12 @@ def prev_session_day(cfg: MMConfig, day: str, symbol: str) -> str | None:
 
 
 def load_tape(cfg: MMConfig, day: str, symbol: str,
-              prev: str | None) -> RawTape:
-    """Raw tape of one symbol-day masked to keep_dates(day, prev)."""
+              prev: str | None,
+              sessions: Sequence[str] | None = None) -> RawTape:
+    """Raw tape of one symbol-day masked to the active session window."""
     tape = data.load_raw_tape(cfg, day, symbol)
-    return tape.subset(msk_date_mask(tape.ts, keep_dates(day, prev)))
+    return tape.subset(session_mask(tape.ts, day, prev, sessions,
+                                    cfg.calendar))
 
 
 # ------------------------------------------------------------------- sample

@@ -1,7 +1,9 @@
 """Tests for mm.sample: multi-instrument day keep/drop, prev session,
-family front contract, day_index cache, ensure_features union."""
+family front contract, day_index cache, ensure_features union,
+session windows."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,7 +11,7 @@ import pandas as pd
 import polars as pl
 import pytest
 
-from qr_pipe.mm import data, sample as S
+from qr_pipe.mm import data, sample as S, vol
 from qr_pipe.mm.tape import TRADE
 from test_mm_data import mk_cfg
 from test_mm_vol import ts_msk
@@ -19,7 +21,7 @@ from test_mm_vol import ts_msk
 def _clean_env(monkeypatch):
     for k in ("QR_MM_MARKET", "QR_MM_SYMBOLS", "QR_MM_DATES", "QR_START",
               "QR_END", "QR_VOL_INSTRUMENTS", "QR_VOL_MIN_TRADES",
-              "QR_STORE", "QR_MM_CACHE"):
+              "QR_VOL_SESSIONS", "QR_STORE", "QR_MM_CACHE", "QR_CALENDAR"):
         monkeypatch.delenv(k, raising=False)
 
 
@@ -198,6 +200,86 @@ def test_ensure_features_unions_existing(tmp_path, monkeypatch):
     assert data.ensure_features(cfg, day)
     cmd = calls[0]
     assert cmd[cmd.index("--symbols") + 1] == "XX,YY"
+
+
+# ------------------------------------------------------------- sessions
+
+def _calendar(tmp_path, days):
+    p = tmp_path / "cal.json"
+    p.write_text(json.dumps({"days": days}))
+    return p
+
+
+def _fx_days(*days, start="10:00", end="19:00"):
+    return {d: {"day_type": "workday", "sections": {
+        "fx": {"trading": True, "sessions": [
+            {"session": "main", "start": start, "end": end}]}}}
+        for d in days}
+
+
+def test_session_labels_pre_ets(tmp_path):
+    cal = _calendar(tmp_path, _fx_days("2025-10-03", "2025-10-06"))
+    ts = np.array([
+        ts_msk("2025-10-03", 20, 0),   # prev evening -> "evening"
+        ts_msk("2025-10-03", 12, 0),   # prev day session -> "" (outside)
+        ts_msk("2025-10-06", 9, 30),   # own morning
+        ts_msk("2025-10-06", 12, 0),   # own main
+        ts_msk("2025-10-06", 19, 30),  # own evening (clock >= fx end)
+        ts_msk("2025-10-05", 12, 0),   # other date -> ""
+    ])
+    lab = S.session_labels(ts, "2025-10-06", "2025-10-03", cal)
+    assert lab.tolist() == ["evening", "", "morning", "main",
+                            "evening", ""]
+
+
+def test_fx_main_window_calendar_and_fallback(tmp_path):
+    cal = _calendar(tmp_path, _fx_days("2026-09-14",
+                                       start="09:00", end="19:00"))
+    assert S.fx_main_window("2026-09-14", cal) == (540, 1140)
+    assert S.fx_main_window("2020-01-01", cal) == (600, 1140)  # missing
+    assert S.fx_main_window("2020-01-01",
+                            tmp_path / "missing.json") == (600, 1140)
+
+
+def test_active_sessions_and_mask(tmp_path, monkeypatch):
+    monkeypatch.setenv("QR_VOL_SESSIONS", "main,evening")
+    assert S.active_sessions() == ("main", "evening")
+    monkeypatch.setenv("QR_VOL_SESSIONS", "nope")
+    with pytest.raises(ValueError):
+        S.active_sessions()
+    monkeypatch.delenv("QR_VOL_SESSIONS")
+    assert S.active_sessions() == ("main",)
+
+    cal = _calendar(tmp_path, _fx_days("2025-10-06"))
+    ts = np.array([ts_msk("2025-10-06", 12, 0),
+                   ts_msk("2025-10-06", 9, 30),
+                   ts_msk("2025-10-06", 21, 0)])
+    m = S.session_mask(ts, "2025-10-06", None, sessions=("main",),
+                       calendar_path=cal)
+    assert m.tolist() == [True, False, False]
+    mall = S.session_mask(ts, "2025-10-06", None, sessions=S.SESSIONS,
+                          calendar_path=cal)
+    assert mall.tolist() == [True, True, True]
+
+
+def test_vol_params_sessions():
+    assert vol.vol_params(sessions=("main",)) \
+        != vol.vol_params(sessions=S.SESSIONS)
+
+
+def test_load_trades_ts_filter(tmp_path):
+    from qr_pipe.mm import measure as M
+    cfg = mk_cfg(tmp_path)
+    day = "2025-10-21"
+    _write_raw(cfg, "fx", day,
+               _trades("CNYRUB_TOM", day, 12, 4)
+               + _trades("CNYRUB_TOM", day, 21, 4, tid0=100))
+    all_tr = M.load_trades(cfg.store, "fx", day, "CNYRUB_TOM")
+    assert all_tr.height == 8
+    main = M.load_trades(
+        cfg.store, "fx", day, "CNYRUB_TOM",
+        ts_filter=lambda ts: ts < ts_msk("2025-10-21", 19, 0))
+    assert main.height == 4
 
 
 def test_dropped_partition_with_other_session_is_warned(tmp_path, capsys):
