@@ -129,7 +129,10 @@ methods:
                  ARCOR-log beats best expert when experts decorrelate"
   verdict: "CNY 21->22 Oct: ARCOR-log DM=-30.3 vs EGARCH on illiquid TOD
            (experts diversify); TOM best-expert EWMA not beaten
-           (+1.29); AF_d03 tracks closer than static AF"
+           (+1.29); futures: AF_d03 DM=-5.0/-7.1 vs EGARCH on
+           CNYRUBF/CRZ5 (winner), MEAN_log also beats; ARCOR loses when
+           one expert degenerates (CRZ5 EWMA qlike 4.98 poisons it) —
+           expert quality gate needed; clip ARCOR to expert hull +-1"
 - name: quantile_heads_cqr_aci_evt
   tags: [distributional, quantile, conformal, evt, intervals]
   canonical_keywords: [pinball loss, cqr conformal, aci adaptive,
