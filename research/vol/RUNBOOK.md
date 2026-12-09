@@ -53,8 +53,10 @@ whatever is missing, but bulk-build once for speed):
 
 ```bash
 target/release/qr.exe features --store C:\QR_pipe\store --market fx \
-    --date 2025-10-XX --symbols CNYRUB_TOM,CNY000000TOD \
-    --profile ... --calendar ... --section-map ... --spec ...   # per day
+    --dates 2025-10-06,2025-10-07 --symbols CNYRUB_TOM,CNY000000TOD \
+    --profile ... --calendar ... --section-map ... --spec ...
+# --dates builds all listed days in one (day, symbol) job pool on all cores;
+# per-day --date calls work too but parallelize only within one day
 ```
 
 ## 3. Validation BEFORE experiments (mandatory)

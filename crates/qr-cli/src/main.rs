@@ -10,6 +10,7 @@ use qr_store::{
 };
 use qr_validate::Validator;
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{Arc, mpsc},
     thread,
@@ -102,8 +103,12 @@ enum Command {
         store: PathBuf,
         #[arg(long, value_enum)]
         market: Market,
-        #[arg(long)]
-        date: NaiveDate,
+        /// Single day; exactly one of --date or --dates is required.
+        #[arg(long, conflicts_with = "dates", required_unless_present = "dates")]
+        date: Option<NaiveDate>,
+        /// Comma-separated days built in one shared (day, symbol) job pool.
+        #[arg(long, value_delimiter = ',')]
+        dates: Option<Vec<NaiveDate>>,
         #[arg(long)]
         profile: Option<PathBuf>,
         #[command(flatten)]
@@ -466,6 +471,7 @@ fn main() -> Result<()> {
             store,
             market,
             date,
+            dates,
             profile,
             options,
             symbols,
@@ -477,41 +483,83 @@ fn main() -> Result<()> {
         } => {
             let started = Instant::now();
             let options = options.resolve(profile.as_deref(), matches!(market, Market::Futures))?;
-            let config = qr_features::Config {
-                store,
-                market: market.as_str().into(),
-                date,
-                bar: options.bar,
-                symbols: symbols.map(|names| names.into_iter().collect()),
-                calendar: calendar.map(Calendar::load).transpose()?.map(Arc::new),
-                section_map: Arc::new(match section_map {
-                    Some(path) => InstrumentsMap::load(path)?,
-                    None => InstrumentsMap::builtin(),
-                }),
-                large_order_lots: options.large_lots,
-                main_session,
-                spec_map: Arc::new(match spec {
-                    Some(path) => qr_core::SpecMap::load(path)?,
-                    None => qr_core::SpecMap::uniform(options.spec.tick),
-                }),
-            };
-            let summary = if labels_only {
-                qr_features::run_event_labels(&config, &options.spec, options.threads)?
-            } else if config.bar == "event" {
-                qr_features::run_event_spec(&config, &options.spec, options.threads)?
+            let mut dates = dates.unwrap_or_default();
+            dates.extend(date);
+            dates.sort();
+            ensure!(!dates.is_empty(), "exactly one of --date or --dates");
+            let symbols: Option<HashSet<String>> = symbols.map(|names| names.into_iter().collect());
+            let calendar = calendar.map(Calendar::load).transpose()?.map(Arc::new);
+            let section_map = Arc::new(match section_map {
+                Some(path) => InstrumentsMap::load(path)?,
+                None => InstrumentsMap::builtin(),
+            });
+            let spec_map = Arc::new(match spec {
+                Some(path) => qr_core::SpecMap::load(path)?,
+                None => qr_core::SpecMap::uniform(options.spec.tick),
+            });
+            let configs: Vec<qr_features::Config> = dates
+                .iter()
+                .map(|date| qr_features::Config {
+                    store: store.clone(),
+                    market: market.as_str().into(),
+                    date: *date,
+                    bar: options.bar.clone(),
+                    symbols: symbols.clone(),
+                    calendar: calendar.clone(),
+                    section_map: section_map.clone(),
+                    large_order_lots: options.large_lots,
+                    main_session,
+                    spec_map: spec_map.clone(),
+                })
+                .collect();
+            let summaries = if configs.len() == 1 {
+                let config = &configs[0];
+                vec![if labels_only {
+                    qr_features::run_event_labels(config, &options.spec, options.threads)?
+                } else if config.bar == "event" {
+                    qr_features::run_event_spec(config, &options.spec, options.threads)?
+                } else {
+                    qr_features::run_with_threads(config, options.threads)?
+                }]
+            } else if labels_only {
+                ensure!(options.bar == "event", "event mode requires bar=event");
+                ensure!(
+                    options.spec.mid_asof.is_some() || !options.spec.labels.is_empty(),
+                    "labels-only requires a [labels] profile or --labels"
+                );
+                qr_features::run_many(&configs, &options.spec, options.threads, true)?
+            } else if options.bar == "event" {
+                ensure!(
+                    !options.spec.windows.is_empty()
+                        || !options.spec.bands.is_empty()
+                        || !options.spec.evbands.is_empty()
+                        || !options.spec.labels.is_empty()
+                        || options.spec.mid_asof.is_some()
+                        || options.spec.l3.is_some()
+                        || options.spec.ideas.is_some(),
+                    "at least one window, band, label, L3 or ideas profile required"
+                );
+                qr_features::run_many(&configs, &options.spec, options.threads, false)?
             } else {
-                qr_features::run_with_threads(&config, options.threads)?
+                qr_features::run_many(
+                    &configs,
+                    &qr_features::FeatureSpec::default(),
+                    options.threads,
+                    false,
+                )?
             };
-            for (symbol, rules) in &summary.rules {
-                println!("features rules {symbol}: {rules:?}");
+            for summary in &summaries {
+                for (symbol, rules) in &summary.rules {
+                    println!("features rules {symbol}: {rules:?}");
+                }
+                println!(
+                    "features done events={} rows={} elapsed={:.3}s path={}",
+                    summary.events,
+                    summary.rows,
+                    started.elapsed().as_secs_f64(),
+                    summary.path.display()
+                );
             }
-            println!(
-                "features done events={} rows={} elapsed={:.3}s path={}",
-                summary.events,
-                summary.rows,
-                started.elapsed().as_secs_f64(),
-                summary.path.display()
-            );
         }
         Command::Report { report } => summary(&qr_store::read_report(&report)?),
         Command::Mm(args) => args.command.run()?,

@@ -21,6 +21,10 @@ cargo clippy --all-targets -- -D warnings        # must be clean
 cargo test --workspace                           # all green
 ```
 
+`qr features` defaults to all cores (bar=event AND bar=1s) and accepts
+`--dates d1,d2,…` (instead of `--date`) to build several days in one shared
+(day, symbol) job pool — prefer it over per-day calls for bulk builds.
+
 Static dist build (MSVC, as in README):
 
 ```sh

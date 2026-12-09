@@ -295,18 +295,21 @@ impl Day {
             books.finish(symbols, &mut self.validator.report)?;
         }
         if let Some(bar) = &context.args.features {
-            qr_features::run(&qr_features::Config {
-                store: self.stage.path().into(),
-                market: market.into(),
-                date: self.date,
-                bar: bar.clone(),
-                symbols: None,
-                calendar: Some(context.calendar.clone()),
-                section_map: context.map.clone(),
-                large_order_lots: 50,
-                main_session: false,
-                spec_map: Arc::new(qr_core::SpecMap::uniform(1.0)),
-            })?;
+            qr_features::run_with_threads(
+                &qr_features::Config {
+                    store: self.stage.path().into(),
+                    market: market.into(),
+                    date: self.date,
+                    bar: bar.clone(),
+                    symbols: None,
+                    calendar: Some(context.calendar.clone()),
+                    section_map: context.map.clone(),
+                    large_order_lots: 50,
+                    main_session: false,
+                    spec_map: Arc::new(qr_core::SpecMap::uniform(1.0)),
+                },
+                std::thread::available_parallelism().map_or(1, usize::from),
+            )?;
         }
         fn walk(root: &Path, path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             for entry in fs::read_dir(path)? {

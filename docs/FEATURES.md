@@ -144,9 +144,11 @@ at clearing, while canonical L3 orders survive.
 
 ## Event-mode parallelism and profiling
 
-`qr features ... --bar event --threads 8` selects the worker count; the default
-is Rust's available parallelism (OS-reported available cores). `--threads 1`
-uses the serial path. Fixed-width bars still use their serial path.
+`qr features ... --threads 8` selects the worker count; the default is Rust's
+available parallelism (OS-reported available cores). `--threads 1` uses the
+serial path. Both `bar=event` and fixed-width bars (e.g. `bar=1s`) parallelize;
+`--dates d1,d2,…` builds several days in one shared (day, symbol) job pool so
+all cores stay busy even when a day has few symbols.
 
 Workers claim whole symbols, largest first, and independently read only matching
 raw row groups using symbol statistics. Each worker also builds columns and ZSTD

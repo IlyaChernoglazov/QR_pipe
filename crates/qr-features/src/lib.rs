@@ -790,6 +790,79 @@ fn run_event_mode(
     );
     run_inner(config, spec, threads, labels_only)
 }
+/// Per-day plumbing for one run: discovered raw files plus the output,
+/// label output and tempdir part paths the writer fills before publish.
+struct Prepared {
+    files: Vec<PathBuf>,
+    output: PathBuf,
+    label_out: PathBuf,
+    path: PathBuf,
+    label_path: Option<PathBuf>,
+    _temp: tempfile::TempDir,
+}
+
+fn prepare(config: &Config, labels_only: bool, want_labels: bool) -> Result<Prepared> {
+    let partition = Path::new(&config.store)
+        .join("raw_events")
+        .join(format!("market={}", config.market))
+        .join(format!("date={}", config.date));
+    let days = qr_store::raw::discover(&partition)?;
+    ensure!(days.len() == 1, "expected exactly one raw day");
+    let output = config
+        .store
+        .join("features")
+        .join(format!("bar={}", config.bar))
+        .join(format!("market={}", config.market))
+        .join(format!("date={}", config.date));
+    let label_out = config
+        .store
+        .join("labels")
+        .join(format!("bar={}", config.bar))
+        .join(format!("market={}", config.market))
+        .join(format!("date={}", config.date));
+    let temp_parent = if labels_only { &label_out } else { &output };
+    std::fs::create_dir_all(temp_parent)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".qr-features-")
+        .tempdir_in(temp_parent)?;
+    let path = temp.path().join("part.parquet");
+    let label_path = if want_labels {
+        std::fs::create_dir_all(&label_out)?;
+        Some(temp.path().join("labels.parquet"))
+    } else {
+        None
+    };
+    Ok(Prepared {
+        files: days.into_iter().next().unwrap().files,
+        output,
+        label_out,
+        path,
+        label_path,
+        _temp: temp,
+    })
+}
+
+fn publish(prep: &Prepared, summary: &mut Summary, labels_only: bool) -> Result<()> {
+    if !labels_only {
+        summary.path = prep.output.join("part-0.parquet");
+        qr_store::publish_file(&prep.path, &summary.path)?;
+    }
+    if let Some(label_path) = &prep.label_path {
+        ensure!(
+            label_path.exists(),
+            "labels were not produced at {}",
+            label_path.display()
+        );
+        let published = prep.label_out.join("part-0.parquet");
+        qr_store::publish_file(label_path, &published)?;
+        eprintln!("labels done path={}", published.display());
+        if labels_only {
+            summary.path = published;
+        }
+    }
+    Ok(())
+}
+
 fn run_inner(
     config: &Config,
     spec: &FeatureSpec,
@@ -815,76 +888,111 @@ fn run_inner(
             || (interval == 0 && config.calendar.is_some()),
         "reset_at_clearing requires event mode and a calendar"
     );
-    let partition = Path::new(&config.store)
-        .join("raw_events")
-        .join(format!("market={}", config.market))
-        .join(format!("date={}", config.date));
-    let days = qr_store::raw::discover(&partition)?;
-    ensure!(days.len() == 1, "expected exactly one raw day");
-    let output = config
-        .store
-        .join("features")
-        .join(format!("bar={}", config.bar))
-        .join(format!("market={}", config.market))
-        .join(format!("date={}", config.date));
-    let label_out = config
-        .store
-        .join("labels")
-        .join(format!("bar={}", config.bar))
-        .join(format!("market={}", config.market))
-        .join(format!("date={}", config.date));
-    let temp_parent = if labels_only { &label_out } else { &output };
-    std::fs::create_dir_all(temp_parent)?;
-    let temp = tempfile::Builder::new()
-        .prefix(".qr-features-")
-        .tempdir_in(temp_parent)?;
-    let path = temp.path().join("part.parquet");
-    let label_path = if plan.labels.is_empty() {
-        None
-    } else {
-        std::fs::create_dir_all(&label_out)?;
-        Some(temp.path().join("labels.parquet"))
-    };
+    let prep = prepare(config, labels_only, !plan.labels.is_empty())?;
     let mut summary = if threads > 1 {
-        match parallel::write(config, &days[0].files, &path, &plan, threads)? {
+        match parallel::write(config, &prep.files, &prep.path, &plan, threads)? {
             Some(summary) => summary,
             None => write_serial(
                 config,
-                &days[0].files,
-                &path,
+                &prep.files,
+                &prep.path,
                 &plan,
-                label_path.as_deref(),
+                prep.label_path.as_deref(),
                 None,
             )?,
         }
     } else {
         write_serial(
             config,
-            &days[0].files,
-            &path,
+            &prep.files,
+            &prep.path,
             &plan,
-            label_path.as_deref(),
+            prep.label_path.as_deref(),
             None,
         )?
     };
-    if !labels_only {
-        summary.path = output.join("part-0.parquet");
-        qr_store::publish_file(&path, &summary.path)?;
-    }
-    if let Some(label_path) = label_path {
-        ensure!(
-            label_path.exists(),
-            "labels were not produced at {}",
-            label_path.display()
-        );
-        let published = label_out.join("part-0.parquet");
-        qr_store::publish_file(&label_path, &published)?;
-        eprintln!("labels done path={}", published.display());
-        if labels_only {
-            summary.path = published;
-        }
-    }
+    publish(&prep, &mut summary, labels_only)?;
     Ok(summary)
+}
+
+/// Builds features for several days (one Config per date) in a single run:
+/// one shared FeaturePlan and one shared (day, symbol) job pool, so all cores
+/// stay busy even when each day has few symbols. All configs must share the
+/// same bar; dates may differ. Returns one Summary per config, in order.
+pub fn run_many(
+    configs: &[Config],
+    spec: &FeatureSpec,
+    threads: usize,
+    labels_only: bool,
+) -> Result<Vec<Summary>> {
+    ensure!(!configs.is_empty(), "no feature configs");
+    ensure!(threads > 0, "threads must be positive");
+    for config in configs {
+        ensure!(
+            matches!(config.market.as_str(), "stock" | "fx" | "futures"),
+            "invalid market"
+        );
+        ensure!(
+            config.bar == configs[0].bar,
+            "all feature configs must share the same bar"
+        );
+    }
+    ensure!(
+        !labels_only || spec.mid_asof.is_some() || !spec.labels.is_empty(),
+        "labels-only requires a [labels] profile or --labels"
+    );
+    let interval = if configs[0].bar == "event" {
+        0
+    } else {
+        bar_ns(&configs[0].bar)?
+    };
+    let plan = Arc::new(FeaturePlan::compile(interval, spec)?);
+    for config in configs {
+        ensure!(
+            !plan.mid_asof || config.calendar.is_some(),
+            "MidAsOf labels require a calendar"
+        );
+        ensure!(
+            plan.session_policy != FeatureSessionPolicy::ResetAtClearing
+                || (interval == 0 && config.calendar.is_some()),
+            "reset_at_clearing requires event mode and a calendar"
+        );
+    }
+    let preps = configs
+        .iter()
+        .map(|config| prepare(config, labels_only, !plan.labels.is_empty()))
+        .collect::<Result<Vec<_>>>()?;
+    let units: Vec<parallel::Unit<'_>> = configs
+        .iter()
+        .zip(&preps)
+        .map(|(config, prep)| parallel::Unit {
+            config,
+            files: &prep.files,
+            path: &prep.path,
+            label_path: prep.label_path.as_deref(),
+        })
+        .collect();
+    let mut summaries = if threads > 1 {
+        parallel::write_many(&units, &plan, threads)?
+    } else {
+        units
+            .iter()
+            .map(|unit| {
+                write_serial(
+                    unit.config,
+                    unit.files,
+                    unit.path,
+                    &plan,
+                    unit.label_path,
+                    None,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    for (prep, summary) in preps.iter().zip(&mut summaries) {
+        publish(prep, summary, labels_only)?;
+    }
+    Ok(summaries)
 }
 fn write_serial(
     config: &Config,

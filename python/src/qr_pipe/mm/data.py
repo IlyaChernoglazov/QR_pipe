@@ -73,6 +73,39 @@ def _partition_ok(cfg: MMConfig, day: str, present: list[str]) -> bool:
     return all(s in _partition_symbols(fp) for s in present)
 
 
+def _features_cmd(cfg: MMConfig, symbols: list[str]) -> list[str]:
+    """Shared ``qr features`` argv; the caller appends --date or --dates."""
+    return [
+        str(cfg.qr_bin), "features",
+        "--store", str(cfg.store),
+        "--market", cfg.market,
+        "--symbols", ",".join(symbols),
+        "--profile", str(cfg.profile),
+        "--calendar", str(cfg.calendar),
+        "--section-map", str(cfg.section_map),
+        "--spec", str(cfg.spec),
+    ]
+
+
+def _plan_builds(cfg: MMConfig, days: list[str], force: bool = False) -> dict[str, list[str]]:
+    """Days needing a rebuild mapped to their full --symbols build list:
+    (raw ∩ cfg.symbols) ∪ symbols already in the day's features partition
+    (``qr features`` rewrites the whole shared day file, so a build for CRZ5
+    must not drop CNYRUBF, and CNYRUB_TOM must survive alongside CNY000000TOD).
+    Days with no wanted symbol in raw_events are skipped."""
+    builds = {}
+    for day in days:
+        present = raw_symbols(cfg, day)
+        if not present:
+            continue
+        if not force and _partition_ok(cfg, day, present):
+            continue
+        fp = cfg.store / "features" / "bar=event" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
+        existing = _partition_symbols(fp)
+        builds[day] = sorted(set(present) | existing) if existing else present
+    return builds
+
+
 def ensure_features(cfg: MMConfig, day: str, force: bool = False) -> bool:
     """Build features+labels for the day if missing or incomplete.
 
@@ -80,33 +113,15 @@ def ensure_features(cfg: MMConfig, day: str, force: bool = False) -> bool:
     features/labels partitions with the current spec (e.g. after an instrument
     tick changed). Only days that actually contain one of ``cfg.symbols`` in
     raw_events are rebuilt; the rebuild ALWAYS preserves every symbol already
-    present in the day's features partition (``qr features`` rewrites the
-    whole shared day file, so a non-force build for CRZ5 must not drop
-    CNYRUBF, and CNYRUB_TOM must survive alongside CNY000000TOD).
+    present in the day's features partition (see ``_plan_builds``).
 
     Returns True if a qr features run happened.
     """
-    present = raw_symbols(cfg, day)
-    if not present:
+    builds = _plan_builds(cfg, [day], force)
+    if day not in builds:
         return False
-    if not force and _partition_ok(cfg, day, present):
-        return False
-    build = present
-    fp = cfg.store / "features" / "bar=event" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
-    existing = _partition_symbols(fp)
-    if existing:
-        build = sorted(set(present) | existing)
-    cmd = [
-        str(cfg.qr_bin), "features",
-        "--store", str(cfg.store),
-        "--market", cfg.market,
-        "--date", day,
-        "--symbols", ",".join(build),
-        "--profile", str(cfg.profile),
-        "--calendar", str(cfg.calendar),
-        "--section-map", str(cfg.section_map),
-        "--spec", str(cfg.spec),
-    ]
+    build = builds[day]
+    cmd = _features_cmd(cfg, build) + ["--date", day]
     t0 = time.monotonic()
     result = subprocess.run(cmd, capture_output=True, text=True)
     wall = time.monotonic() - t0
@@ -114,6 +129,29 @@ def ensure_features(cfg: MMConfig, day: str, force: bool = False) -> bool:
         raise RuntimeError(f"qr features failed for {day} ({wall:.0f}s):\n{result.stdout}\n{result.stderr}")
     print(f"[ensure_features] {day}: built {','.join(build)} in {wall:.0f}s")
     return True
+
+
+def ensure_features_days(cfg: MMConfig, days: list[str]) -> list[str]:
+    """One ``qr features --dates`` call covering every listed day that needs a
+    rebuild, parallelizing across (day, symbol) jobs on all cores.
+
+    Each rebuilt day keeps every symbol already in its features partition (see
+    ``_plan_builds``); days with no wanted symbol in raw_events are excluded
+    from the call. Returns the sorted list of days that were rebuilt.
+    """
+    builds = _plan_builds(cfg, days)
+    if not builds:
+        return []
+    todo = sorted(builds)
+    union = sorted(set().union(*(set(b) for b in builds.values())))
+    cmd = _features_cmd(cfg, union) + ["--dates", ",".join(todo)]
+    t0 = time.monotonic()
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    wall = time.monotonic() - t0
+    if result.returncode != 0:
+        raise RuntimeError(f"qr features failed for {','.join(todo)} ({wall:.0f}s):\n{result.stdout}\n{result.stderr}")
+    print(f"[ensure_features_days] {','.join(todo)}: built {','.join(union)} in {wall:.0f}s")
+    return todo
 
 
 def load_packets(cfg: MMConfig, day: str, symbol: str, columns: list[str] | None = None) -> pl.DataFrame:

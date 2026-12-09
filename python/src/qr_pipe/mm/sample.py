@@ -609,21 +609,25 @@ def build_sample(instruments=None, start=None, end=None, dates=None,
             if rec.get("needs_event") and rec["symbol"]:
                 todo.setdefault((rec["market"], rec["date"]),
                                 set()).add(rec["symbol"])
+        by_market: dict = {}
         for (m, day), syms in sorted(todo.items()):
+            by_market.setdefault(m, {})[day] = syms
+        for m, day_syms in by_market.items():
             cfg = cfgs[m]
             saved = cfg.symbols
-            cfg.symbols = tuple(sorted(syms))
+            cfg.symbols = tuple(sorted(set().union(*day_syms.values())))
             try:
-                data.ensure_features(cfg, day)
+                data.ensure_features_days(cfg, sorted(day_syms))
             finally:
                 cfg.symbols = saved
-            for rec in rows:
-                if rec["market"] == m and rec["date"] == day \
-                        and rec["symbol"] in syms \
-                        and rec["reason"] == "no_features_event":
-                    if _partition_has_symbol(
-                            part_fp(m, "event", day), rec["symbol"]):
-                        rec.update(keep=True, reason="")
+            for day, syms in day_syms.items():
+                for rec in rows:
+                    if rec["market"] == m and rec["date"] == day \
+                            and rec["symbol"] in syms \
+                            and rec["reason"] == "no_features_event":
+                        if _partition_has_symbol(
+                                part_fp(m, "event", day), rec["symbol"]):
+                            rec.update(keep=True, reason="")
 
     if common:
         ok = {}
