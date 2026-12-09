@@ -706,6 +706,9 @@ impl Phases<'_> {
 pub fn run(config: &Config) -> Result<Summary> {
     run_inner(config, &FeatureSpec::default(), 1, false)
 }
+pub fn run_with_threads(config: &Config, threads: usize) -> Result<Summary> {
+    run_inner(config, &FeatureSpec::default(), threads, false)
+}
 pub fn run_event(config: &Config, windows: &[String]) -> Result<Summary> {
     run_event_with_threads(
         config,

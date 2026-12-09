@@ -500,7 +500,7 @@ fn main() -> Result<()> {
             } else if config.bar == "event" {
                 qr_features::run_event_spec(&config, &options.spec, options.threads)?
             } else {
-                qr_features::run(&config)?
+                qr_features::run_with_threads(&config, options.threads)?
             };
             for (symbol, rules) in &summary.rules {
                 println!("features rules {symbol}: {rules:?}");
