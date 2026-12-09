@@ -101,6 +101,20 @@ own-date trade count — e.g. `CRZ5` in October; `MMConfig.family("CRZ5")
   date for every instrument, reason `not_common(...)`); folds are then the
   same date pairs for all instruments. `0` = each instrument on its own
   days. The session filter (prev evening) stays per instrument.
+- `QR_VOL_N_SEC` (default 120) / `QR_VOL_MAX_ZERO` (default 0.01) —
+  per-instrument trade-clock horizon: `vol.n_trades_map` picks
+  N ~ median trades/s x N_SEC (same wall-clock horizon for all
+  instruments), then grows N until the median share of zero-RV windows
+  drops below MAX_ZERO (coarse-tick CR needs a much larger N than
+  N_TRADES=50 to avoid flat targets). `QR_VOL_N_TRADES` set in the env
+  forces the legacy uniform N for every instrument.
+- `QR_VOL_QUICK=1` — mini-test compute budget for a weak PC: shrinks
+  EGARCH restarts 8->3, Hawkes restarts 6->2, HMM restarts 10->3,
+  CatBoost iterations 2000->300, CatBoost seeds 5->1. Individual
+  overrides: `QR_VOL_EGARCH_STARTS`, `QR_VOL_HAWKES_STARTS`,
+  `QR_VOL_HMM_STARTS`, `QR_VOL_CATB_ITERS`, `QR_VOL_CATB_SEEDS`
+  (each wins over QUICK). Full runs on the main PC should leave all of
+  these unset.
 
 Each notebook starts with `SMP = S.build_sample(require=...)` +
 `SMP.report()`: **check the report first** — it lists every dropped

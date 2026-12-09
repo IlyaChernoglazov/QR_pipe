@@ -1,10 +1,16 @@
 """Volatility forecasting on the trade clock: EWMA and EGARCH, one
 protocol.
 
-Common target for every model: realized variance over the next N_TRADES
+Common target for every model: realized variance over the next n
 aggressive orders, RV_n(i) = sum of squared per-trade log-mid returns
 r_j^2 for j = i+1..i+n, at decision rows = last trade of each packet
-inside tradable segments. All clocks are trade clocks:
+inside tradable segments. All clocks are trade clocks. The horizon n is
+per instrument: n_trades_map() picks N ~ (median trades/s x N_SEC
+seconds) and grows it until the median share of zero-RV windows drops
+below MAX_ZERO -- instruments trade at very different intensities, and
+coarse-tick symbols need a longer trade clock to avoid flat targets.
+N_TRADES stays the global default (and a uniform override via
+QR_VOL_N_TRADES).
 
   - VERTOX ("Volatility forecasting from HFT"): EWMA and EGARCH(1,1) on
     per-trade returns, scaled to RV_n by a train-fitted constant c.
@@ -63,8 +69,27 @@ VOL_VERSION = "v11"  # v11: prev session day = previous partition with
 # own-date trades of the symbol (weekend/holiday partitions skipped);
 # v10: entropy channels removed (negative result)
 N_TRADES = int(os.environ.get("QR_VOL_N_TRADES", "50"))  # horizon, trades
+N_SEC = float(os.environ.get("QR_VOL_N_SEC", "120"))     # wall-clock horizon, s
+MAX_ZERO = float(os.environ.get("QR_VOL_MAX_ZERO", "0.01"))  # max zero-RV share
 TRAIL_W = int(os.environ.get("QR_VOL_TRAIL_W", "120"))  # trailing window, trades
 EWMA_LAMBDAS = tuple(np.round(np.arange(0.80, 0.996, 0.005), 3))
+
+# Compute budget: restarts/iterations/seeds for the fitted models.
+# Full defaults are sized for the main PC; QR_VOL_QUICK=1 shrinks every
+# knob to a mini-test setting for a weak PC, and each QR_VOL_* override
+# wins individually.
+_QUICK = os.environ.get("QR_VOL_QUICK", "0") in ("1", "true", "yes")
+
+
+def _effort(name: str, full: int, quick: int) -> int:
+    return int(os.environ.get(name, str(quick if _QUICK else full)))
+
+
+EGARCH_STARTS = _effort("QR_VOL_EGARCH_STARTS", 8, 3)   # egarch_fit restarts
+HAWKES_STARTS = _effort("QR_VOL_HAWKES_STARTS", 6, 2)   # hawkes MLE restarts
+HMM_STARTS = _effort("QR_VOL_HMM_STARTS", 10, 3)        # fit_hmm restarts
+CATB_ITERS = _effort("QR_VOL_CATB_ITERS", 2000, 300)    # CatBoost iterations
+CATB_SEEDS = _effort("QR_VOL_CATB_SEEDS", 5, 1)         # CatBoost seeds
 
 
 # ------------------------------------------------------------------- sample
@@ -476,6 +501,175 @@ def cb_features(cfg: MMConfig, day: str, symbol: str,
     return rows.hstack(pl.DataFrame(feats))
 
 
+def cb_feature_cols(n: int = N_TRADES) -> list[str]:
+    """CB_FEATURES with the logrv_{n,2n,4n} trailing-RV names matching
+    horizon ``n`` (CB_FEATURES itself stays the n=N_TRADES default)."""
+    sub = {"logrv_50": f"logrv_{n}", "logrv_100": f"logrv_{2 * n}",
+           "logrv_200": f"logrv_{4 * n}"}
+    return [sub.get(c, c) for c in CB_FEATURES]
+
+
+# ------------------------------------------------------- per-inst horizon
+
+_N_GROW = (1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0)
+_N_SAMPLE_DAYS = 15
+
+
+def _sample_recs(recs):
+    """Normalize kept-sample recs -> [{inst, market, symbol, date, prev}].
+
+    Accepts objects with ``.items()`` (sample.Sample -- its 5-tuples
+    (inst, market, symbol, date, prev)), polars DataFrames (e.g.
+    SMP.kept() rows; non-kept rows are skipped), dicts keyed
+    inst/symbol/date + prev_day|prev_date (+ optional market), or plain
+    (inst, market, symbol, date, prev) / (inst, symbol, date, prev)
+    tuples."""
+    if isinstance(recs, pl.DataFrame):
+        recs = recs.iter_rows(named=True)
+    elif hasattr(recs, "items") and not isinstance(recs, dict):
+        recs = recs.items()
+    out = []
+    for r in recs:
+        if isinstance(r, dict):
+            if r.get("keep") is False:
+                continue
+            out.append({"inst": str(r["inst"]),
+                        "market": r.get("market"),
+                        "symbol": r["symbol"], "date": r["date"],
+                        "prev": r.get("prev_day") or r.get("prev_date")})
+            continue
+        t = tuple(r)
+        if len(t) == 5:
+            inst, market, sym, d, prev = t
+        elif len(t) == 4:
+            inst, sym, d, prev = t
+            market = None
+        else:
+            raise ValueError(f"cannot parse sample rec {r!r}")
+        out.append({"inst": str(inst), "market": market,
+                    "symbol": sym, "date": d, "prev": prev})
+    return out
+
+
+def _vol_cfg(cfg, market):
+    """Resolve the per-market MMConfig: ``cfg`` may be a plain MMConfig
+    (single-market runs), a {market: cfg} dict, a callable
+    market -> cfg, or a sample.Sample (its .cfg(market))."""
+    if isinstance(cfg, MMConfig):
+        return cfg
+    if isinstance(cfg, dict):
+        return cfg[market]
+    if hasattr(cfg, "cfg"):
+        return cfg.cfg(market)
+    if callable(cfg):
+        return cfg(market)
+    return cfg
+
+
+def n_trades_map(cfg, recs, insts=None, target_s=None, max_zero=None,
+                 verbose=True) -> dict:
+    """Per-instrument forward horizon in trades.
+
+    Instruments trade at very different intensities (TOM ~2/s, TOD
+    ~0.4/s), so a single N_TRADES means wildly different wall-clock
+    horizons and, on coarse-tick symbols (CR), a fat share of zero-RV
+    windows. For each instrument this picks
+
+        N0 = max(5, round(median trades/s x target_s))
+
+    estimated over <=15 evenly spaced kept days, then grows N by the
+    factors _N_GROW until the median share of zero-RV feature_rows
+    windows over the sampled days is <= max_zero (days too short to
+    form a window are skipped; if no factor qualifies the largest N is
+    kept and flagged in the printout).
+
+    ``recs`` = kept sample recs in any shape _sample_recs accepts
+    (e.g. ``SMP.items()`` or ``SMP.kept()``); ``cfg`` = anything
+    _vol_cfg accepts (e.g. the Sample itself or {market: cfg}).
+    If QR_VOL_N_TRADES is set in the env, returns the legacy uniform
+    {inst: int(env)} map instead."""
+    target_s = N_SEC if target_s is None else float(target_s)
+    max_zero = MAX_ZERO if max_zero is None else float(max_zero)
+    rec_list = _sample_recs(recs)
+    if insts is None:
+        insts = sorted({r["inst"] for r in rec_list})
+    insts = [str(getattr(i, "key", i)) for i in insts]
+    env_n = os.environ.get("QR_VOL_N_TRADES")
+    if env_n:
+        out = {i: int(env_n) for i in insts}
+        if verbose:
+            print(f"[vol] QR_VOL_N_TRADES={env_n} -> uniform N {out}")
+        return out
+    rows, out = [], {}
+    for inst in insts:
+        rs = sorted((r for r in rec_list if r["inst"] == inst),
+                    key=lambda r: r["date"])
+        if len(rs) > _N_SAMPLE_DAYS:
+            idx = sorted(set(np.linspace(0, len(rs) - 1, _N_SAMPLE_DAYS)
+                             .round().astype(int)))
+            rs = [rs[j] for j in idx]
+        frames, syms = [], []
+        for r in rs:
+            c = _vol_cfg(cfg, r["market"])
+            tr, _ = day_frames(c, r["date"], r["symbol"],
+                               prev_day=r["prev"], verbose=False)
+            frames.append(tr)
+            syms.append(str(r["symbol"]))
+        lams = []
+        for tr in frames:
+            if tr is None or tr.height < 2:
+                continue
+            ts = tr["ts"].to_numpy()
+            dur = (ts[-1] - ts[0]) / NS_PER_S
+            if dur > 0:
+                lams.append((tr.height - 1) / dur)
+        lam = float(np.median(lams)) if lams else np.nan
+        n0 = max(5, int(round(lam * target_s))) if np.isfinite(lam) \
+            else max(5, N_TRADES)
+        n_fin, z_fin, dur_fin = n0, np.nan, np.nan
+        hit_ladder_end = all(tr is None or tr.height == 0
+                             for tr in frames)
+        if not hit_ladder_end:
+            for f in _N_GROW:
+                n = max(5, int(round(n0 * f)))
+                zs, ds = [], []
+                for tr in frames:
+                    if tr is None or tr.height == 0:
+                        continue
+                    fr = feature_rows(tr, n)
+                    if fr.height == 0:
+                        continue
+                    zs.append(float((fr["rv"].to_numpy() == 0).mean()))
+                    ds.append(float(np.median(fr["dur_s"].to_numpy())))
+                z = float(np.median(zs)) if zs else np.nan
+                n_fin = n
+                if np.isfinite(z):
+                    z_fin = z
+                if ds:
+                    dur_fin = float(np.median(ds))
+                if np.isfinite(z) and z <= max_zero:
+                    break
+            else:
+                hit_ladder_end = True
+        out[inst] = n_fin
+        rows.append({"inst": inst,
+                     "symbol": ",".join(sorted(set(syms))) or "-",
+                     "lam_per_s": lam, "N": n_fin,
+                     "med_dur_s": dur_fin, "zero_share": z_fin,
+                     "_warn": hit_ladder_end})
+    if verbose and rows:
+        tbl = pl.DataFrame(rows)
+        print(tbl.select("inst", "symbol",
+                         pl.col("lam_per_s").round(3), "N",
+                         pl.col("med_dur_s").round(1),
+                         pl.col("zero_share").round(4)))
+        bad = tbl.filter(pl.col("_warn"))["inst"].to_list()
+        if bad:
+            print(f"[vol] WARNING {bad}: kept the largest N -- zero-RV "
+                  f"share still > {max_zero} or no usable days")
+    return out
+
+
 # ------------------------------------------------------------------- models
 
 class QlikeLoss:
@@ -837,7 +1031,7 @@ def model_input(rows: pl.DataFrame, tr: pl.DataFrame) -> dict:
 
 
 def fit_models(train: list[dict], test: list[dict],
-               n: int = N_TRADES, n_starts: int = 8,
+               n: int = N_TRADES, n_starts: int = EGARCH_STARTS,
                seed: int = 0) -> tuple[pd.DataFrame, dict]:
     """Fit all models on train days, forecast test decision rows.
 
