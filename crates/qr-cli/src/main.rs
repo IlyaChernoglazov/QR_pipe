@@ -97,6 +97,9 @@ enum Command {
     Sim {
         #[arg(long)]
         config: PathBuf,
+        /// Skip the replay when a run with the same fingerprint exists.
+        #[arg(long)]
+        reuse: bool,
     },
     Features {
         #[arg(long)]
@@ -459,9 +462,14 @@ fn process_file(
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Sync(args) => sync::run(args)?,
-        Command::Sim { config } => {
+        Command::Sim { config, reuse } => {
             let started = Instant::now();
-            let run = qr_sim::run(qr_sim::Config::load(config)?)?;
+            let config = qr_sim::Config::load(config)?;
+            let run = if reuse {
+                qr_sim::run_reuse(config)?
+            } else {
+                qr_sim::run(config)?
+            };
             println!(
                 "{}",
                 serde_json::json!({"run_dir":run,"elapsed_seconds":started.elapsed().as_secs_f64()})

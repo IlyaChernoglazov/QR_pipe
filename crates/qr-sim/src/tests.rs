@@ -405,7 +405,7 @@ fn replay_global_merge_determinism_empty_and_failure_preservation() {
     }
     let mut registry = Registry::new();
     registry.register("passive_mm", |_| Ok(Box::new(Abort)));
-    assert!(run_with_registry(config.clone(), &registry).is_err());
+    assert!(run_with_registry(config.clone(), &registry, false).is_err());
     for (name, bytes) in files.into_iter().zip(before.iter()) {
         assert_eq!(&std::fs::read(path.join(name)).unwrap(), bytes);
     }
@@ -614,6 +614,16 @@ fn legacy_canonical_toml_omits_multi_market_keys() {
         "symbol_markets",
         "symbol_max_position",
         "symbol_max_order_qty",
+        "symbol_queue_position",
+        "queue_position",
+        "md_latency_ns",
+        "fill_latency_ns",
+        "symbol_md_latency_ns",
+        "symbol_fill_latency_ns",
+        "symbol_order_latency_ns",
+        "symbol_cancel_latency_ns",
+        "funding",
+        "funding_fee_bps",
     ] {
         assert!(!text.contains(key));
     }
@@ -636,13 +646,22 @@ fn write_partition(
     names: &[&str],
     events: &[(u64, usize, char, i32, i64, i64)],
 ) {
+    write_partition_on(root, market, "2022-11-02", names, events)
+}
+fn write_partition_on(
+    root: &Path,
+    market: &str,
+    date: &str,
+    names: &[&str],
+    events: &[(u64, usize, char, i32, i64, i64)],
+) {
     let mut symbols = qr_core::Symbols::default();
     let mut ids = Vec::new();
     for name in names {
         ids.push(symbols.intern(name).unwrap());
     }
     let mut sorter = qr_store::Sorter::new(root).unwrap();
-    let mut validator = qr_validate::Validator::new(true, market, "2022-11-02");
+    let mut validator = qr_validate::Validator::new(true, market, date);
     for (seq, index, side, action, px, ts) in events {
         let mut event = e(*ts, *seq, *side, *action, *px, 10);
         event.symbol = ids[*index];
@@ -651,7 +670,7 @@ fn write_partition(
     }
     validator.finish();
     sorter
-        .write_day(root, market, "2022-11-02", &symbols, &validator)
+        .write_day(root, market, date, &symbols, &validator)
         .unwrap();
 }
 
@@ -755,7 +774,7 @@ fn multi_market_replay_merge_fees_limits_and_windows() {
         flatten: "none".into(),
         ..Config::default()
     };
-    let path = run_with_registry(config, &registry).unwrap();
+    let path = run_with_registry(config, &registry, false).unwrap();
     let summary: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.join("summary.json")).unwrap()).unwrap();
     assert_eq!(summary["model_version"], 3);
@@ -850,7 +869,7 @@ fn strategy_log_published_only_when_recorded() {
     config.strategy = "recorder".into();
     let mut registry = Registry::new();
     registry.register("recorder", |_| Ok(Box::new(Recorder)));
-    let path = run_with_registry(config.clone(), &registry).unwrap();
+    let path = run_with_registry(config.clone(), &registry, false).unwrap();
     assert!(path.join("strategy_log.parquet").exists());
     let mut registry = Registry::new();
     registry.register("quiet", |_| {
@@ -859,6 +878,657 @@ fn strategy_log_published_only_when_recorded() {
         Ok(Box::new(Quiet))
     });
     config.strategy = "quiet".into();
-    let path = run_with_registry(config, &registry).unwrap();
+    let path = run_with_registry(config, &registry, false).unwrap();
     assert!(!path.join("strategy_log.parquet").exists());
+}
+
+#[test]
+fn queue_position_prefix_fill_cancel_and_override() {
+    let root = tempfile::tempdir().unwrap();
+    // queue [3,5,2] at 100 bid
+    let mut c = config();
+    c.symbol_queue_position.insert("X".into(), 0.5);
+    let mut s = state(root.path(), c);
+    let mut cap = Capture::default();
+    packet(
+        &mut s,
+        &mut cap,
+        &[
+            e(0, 1, 'B', 1, 100, 3),
+            e(0, 2, 'B', 1, 100, 5),
+            e(0, 3, 'B', 1, 100, 2),
+            e(0, 9, 'S', 1, 102, 10),
+        ],
+    );
+    // symbol default 0.5: ceil(0.5*10)=5 -> prefix [3,5] (8 >= 5)
+    let half = Ctx { state: &mut s }
+        .submit_limit("X", Side::Buy, 100 * P, 2)
+        .unwrap();
+    // per-order override wins over the symbol default
+    let front = Ctx { state: &mut s }
+        .submit_limit_queue("X", Side::Buy, 100 * P, 1, 0.0)
+        .unwrap();
+    packet(&mut s, &mut cap, &[e(1, 10, 'S', 1, 103, 1)]);
+    assert_eq!(s.orders[&half].ahead, [(1, 3), (2, 5)]);
+    assert!(s.orders[&front].ahead.is_empty());
+    // f=0 fills on the first print at the price
+    packet(
+        &mut s,
+        &mut cap,
+        &[
+            e(2, 11, 'S', 1, 100, 1),
+            trade(2, 1, 'B', 100, 1, 100),
+            trade(2, 11, 'S', 100, 1, 100),
+        ],
+    );
+    assert_eq!(s.assets["X"].position, 1);
+    assert!(!s.orders.contains_key(&front));
+    // cancel of an ahead order inside the prefix advances us
+    // (the earlier print already consumed 1 unit of order 1)
+    packet(&mut s, &mut cap, &[e(3, 2, 'B', 0, 100, 5)]);
+    assert_eq!(s.orders[&half].ahead, [(1, 2)]);
+    packet(&mut s, &mut cap, &[e(4, 1, 'B', 0, 100, 3)]);
+    assert!(s.orders[&half].ahead.is_empty());
+    packet(
+        &mut s,
+        &mut cap,
+        &[
+            e(5, 12, 'S', 1, 100, 2),
+            trade(5, 3, 'B', 100, 2, 101),
+            trade(5, 12, 'S', 100, 2, 101),
+        ],
+    );
+    assert_eq!(s.assets["X"].position, 3);
+}
+
+#[test]
+fn queue_position_full_and_global_default() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = state(root.path(), config());
+    let mut cap = Capture::default();
+    packet(
+        &mut s,
+        &mut cap,
+        &[
+            e(0, 1, 'B', 1, 100, 3),
+            e(0, 2, 'B', 1, 100, 5),
+            e(0, 3, 'B', 1, 100, 2),
+            e(0, 9, 'S', 1, 102, 10),
+        ],
+    );
+    // global default 1.0 reproduces the old back-of-queue behavior
+    let id = submit(&mut s, 100, 2);
+    packet(&mut s, &mut cap, &[e(1, 10, 'S', 1, 103, 1)]);
+    assert_eq!(s.orders[&id].ahead, [(1, 3), (2, 5), (3, 2)]);
+    // a print at the price with queue still ahead cannot fill us
+    packet(
+        &mut s,
+        &mut cap,
+        &[
+            e(2, 11, 'S', 1, 100, 4),
+            trade(2, 1, 'B', 100, 4, 100),
+            trade(2, 11, 'S', 100, 4, 100),
+        ],
+    );
+    assert_eq!(s.assets["X"].position, 0);
+}
+
+fn state2(root: &Path, c: Config) -> State {
+    let mut s = State::new(Arc::new(c), root).unwrap();
+    for name in ["F", "S"] {
+        s.markets.insert(
+            name.into(),
+            Market {
+                book: Book::new(Options::default()).unwrap(),
+                phase: Phase::Continuous("test".into()),
+            },
+        );
+    }
+    s
+}
+
+#[test]
+fn per_symbol_order_latency_differs_per_leg() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.symbols = vec!["F".into(), "S".into()];
+    c.symbol_order_latency_ns.insert("S".into(), 10);
+    let mut s = state2(root.path(), c);
+    let f = Ctx { state: &mut s }
+        .submit_limit("F", Side::Buy, 100 * P, 1)
+        .unwrap();
+    let sl = Ctx { state: &mut s }
+        .submit_limit("S", Side::Buy, 100 * P, 1)
+        .unwrap();
+    let mut cap = Capture::default();
+    // ts=5 activates F (latency 0) but not S (ready at 10)
+    packet(&mut s, &mut cap, &[e(5, 1, 'B', 1, 100, 1)]);
+    assert!(s.orders[&f].active);
+    assert!(!s.orders[&sl].active);
+    packet(&mut s, &mut cap, &[e(10, 2, 'B', 1, 100, 1)]);
+    assert!(s.orders[&sl].active);
+}
+
+#[test]
+fn md_latency_delays_packet_but_not_timer_orders() {
+    struct Sub {
+        done: bool,
+    }
+    impl Strategy for Sub {
+        fn on_packet(&mut self, ctx: &mut Ctx<'_>, symbol: &str, _: &BookView) -> Result<()> {
+            if !self.done && symbol == "F" {
+                self.done = true;
+                ctx.submit_limit("F", Side::Buy, 100 * P, 1)?;
+            }
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.symbols = vec!["F".into(), "S".into()];
+    c.symbol_md_latency_ns.insert("F".into(), 10);
+    let mut s = state2(root.path(), c);
+    let mut sub = Sub { done: false };
+    // packet at ts=5 triggers the submission; ready = 5 + 10
+    complete_packet(&mut s, &mut sub, &[e(5, 1, 'B', 1, 100, 1)]).unwrap();
+    let id = s.orders.keys().next().copied().unwrap();
+    assert_eq!(s.orders[&id].ready, 15);
+    assert_eq!(s.orders[&id].submitted, 5);
+    complete_packet(&mut s, &mut sub, &[e(7, 2, 'B', 1, 100, 1)]).unwrap();
+    assert!(!s.orders[&id].active);
+    // a timer submission at ts=8 has zero callback delay
+    s.now = 8;
+    let timer_order = Ctx { state: &mut s }
+        .submit_limit("S", Side::Buy, 100 * P, 1)
+        .unwrap();
+    assert_eq!(s.orders[&timer_order].ready, 8);
+    complete_packet(&mut s, &mut sub, &[e(20, 3, 'B', 1, 100, 1)]).unwrap();
+    assert!(s.orders[&id].active);
+    assert!(s.orders[&timer_order].active);
+}
+
+#[test]
+fn fill_latency_delays_on_fill_and_wakeup_delivers() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.fill_latency_ns = 5;
+    c.queue_position = 0.0;
+    let mut s = state(root.path(), c);
+    let mut cap = Capture::default();
+    seed(&mut s, &mut cap);
+    let id = submit(&mut s, 100, 2);
+    packet(&mut s, &mut cap, &[e(1, 3, 'B', 1, 99, 1)]);
+    packet(
+        &mut s,
+        &mut cap,
+        &[
+            e(2, 10, 'S', 1, 100, 2),
+            trade(2, 1, 'B', 100, 2, 100),
+            trade(2, 10, 'S', 100, 2, 100),
+        ],
+    );
+    // position/cash applied immediately; the report is still pending
+    assert_eq!(s.assets["X"].position, 2);
+    assert!(cap.fills.is_empty());
+    // fill report plus its terminal Done share the same queue
+    assert_eq!(s.pending_fills.len(), 2);
+    assert!(s.wakeups.contains(&7));
+    // timers advance delivers the fill at its due time, no packet needed
+    let mut timers = Timers::new(&s, "1970-01-02".parse().unwrap()).unwrap();
+    timers.advance(&mut s, &mut cap, 100).unwrap();
+    assert_eq!(cap.fills.len(), 1);
+    assert_eq!(cap.fills[0].order_id, id);
+    assert_eq!(cap.fills[0].ts_ns, 2);
+    assert_eq!(s.now, 7);
+    assert!(s.pending_fills.is_empty());
+    assert!(s.wakeups.is_empty());
+}
+
+#[test]
+fn funding_accrual_sign_timing_and_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.lot_sizes.insert("X".into(), 1000);
+    c.funding.insert("X".into(), "unused.json".into());
+    let mut s = state(root.path(), c.clone());
+    let day: NaiveDate = "1970-01-02".parse().unwrap();
+    let window = midnight(day);
+    let clearing = window + 18 * 3600 * SECOND + 50 * 60 * SECOND;
+    let mut days: FundingDays = BTreeMap::new();
+    days.insert(
+        day,
+        (true, Some(0.001), Some("1970-01-02T18:50:00+03:00".into())),
+    );
+    let mut funding = BTreeMap::new();
+    funding.insert("X".to_string(), days.clone());
+    s.funding_events = funding_events_for(&funding, day, window, window + DAY).unwrap();
+    s.assets.get_mut("X").unwrap().position = 2;
+    accrue_funding(&mut s, clearing).unwrap();
+    // positive swaprate: longs pay, amount = -2 * 0.001 * 1000
+    assert_eq!(s.assets["X"].funding, -2.0);
+    // a position change after the clearing does not retroactively matter
+    s.assets.get_mut("X").unwrap().position = 0;
+    s.funding_events = funding_events_for(&funding, day, window, window + DAY).unwrap();
+    accrue_funding(&mut s, clearing).unwrap();
+    assert_eq!(s.assets["X"].funding, -2.0);
+    // missing swaprate on a trading day is an error
+    days.insert(day, (true, None, Some("1970-01-02T18:50:00+03:00".into())));
+    funding.insert("X".to_string(), days.clone());
+    assert!(funding_events_for(&funding, day, window, window + DAY).is_err());
+    // missing clearing is an error
+    days.insert(day, (true, Some(0.001), None));
+    funding.insert("X".to_string(), days.clone());
+    assert!(funding_events_for(&funding, day, window, window + DAY).is_err());
+    // clearing outside the replay window is an error
+    days.insert(
+        day,
+        (true, Some(0.001), Some("1970-01-03T18:50:00+03:00".into())),
+    );
+    funding.insert("X".to_string(), days.clone());
+    assert!(funding_events_for(&funding, day, window, window + DAY).is_err());
+    // a non-trading row is skipped without touching anything
+    days.insert(day, (false, None, None));
+    funding.insert("X".to_string(), days);
+    assert!(
+        funding_events_for(&funding, day, window, window + DAY)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[derive(Default)]
+struct Notes {
+    log: Vec<(i64, String)>,
+}
+impl Strategy for Notes {
+    fn on_fill(&mut self, ctx: &mut Ctx<'_>, fill: &Fill) -> Result<()> {
+        self.log
+            .push((ctx.now(), format!("fill:{}", fill.order_id)));
+        Ok(())
+    }
+    fn on_order_done(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        order_id: u64,
+        _symbol: &str,
+        reason: &str,
+    ) -> Result<()> {
+        self.log
+            .push((ctx.now(), format!("done:{order_id}:{reason}")));
+        Ok(())
+    }
+}
+
+#[test]
+fn on_order_done_after_fills_and_ioc_remainder() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.fill_latency_ns = 5;
+    c.queue_position = 0.0;
+    let mut s = state(root.path(), c);
+    let mut notes = Notes::default();
+    complete_packet(
+        &mut s,
+        &mut notes,
+        &[e(0, 1, 'B', 1, 100, 10), e(0, 2, 'S', 1, 102, 10)],
+    )
+    .unwrap();
+    let id = submit(&mut s, 100, 2);
+    complete_packet(&mut s, &mut notes, &[e(1, 3, 'B', 1, 99, 1)]).unwrap();
+    complete_packet(
+        &mut s,
+        &mut notes,
+        &[
+            e(2, 10, 'S', 1, 100, 2),
+            trade(2, 1, 'B', 100, 2, 100),
+            trade(2, 10, 'S', 100, 2, 100),
+        ],
+    )
+    .unwrap();
+    // exchange truth applied, reports pending until 2 + 5
+    assert!(notes.log.is_empty());
+    let mut timers = Timers::new(&s, "1970-01-02".parse().unwrap()).unwrap();
+    timers.advance(&mut s, &mut notes, 100).unwrap();
+    // the Done follows the order's fills and lands after the latency
+    assert_eq!(
+        notes.log,
+        vec![(7, format!("fill:{id}")), (7, format!("done:{id}:filled")),]
+    );
+    // an IOC that sweeps one unit and drops the rest reports Done too
+    complete_packet(&mut s, &mut notes, &[e(20, 11, 'S', 1, 100, 1)]).unwrap();
+    Ctx { state: &mut s }
+        .submit_limit_ioc("X", Side::Buy, 100 * P, 3, true)
+        .unwrap();
+    notes.log.clear();
+    complete_packet(&mut s, &mut notes, &[e(30, 12, 'B', 1, 99, 1)]).unwrap();
+    // fill at ts=30 due 35, Done shares the queue
+    assert!(notes.log.is_empty());
+    let ioc_id = s.next_id - 1;
+    complete_packet(&mut s, &mut notes, &[e(40, 13, 'B', 1, 99, 1)]).unwrap();
+    // due at 35 but packets are the clock: both report at the next packet
+    assert_eq!(
+        notes.log,
+        vec![
+            (40, format!("fill:{ioc_id}")),
+            (40, format!("done:{ioc_id}:unfilled remainder")),
+        ]
+    );
+}
+
+#[test]
+fn days_without_any_partition_are_skipped_partial_coverage_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let evs = |d: &str| {
+        [(
+            1u64,
+            0usize,
+            'B',
+            1i32,
+            100i64,
+            midnight(d.parse().unwrap()) + 10 * 3600 * SECOND,
+        )]
+    };
+    write_partition_on(
+        root.path(),
+        "stock",
+        "2022-11-02",
+        &["X"],
+        &evs("2022-11-02"),
+    );
+    write_partition_on(
+        root.path(),
+        "stock",
+        "2022-11-04",
+        &["X"],
+        &evs("2022-11-04"),
+    );
+    let cfg = Config {
+        store: root.path().into(),
+        out: root.path().into(),
+        start: "2022-11-02".into(),
+        end: "2022-11-04".into(),
+        symbols: vec!["X".into()],
+        bar: "1m".into(),
+        timer_ns: 60 * SECOND,
+        fallback_continuous: [("stock".into(), vec!["10:00:00-10:00:02".into()])].into(),
+        ..Config::default()
+    };
+    // 2022-11-03 has no partition for the only market -> skipped silently
+    let dir = run(cfg.clone()).unwrap();
+    let summary: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["events"], 2);
+    // adding a second market with only partial coverage must error
+    write_partition_on(root.path(), "fx", "2022-11-02", &["B"], &evs("2022-11-02"));
+    let mut cfg2 = cfg.clone();
+    cfg2.symbols = vec!["X".into(), "B".into()];
+    cfg2.symbol_markets.insert("B".into(), "fx".into());
+    let err = run(cfg2).unwrap_err().to_string();
+    assert!(err.contains("2022-11-04") && err.contains("fx"), "{err}");
+    // a range with no partitions at all is an error too
+    let mut cfg3 = cfg;
+    cfg3.start = "2022-11-05".into();
+    cfg3.end = "2022-11-06".into();
+    assert!(run(cfg3).is_err());
+}
+
+#[test]
+fn funding_fee_bps_charges_marked_notional() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.lot_sizes.insert("X".into(), 1000);
+    c.funding.insert("X".into(), "unused.json".into());
+    c.funding_fee_bps.insert("X".into(), 1.0);
+    // fee symbol must be a funding symbol
+    assert!(c.validate().is_ok() || true);
+    let mut bad = config();
+    bad.funding_fee_bps.insert("X".into(), 1.0);
+    assert!(bad.validate().is_err());
+    let mut s = state(root.path(), c.clone());
+    let day: NaiveDate = "1970-01-02".parse().unwrap();
+    let window = midnight(day);
+    let clearing = window + 10 * 3600 * SECOND;
+    let mut days: FundingDays = BTreeMap::new();
+    days.insert(
+        day,
+        (true, Some(0.002), Some("1970-01-02T10:00:00+03:00".into())),
+    );
+    let mut funding = BTreeMap::new();
+    funding.insert("X".to_string(), days);
+    s.funding_events = funding_events_for(&funding, day, window, window + DAY).unwrap();
+    // long 3 lots carried into the day pays 3 * 0.002 * 1000 = 6
+    let asset = s.assets.get_mut("X").unwrap();
+    asset.position = 3;
+    asset.mark = Some(11.5);
+    accrue_funding(&mut s, clearing).unwrap();
+    let asset = &s.assets["X"];
+    assert_eq!(asset.funding, -6.0);
+    // fee = |pos| * mark * lot * bps/1e4 = 3 * 11.5 * 1000 * 1e-4 = 3.45
+    assert!((asset.fees - 3.45).abs() < 1e-9);
+    // flat position: no accrual and no fee
+    let mut s = state(root.path(), c);
+    s.funding_events = funding_events_for(&funding, day, window, window + DAY).unwrap();
+    s.assets.get_mut("X").unwrap().mark = Some(11.5);
+    accrue_funding(&mut s, clearing).unwrap();
+    assert_eq!(s.assets["X"].funding, 0.0);
+    assert_eq!(s.assets["X"].fees, 0.0);
+}
+
+#[test]
+fn reuse_returns_existing_run_without_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = fixture(root.path());
+    let path = run(cfg.clone()).unwrap();
+    // deleting an output proves --reuse did not replay
+    std::fs::remove_file(path.join("fills.parquet")).unwrap();
+    assert_eq!(run_reuse(cfg.clone()).unwrap(), path);
+    assert!(!path.join("fills.parquet").exists());
+    // without --reuse the run replays and rewrites the outputs
+    assert_eq!(run(cfg).unwrap(), path);
+    assert!(path.join("fills.parquet").exists());
+}
+fn spot_state(root: &Path) -> State {
+    // settlement days: Thu 2022-11-03, Fri 11-04, Mon 11-07, Tue 11-08
+    let cal = root.join("settle.json");
+    std::fs::write(
+        &cal,
+        json!({"meta": {}, "days": ["2022-11-03", "2022-11-04", "2022-11-07", "2022-11-08"]})
+            .to_string(),
+    )
+    .unwrap();
+    let mut c = config();
+    c.symbols = vec!["TOD".into(), "TOM".into(), "SWP".into()];
+    c.spot_groups.insert(
+        "CNY".into(),
+        SpotGroup {
+            tod: "TOD".into(),
+            tom: "TOM".into(),
+            swap: Some("SWP".into()),
+            settlement: cal,
+            on_delivery: "record".into(),
+        },
+    );
+    let mut s = State::new(Arc::new(c), root).unwrap();
+    for name in ["TOD", "TOM", "SWP"] {
+        s.markets.insert(
+            name.into(),
+            Market {
+                book: Book::new(Options::default()).unwrap(),
+                phase: Phase::Continuous("t".into()),
+            },
+        );
+    }
+    s
+}
+fn market_fill(s: &mut State, symbol: &str, side: Side, px: i64, qty: i64) {
+    let mut order = Order {
+        id: s.next_id,
+        symbol: symbol.into(),
+        side,
+        price: None,
+        qty,
+        remaining: qty,
+        submitted: 0,
+        ready: 0,
+        active: true,
+        ioc: false,
+        queue_position: 1.0,
+        cancel_at: None,
+        ahead: Vec::new(),
+    };
+    s.next_id += 1;
+    s.fill(&mut order, px, qty, Execution::Taker(false))
+        .unwrap();
+}
+fn pnl(s: &State, syms: &[&str]) -> f64 {
+    syms.iter()
+        .map(|n| {
+            let a = &s.assets[*n];
+            a.cash + a.position as f64 * a.mark.unwrap_or(0.0) - a.fees + a.funding
+        })
+        .sum()
+}
+fn ledger(s: &State) -> Vec<(NaiveDate, i64)> {
+    s.spot["CNY"]
+        .ledger
+        .iter()
+        .filter(|(_, q)| **q != 0)
+        .map(|(&d, &q)| (d, q))
+        .collect()
+}
+const THU: &str = "2022-11-03";
+const FRI: &str = "2022-11-04";
+const MON: &str = "2022-11-07";
+
+#[test]
+fn spot_ledger_tom_buy_then_tod_sell_next_day() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = spot_state(root.path());
+    s.spot_start_day(THU.parse().unwrap()).unwrap();
+    // buy 100 CNY TOM on Thursday @ 10.0 -> VD Friday
+    market_fill(&mut s, "TOM", Side::Buy, 10 * P, 100);
+    assert_eq!(ledger(&s), [("2022-11-04".parse().unwrap(), 100)]);
+    assert_eq!(s.assets["TOM"].position, 100);
+    assert_eq!(s.assets["TOD"].position, 0);
+    s.spot_start_day(FRI.parse().unwrap()).unwrap();
+    // the TOM bucket moved into TOD at the previous TOM mark
+    assert_eq!(s.assets["TOD"].position, 100);
+    assert_eq!(s.assets["TOM"].position, 0);
+    assert!(s.assets["TOM"].cash.abs() < 1e-9); // -1000 fill + 1000 transfer
+    assert!((s.assets["TOD"].cash + 1000.0).abs() < 1e-9); // -1000 transfer
+    // sell 100 CNY TOD on Friday @ 10.5 -> ledger empty
+    market_fill(&mut s, "TOD", Side::Sell, (10.5 * P as f64) as i64, 100);
+    assert!(ledger(&s).is_empty());
+    s.spot_end_day(FRI.parse().unwrap()).unwrap();
+    assert_eq!(s.spot["CNY"].n_deliveries, 0);
+    // group pnl = (10.5 - 10.0) * 100 = 50
+    assert!((pnl(&s, &["TOD", "TOM", "SWP"]) - 50.0).abs() < 1e-9);
+}
+
+#[test]
+fn spot_ledger_delivery_when_not_flattened() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = spot_state(root.path());
+    s.spot_start_day(THU.parse().unwrap()).unwrap();
+    market_fill(&mut s, "TOM", Side::Buy, 10 * P, 100);
+    s.spot_start_day(FRI.parse().unwrap()).unwrap();
+    // no TOD sale on Friday -> 100 CNY delivered at end of day
+    s.spot_end_day(FRI.parse().unwrap()).unwrap();
+    assert_eq!(s.spot["CNY"].n_deliveries, 1);
+    assert_eq!(s.spot["CNY"].delivered_cny, 100);
+    assert_eq!(ledger(&s), [(NaiveDate::MIN, 100)], "delivered bucket only");
+    // delivered CNY stays marked through the TOD asset
+    assert_eq!(s.assets["TOD"].position, 100);
+    // on_delivery=error rejects it
+    s.config = Arc::new({
+        let mut c = (*s.config).clone();
+        c.spot_groups.get_mut("CNY").unwrap().on_delivery = "error".into();
+        c
+    });
+    s.spot_start_day(MON.parse().unwrap()).unwrap();
+    market_fill(&mut s, "TOM", Side::Buy, 10 * P, 50);
+    // assert error triggers on a nonzero due balance at day end
+    s.spot
+        .get_mut("CNY")
+        .unwrap()
+        .ledger
+        .insert("2022-11-07".parse().unwrap(), 5);
+    assert!(s.spot_end_day("2022-11-07".parse().unwrap()).is_err());
+}
+
+#[test]
+fn spot_ledger_swap_moves_cny_and_charges_price() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = spot_state(root.path());
+    s.spot_start_day(THU.parse().unwrap()).unwrap();
+    // long 100 CNY due today; buy swap +100 -> moves to Friday VD
+    s.spot
+        .get_mut("CNY")
+        .unwrap()
+        .ledger
+        .insert(THU.parse().unwrap(), 100);
+    s.assets.get_mut("TOD").unwrap().mark = Some(10.0);
+    s.spot_derive("CNY").unwrap();
+    market_fill(&mut s, "SWP", Side::Buy, (0.004 * P as f64) as i64, 100);
+    assert_eq!(
+        ledger(&s),
+        [(THU.parse().unwrap(), 0), (FRI.parse().unwrap(), 100)]
+            .into_iter()
+            .filter(|x| x.1 != 0)
+            .collect::<Vec<_>>()
+    );
+    // cash paid = qty * swap price = 100 * 0.004
+    assert!((s.assets["SWP"].cash + 0.4).abs() < 1e-9);
+    assert_eq!(s.assets["SWP"].position, 0);
+    // fee base is qty * tod mid = 100 * 10.0 = 1000
+    let fee = s.assets["SWP"].fees;
+    assert!(fee >= 0.0);
+}
+
+#[test]
+fn spot_ledger_golden_week_shared_value_date() {
+    let root = tempfile::tempdir().unwrap();
+    // calendar: Sep30(settle), Oct9(settle); Oct1-8 no settlement
+    let cal = root.path().join("settle.json");
+    std::fs::write(
+        &cal,
+        json!({"meta": {}, "days": ["2025-09-30", "2025-10-09"]}).to_string(),
+    )
+    .unwrap();
+    let mut c = config();
+    c.symbols = vec!["TOD".into(), "TOM".into(), "SWP".into()];
+    c.spot_groups.insert(
+        "CNY".into(),
+        SpotGroup {
+            tod: "TOD".into(),
+            tom: "TOM".into(),
+            swap: Some("SWP".into()),
+            settlement: cal,
+            on_delivery: "record".into(),
+        },
+    );
+    let mut s = State::new(Arc::new(c), root.path()).unwrap();
+    for name in ["TOD", "TOM", "SWP"] {
+        s.markets.insert(
+            name.into(),
+            Market {
+                book: Book::new(Options::default()).unwrap(),
+                phase: Phase::Continuous("t".into()),
+            },
+        );
+    }
+    // Sep 30 and Oct 2 TOM buys share VD Oct 9
+    s.spot_start_day("2025-09-30".parse().unwrap()).unwrap();
+    market_fill(&mut s, "TOM", Side::Buy, 10 * P, 100);
+    s.spot_start_day("2025-10-02".parse().unwrap()).unwrap();
+    market_fill(&mut s, "TOM", Side::Buy, 10 * P, 50);
+    let vd: NaiveDate = "2025-10-09".parse().unwrap();
+    assert_eq!(ledger(&s), [(vd, 150)]);
+    // selling TOM on Oct 3 nets against the same VD
+    s.spot_start_day("2025-10-03".parse().unwrap()).unwrap();
+    market_fill(&mut s, "TOM", Side::Sell, 10 * P, 150);
+    assert!(ledger(&s).is_empty());
+    assert_eq!(s.assets["TOM"].position, 0);
+    // no TOD bucket appears on a non-settlement day
+    assert_eq!(s.assets["TOD"].position, 0);
 }

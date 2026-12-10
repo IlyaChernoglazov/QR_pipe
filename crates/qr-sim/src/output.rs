@@ -89,10 +89,12 @@ pub(crate) struct Output {
     pub orders: Table,
     pub fills: Table,
     pub positions: Table,
+    pub funding: Option<Table>,
+    pub deliveries: Option<Table>,
     strategy_log: Option<Table>,
 }
 impl Output {
-    pub(crate) fn new(dir: &Path, fx: bool) -> Result<Self> {
+    pub(crate) fn new(dir: &Path, fx: bool, with_funding: bool, with_spot: bool) -> Result<Self> {
         use DataType::*;
         let mut position_fields = vec![
             ("ts_ns", Int64),
@@ -106,6 +108,9 @@ impl Output {
         ];
         if fx {
             position_fields.push(("fx_rate", Float64));
+        }
+        if with_funding {
+            position_fields.push(("funding", Float64));
         }
         Ok(Self {
             orders: Table::new(
@@ -121,6 +126,8 @@ impl Output {
                     ("status", Utf8),
                     ("reason", Utf8),
                     ("phase", Utf8),
+                    ("queue_ahead", Int64),
+                    ("level_qty", Int64),
                 ],
             )?,
             fills: Table::new(
@@ -147,6 +154,36 @@ impl Output {
                 ],
             )?,
             positions: Table::new(&dir.join("positions.parquet"), &position_fields)?,
+            funding: if with_funding {
+                Some(Table::new(
+                    &dir.join("funding.parquet"),
+                    &[
+                        ("ts_ns", Int64),
+                        ("trading_day", Utf8),
+                        ("symbol", Utf8),
+                        ("position", Int64),
+                        ("swaprate", Float64),
+                        ("lot", Float64),
+                        ("amount", Float64),
+                        ("fee", Float64),
+                    ],
+                )?)
+            } else {
+                None
+            },
+            deliveries: if with_spot {
+                Some(Table::new(
+                    &dir.join("deliveries.parquet"),
+                    &[
+                        ("date", Utf8),
+                        ("group", Utf8),
+                        ("cny", Int64),
+                        ("mark", Float64),
+                    ],
+                )?)
+            } else {
+                None
+            },
             dir: dir.to_path_buf(),
             strategy_log: None,
         })
@@ -181,6 +218,12 @@ impl Output {
         self.orders.close()?;
         self.fills.close()?;
         self.positions.close()?;
+        if let Some(funding) = self.funding {
+            funding.close()?;
+        }
+        if let Some(deliveries) = self.deliveries {
+            deliveries.close()?;
+        }
         if let Some(log) = self.strategy_log {
             log.close()?;
         }

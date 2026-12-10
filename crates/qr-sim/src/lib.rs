@@ -14,7 +14,9 @@ use std::{
 };
 
 mod basket;
+mod carry;
 mod output;
+mod pair;
 mod replay;
 mod signal;
 mod strategies;
@@ -67,6 +69,64 @@ pub struct Config {
     pub symbol_currency: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub fx_rates: BTreeMap<String, FxRate>,
+    #[serde(skip_serializing_if = "is_one")]
+    pub queue_position: f64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_queue_position: BTreeMap<String, f64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub md_latency_ns: i64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_md_latency_ns: BTreeMap<String, i64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fill_latency_ns: i64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_fill_latency_ns: BTreeMap<String, i64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_order_latency_ns: BTreeMap<String, i64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_cancel_latency_ns: BTreeMap<String, i64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub funding: BTreeMap<String, PathBuf>,
+    /// Per-symbol fee (bps of marked notional) charged on each accrual;
+    /// symbol must also appear in `funding`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub funding_fee_bps: BTreeMap<String, f64>,
+    /// Physical value-date spot groups (TOD/TOM instruments + optional
+    /// TOD/TOM swap) settled against a settlement calendar.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub spot_groups: BTreeMap<String, SpotGroup>,
+    /// Per-symbol fee override; beats `[fees]` looked up by market.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_fees: BTreeMap<String, Fees>,
+}
+/// A physical spot group: TOD settles on the trade date, TOM on the next
+/// settlement day, the swap moves CNY between the two value dates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpotGroup {
+    pub tod: String,
+    pub tom: String,
+    pub swap: Option<String>,
+    pub settlement: PathBuf,
+    /// "record" writes deliveries.parquet; "error" fails the run.
+    pub on_delivery: String,
+}
+impl Default for SpotGroup {
+    fn default() -> Self {
+        Self {
+            tod: String::new(),
+            tom: String::new(),
+            swap: None,
+            settlement: PathBuf::new(),
+            on_delivery: "record".into(),
+        }
+    }
+}
+fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -115,6 +175,18 @@ impl Default for Config {
             symbol_qty_step: BTreeMap::new(),
             symbol_currency: BTreeMap::new(),
             fx_rates: BTreeMap::new(),
+            queue_position: 1.0,
+            symbol_queue_position: BTreeMap::new(),
+            md_latency_ns: 0,
+            symbol_md_latency_ns: BTreeMap::new(),
+            fill_latency_ns: 0,
+            symbol_fill_latency_ns: BTreeMap::new(),
+            symbol_order_latency_ns: BTreeMap::new(),
+            symbol_cancel_latency_ns: BTreeMap::new(),
+            funding: BTreeMap::new(),
+            funding_fee_bps: BTreeMap::new(),
+            spot_groups: BTreeMap::new(),
+            symbol_fees: BTreeMap::new(),
         }
     }
 }
@@ -245,6 +317,72 @@ impl Config {
                 );
             }
         }
+        ensure!(
+            self.queue_position.is_finite() && (0.0..=1.0).contains(&self.queue_position),
+            "invalid queue_position"
+        );
+        for (symbol, value) in &self.symbol_queue_position {
+            ensure!(
+                self.symbols.contains(symbol) && value.is_finite() && (0.0..=1.0).contains(value),
+                "invalid symbol_queue_position"
+            );
+        }
+        ensure!(
+            self.md_latency_ns >= 0 && self.fill_latency_ns >= 0,
+            "invalid md/fill latency"
+        );
+        for latencies in [
+            &self.symbol_md_latency_ns,
+            &self.symbol_fill_latency_ns,
+            &self.symbol_order_latency_ns,
+            &self.symbol_cancel_latency_ns,
+        ] {
+            for (symbol, value) in latencies {
+                ensure!(
+                    self.symbols.contains(symbol) && *value >= 0,
+                    "invalid per-symbol latency"
+                );
+            }
+        }
+        for (symbol, path) in &self.funding {
+            ensure!(
+                self.symbols.contains(symbol) && !path.as_os_str().is_empty(),
+                "invalid funding entry"
+            );
+        }
+        for (symbol, bps) in &self.funding_fee_bps {
+            ensure!(
+                self.funding.contains_key(symbol) && bps.is_finite() && *bps >= 0.0,
+                "invalid funding_fee_bps entry"
+            );
+        }
+        let mut seen = BTreeSet::new();
+        for group in self.spot_groups.values() {
+            ensure!(
+                self.symbols.contains(&group.tod) && self.symbols.contains(&group.tom),
+                "invalid spot group symbols"
+            );
+            if let Some(swap) = &group.swap {
+                ensure!(self.symbols.contains(swap), "invalid spot group swap");
+            }
+            ensure!(
+                matches!(group.on_delivery.as_str(), "record" | "error")
+                    && !group.settlement.as_os_str().is_empty(),
+                "invalid spot group config"
+            );
+            for symbol in [&group.tod, &group.tom]
+                .into_iter()
+                .chain(group.swap.iter())
+            {
+                ensure!(seen.insert(symbol), "symbol in two spot groups");
+            }
+        }
+        for (symbol, f) in &self.symbol_fees {
+            ensure!(
+                self.symbols.contains(symbol) && f.maker_bps.is_finite() && f.taker_bps.is_finite(),
+                "invalid symbol_fees entry"
+            );
+        }
         Ok((start, end))
     }
     pub fn market_of(&self, symbol: &str) -> &str {
@@ -267,10 +405,47 @@ impl Config {
     pub fn qty_step_of(&self, symbol: &str) -> i64 {
         self.symbol_qty_step.get(symbol).copied().unwrap_or(1)
     }
+    pub fn fees_of(&self, symbol: &str) -> Fees {
+        self.symbol_fees
+            .get(symbol)
+            .or_else(|| self.fees.get(self.market_of(symbol)))
+            .cloned()
+            .unwrap_or_default()
+    }
     pub fn currency_of(&self, symbol: &str) -> &str {
         self.symbol_currency
             .get(symbol)
             .map_or("RUB", String::as_str)
+    }
+    pub fn queue_position_of(&self, symbol: &str) -> f64 {
+        self.symbol_queue_position
+            .get(symbol)
+            .copied()
+            .unwrap_or(self.queue_position)
+    }
+    pub fn order_latency_of(&self, symbol: &str) -> i64 {
+        self.symbol_order_latency_ns
+            .get(symbol)
+            .copied()
+            .unwrap_or(self.order_latency_ns)
+    }
+    pub fn cancel_latency_of(&self, symbol: &str) -> i64 {
+        self.symbol_cancel_latency_ns
+            .get(symbol)
+            .copied()
+            .unwrap_or(self.cancel_latency_ns)
+    }
+    pub fn md_latency_of(&self, symbol: &str) -> i64 {
+        self.symbol_md_latency_ns
+            .get(symbol)
+            .copied()
+            .unwrap_or(self.md_latency_ns)
+    }
+    pub fn fill_latency_of(&self, symbol: &str) -> i64 {
+        self.symbol_fill_latency_ns
+            .get(symbol)
+            .copied()
+            .unwrap_or(self.fill_latency_ns)
     }
     fn markets_used(&self) -> BTreeSet<&str> {
         self.symbols.iter().map(|s| self.market_of(s)).collect()
@@ -302,6 +477,32 @@ fn window_range(value: &str) -> Result<(i64, i64)> {
     let b = clock(end)?;
     ensure!(a <= b, "fallback windows cannot cross midnight");
     Ok((a, b))
+}
+pub(crate) fn int_param(c: &Config, name: &str, default: i64) -> Result<i64> {
+    c.params
+        .get(name)
+        .map(|v| {
+            v.as_integer()
+                .with_context(|| format!("{name} must be an integer"))
+        })
+        .unwrap_or(Ok(default))
+}
+pub(crate) fn bool_param(c: &Config, name: &str, default: bool) -> Result<bool> {
+    c.params
+        .get(name)
+        .map(|v| {
+            v.as_bool()
+                .with_context(|| format!("{name} must be a boolean"))
+        })
+        .unwrap_or(Ok(default))
+}
+pub(crate) fn time_param(c: &Config, name: &str, default: &str) -> Result<i64> {
+    let value = c
+        .params
+        .get(name)
+        .and_then(|v| v.as_str())
+        .unwrap_or(default);
+    clock(value).with_context(|| format!("invalid {name}"))
 }
 fn midnight(day: NaiveDate) -> i64 {
     day.and_hms_opt(0, 0, 0)
@@ -337,6 +538,7 @@ pub struct Order {
     pub ready: i64,
     pub active: bool,
     pub ioc: bool,
+    pub queue_position: f64,
     cancel_at: Option<i64>,
     ahead: Vec<(u64, i64)>,
 }
@@ -364,6 +566,15 @@ pub struct Fill {
 enum Execution<'a> {
     Maker(&'a TradePrint, bool),
     Taker(bool),
+}
+#[derive(Debug, Clone)]
+enum Notification {
+    Fill(Fill),
+    Done {
+        order_id: u64,
+        symbol: String,
+        reason: String,
+    },
 }
 #[derive(Debug, Clone)]
 pub struct TradePrint {
@@ -420,6 +631,15 @@ pub trait Strategy {
     fn on_fill(&mut self, _ctx: &mut Ctx<'_>, _fill: &Fill) -> Result<()> {
         Ok(())
     }
+    fn on_order_done(
+        &mut self,
+        _ctx: &mut Ctx<'_>,
+        _order_id: u64,
+        _symbol: &str,
+        _reason: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn on_timer(&mut self, _ctx: &mut Ctx<'_>) -> Result<()> {
         Ok(())
     }
@@ -435,7 +655,24 @@ impl Ctx<'_> {
         self.state.now
     }
     pub fn submit_limit(&mut self, symbol: &str, side: Side, price: i64, qty: i64) -> Result<u64> {
-        self.submit_limit_ioc(symbol, side, price, qty, false)
+        let queue_position = self.state.config.queue_position_of(symbol);
+        self.state
+            .submit(symbol, side, Some(price), qty, false, queue_position)
+    }
+    pub fn submit_limit_queue(
+        &mut self,
+        symbol: &str,
+        side: Side,
+        price: i64,
+        qty: i64,
+        queue_position: f64,
+    ) -> Result<u64> {
+        ensure!(
+            queue_position.is_finite() && (0.0..=1.0).contains(&queue_position),
+            "invalid queue_position"
+        );
+        self.state
+            .submit(symbol, side, Some(price), qty, false, queue_position)
     }
     pub fn submit_limit_ioc(
         &mut self,
@@ -445,18 +682,22 @@ impl Ctx<'_> {
         qty: i64,
         ioc: bool,
     ) -> Result<u64> {
-        self.state.submit(symbol, side, Some(price), qty, ioc)
+        let queue_position = self.state.config.queue_position_of(symbol);
+        self.state
+            .submit(symbol, side, Some(price), qty, ioc, queue_position)
     }
     pub fn submit_market(&mut self, symbol: &str, side: Side, qty: i64) -> Result<u64> {
-        self.state.submit(symbol, side, None, qty, true)
+        self.state.submit(symbol, side, None, qty, true, 1.0)
     }
     pub fn cancel(&mut self, id: u64) -> Result<()> {
         let now = self.now();
         if let Some(order) = self.state.orders.get_mut(&id)
             && order.cancel_at.is_none()
         {
+            let latency = self.state.config.cancel_latency_of(&order.symbol);
             order.cancel_at = Some(
-                now.checked_add(self.state.config.cancel_latency_ns)
+                now.checked_add(self.state.callback_delay)
+                    .and_then(|t| t.checked_add(latency))
                     .context("cancel timestamp overflow")?,
             );
         }
@@ -466,7 +707,11 @@ impl Ctx<'_> {
         self.state.assets.get(symbol).map_or(0, |a| a.position)
     }
     pub fn cash(&self) -> f64 {
-        self.state.assets.values().map(|a| a.cash - a.fees).sum()
+        self.state
+            .assets
+            .values()
+            .map(|a| a.cash - a.fees + a.funding)
+            .sum()
     }
     pub fn open_orders(&self) -> Vec<Order> {
         self.state
@@ -483,6 +728,7 @@ impl Ctx<'_> {
                 ready: o.ready,
                 active: o.active,
                 ioc: o.ioc,
+                queue_position: o.queue_position,
                 cancel_at: o.cancel_at,
                 ahead: Vec::new(),
             })
@@ -496,6 +742,47 @@ impl Ctx<'_> {
     }
     pub fn fx_rate(&self, symbol: &str) -> Option<f64> {
         self.state.rate(symbol)
+    }
+    pub fn today(&self) -> NaiveDate {
+        self.state.day
+    }
+    /// CNY quantity of a spot group settling on `date` (`NaiveDate::MIN` is
+    /// the delivered bucket).
+    pub fn value_balance(&self, group: &str, date: NaiveDate) -> i64 {
+        self.state
+            .spot
+            .get(group)
+            .and_then(|rt| rt.ledger.get(&date).copied())
+            .unwrap_or(0)
+    }
+    /// All nonzero value-date balances of a spot group, including the
+    /// delivered bucket at `NaiveDate::MIN`.
+    pub fn value_dates(&self, group: &str) -> Vec<(NaiveDate, i64)> {
+        self.state
+            .spot
+            .get(group)
+            .map(|rt| {
+                rt.ledger
+                    .iter()
+                    .filter(|(_, q)| **q != 0)
+                    .map(|(&d, &q)| (d, q))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// Next settlement day after today (= the TOM value date).
+    pub fn tom_value_date(&self, group: &str) -> Result<NaiveDate> {
+        let rt = self
+            .state
+            .spot
+            .get(group)
+            .with_context(|| format!("unknown spot group {group}"))?;
+        next_settlement(&rt.settlement, self.state.day).with_context(|| {
+            format!(
+                "spot {group}: settlement coverage ends at {}",
+                self.state.day
+            )
+        })
     }
     pub fn mark(&self, symbol: &str) -> Option<f64> {
         self.state.assets.get(symbol)?.mark
@@ -525,6 +812,7 @@ struct Asset {
     position: i64,
     cash: f64,
     fees: f64,
+    funding: f64,
     turnover: f64,
     n_orders: u64,
     accepted_orders: u64,
@@ -549,6 +837,12 @@ pub struct Summary {
     pub pnl_gross: f64,
     pub pnl_net: f64,
     pub fees: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub funding: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deliveries: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered_cny: Option<i64>,
     pub n_orders: u64,
     pub accepted_orders: u64,
     pub fill_rate: f64,
@@ -565,26 +859,73 @@ struct Market {
     book: Book,
     phase: Phase,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum SpotRole {
+    Tod,
+    Tom,
+    Swap,
+}
+/// Physical spot ledger: CNY quantity per value date; `NaiveDate::MIN` is
+/// the delivered bucket (past-due CNY marked at the TOD mid afterwards).
+#[derive(Clone)]
+struct SpotRt {
+    settlement: BTreeSet<NaiveDate>,
+    ledger: BTreeMap<NaiveDate, i64>,
+    n_deliveries: u64,
+    delivered_cny: i64,
+}
+fn next_settlement(set: &BTreeSet<NaiveDate>, day: NaiveDate) -> Option<NaiveDate> {
+    day.succ_opt()
+        .and_then(|next| set.range(next..).next().copied())
+}
+const DELIVERED: NaiveDate = NaiveDate::MIN;
 struct State {
     config: Arc<Config>,
     calendar: Option<Calendar>,
     map: InstrumentsMap,
     now: i64,
+    day: NaiveDate,
     next_id: u64,
     markets: BTreeMap<String, Market>,
     windows: BTreeMap<String, (i64, i64)>,
     assets: BTreeMap<String, Asset>,
     orders: BTreeMap<u64, Order>,
     output: output::Output,
-    notifications: Vec<Fill>,
+    notifications: Vec<Notification>,
     rules: BTreeSet<String>,
     seen: BTreeSet<(u32, u64)>,
     peak: f64,
     max_drawdown: f64,
+    callback_delay: i64,
+    fill_seq: u64,
+    pending_fills: BTreeMap<(i64, u64), Notification>,
+    wakeups: BTreeSet<i64>,
+    funding_events: FundingEvents,
+    spot: BTreeMap<String, SpotRt>,
+    symbol_spot: BTreeMap<String, (String, SpotRole)>,
 }
 impl State {
     fn new(config: Arc<Config>, path: &Path) -> Result<Self> {
         let fx = !config.symbol_currency.is_empty();
+        let with_funding = !config.funding.is_empty();
+        let with_spot = !config.spot_groups.is_empty();
+        let spot = Self::load_spot(&config)?;
+        let symbol_spot: BTreeMap<String, (String, SpotRole)> = config
+            .spot_groups
+            .iter()
+            .flat_map(|(name, g)| {
+                [
+                    (g.tod.clone(), (name.clone(), SpotRole::Tod)),
+                    (g.tom.clone(), (name.clone(), SpotRole::Tom)),
+                ]
+                .into_iter()
+                .chain(
+                    g.swap
+                        .iter()
+                        .map(|s| (s.clone(), (name.clone(), SpotRole::Swap))),
+                )
+            })
+            .collect();
         Ok(Self {
             calendar: config.calendar.as_ref().map(Calendar::load).transpose()?,
             map: config
@@ -604,13 +945,137 @@ impl State {
             markets: BTreeMap::new(),
             windows: BTreeMap::new(),
             orders: BTreeMap::new(),
-            output: output::Output::new(path, fx)?,
+            output: output::Output::new(path, fx, with_funding, with_spot)?,
             notifications: Vec::new(),
             rules: BTreeSet::new(),
             seen: BTreeSet::new(),
             peak: 0.0,
             max_drawdown: 0.0,
+            callback_delay: 0,
+            fill_seq: 0,
+            pending_fills: BTreeMap::new(),
+            wakeups: BTreeSet::new(),
+            funding_events: BTreeMap::new(),
+            day: NaiveDate::MIN,
+            spot,
+            symbol_spot,
         })
+    }
+    /// Re-derive tod/tom asset positions from the ledger:
+    /// TOD = CNY due today (settlement days only) + delivered bucket,
+    /// TOM = CNY due on the next settlement day.
+    fn spot_derive(&mut self, group: &str) -> Result<()> {
+        let g = &self.config.spot_groups[group];
+        let rt = &self.spot[group];
+        let delivered = rt.ledger.get(&DELIVERED).copied().unwrap_or(0);
+        let due = if rt.settlement.contains(&self.day) {
+            rt.ledger.get(&self.day).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let tom_vd = next_settlement(&rt.settlement, self.day);
+        let tom = match tom_vd {
+            Some(vd) => rt.ledger.get(&vd).copied().unwrap_or(0),
+            None => {
+                ensure!(
+                    rt.ledger.values().all(|&q| q == 0)
+                        || rt.ledger.iter().all(|(&d, &q)| q == 0 || d == DELIVERED),
+                    "spot {group}: settlement coverage ends at {}",
+                    self.day
+                );
+                0
+            }
+        };
+        let lot_tod = *self.config.lot_sizes.get(&g.tod).unwrap_or(&1);
+        let lot_tom = *self.config.lot_sizes.get(&g.tom).unwrap_or(&1);
+        self.assets.get_mut(&g.tod).unwrap().position = (delivered + due) / lot_tod;
+        self.assets.get_mut(&g.tom).unwrap().position = tom / lot_tom;
+        Ok(())
+    }
+    /// Start-of-day: the bucket due today was part of the TOM position
+    /// yesterday; transfer its marked value between the two asset cashes so
+    /// per-symbol PnL stays continuous. Then re-derive positions.
+    fn spot_start_day(&mut self, day: NaiveDate) -> Result<()> {
+        self.day = day;
+        for (name, rt) in self.spot.clone() {
+            let g = &self.config.spot_groups[&name];
+            let moved = if rt.settlement.contains(&day) {
+                rt.ledger.get(&day).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            if moved != 0 {
+                let mark = self.assets[&g.tom].mark.unwrap_or(0.0);
+                self.assets.get_mut(&g.tom).unwrap().cash += moved as f64 * mark;
+                self.assets.get_mut(&g.tod).unwrap().cash -= moved as f64 * mark;
+            }
+            self.spot_derive(&name)?;
+        }
+        Ok(())
+    }
+    /// End-of-day delivery: any CNY due today that was not flattened is
+    /// delivered into the past-due bucket (marked at TOD mid afterwards).
+    fn spot_end_day(&mut self, day: NaiveDate) -> Result<()> {
+        for (name, _) in self.spot.clone() {
+            let g = &self.config.spot_groups[&name];
+            let rt = self.spot.get_mut(&name).unwrap();
+            let due = rt.ledger.remove(&day).unwrap_or(0);
+            if due == 0 {
+                continue;
+            }
+            ensure!(
+                g.on_delivery != "error",
+                "spot {name}: {due} CNY delivered on {day} (on_delivery=error)"
+            );
+            let mark = self
+                .assets
+                .get(&g.tod)
+                .and_then(|a| a.mark)
+                .or_else(|| self.assets.get(&g.tom).and_then(|a| a.mark))
+                .unwrap_or(0.0);
+            if let Some(table) = &mut self.output.deliveries {
+                table.push(json!({
+                    "date": day.to_string(), "group": name,
+                    "cny": due, "mark": mark,
+                }))?;
+            }
+            let rt = self.spot.get_mut(&name).unwrap();
+            rt.n_deliveries += 1;
+            rt.delivered_cny += due;
+            *rt.ledger.entry(DELIVERED).or_insert(0) += due;
+            self.spot_derive(&name)?;
+        }
+        Ok(())
+    }
+    fn load_spot(config: &Config) -> Result<BTreeMap<String, SpotRt>> {
+        let mut out = BTreeMap::new();
+        for (name, g) in &config.spot_groups {
+            let text = std::fs::read_to_string(&g.settlement)
+                .with_context(|| format!("settlement file {name}"))?;
+            let value: serde_json::Value = serde_json::from_str(&text)?;
+            let settlement: BTreeSet<NaiveDate> = value
+                .get("days")
+                .and_then(|v| v.as_array())
+                .context("settlement file missing days")?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .context("invalid settlement day")?
+                        .parse()
+                        .context("invalid settlement day")
+                })
+                .collect::<Result<_>>()?;
+            out.insert(
+                name.clone(),
+                SpotRt {
+                    settlement,
+                    ledger: BTreeMap::new(),
+                    n_deliveries: 0,
+                    delivered_cny: 0,
+                },
+            );
+        }
+        Ok(out)
     }
     fn phase(&mut self, symbol: &str, ts: i64) -> Result<Phase> {
         if let Some(&(window_start, window_end)) = self.windows.get(symbol)
@@ -677,13 +1142,27 @@ impl State {
         })
     }
     fn log_order(&mut self, order: &Order, status: &str, reason: &str) -> Result<()> {
+        self.log_order_queue(order, status, reason, None)
+    }
+    fn log_order_queue(
+        &mut self,
+        order: &Order,
+        status: &str,
+        reason: &str,
+        queue: Option<(i64, i64)>,
+    ) -> Result<()> {
         let phase = self
             .markets
             .get(&order.symbol)
             .map(|m| m.phase.label())
             .unwrap_or_else(|| "unknown".into());
-        self.output.orders.push(json!({"id":order.id,"ts_ns":self.now,"symbol":order.symbol,"side":order.side.as_char().to_string(),
-            "price":order.price,"qty":order.qty,"remaining":order.remaining,"status":status,"reason":reason,"phase":phase}))
+        let mut row = json!({"id":order.id,"ts_ns":self.now,"symbol":order.symbol,"side":order.side.as_char().to_string(),
+            "price":order.price,"qty":order.qty,"remaining":order.remaining,"status":status,"reason":reason,"phase":phase});
+        if let Some((ahead, level)) = queue {
+            row["queue_ahead"] = json!(ahead);
+            row["level_qty"] = json!(level);
+        }
+        self.output.orders.push(row)
     }
     fn submit(
         &mut self,
@@ -692,6 +1171,7 @@ impl State {
         price: Option<i64>,
         qty: i64,
         ioc: bool,
+        queue_position: f64,
     ) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
@@ -705,10 +1185,12 @@ impl State {
             submitted: self.now,
             ready: self
                 .now
-                .checked_add(self.config.order_latency_ns)
+                .checked_add(self.callback_delay)
+                .and_then(|t| t.checked_add(self.config.order_latency_of(symbol)))
                 .context("order timestamp overflow")?,
             active: false,
             ioc,
+            queue_position,
             cancel_at: None,
             ahead: Vec::new(),
         };
@@ -774,13 +1256,23 @@ impl State {
         let notional_quote = price as f64 / PRICE_SCALE as f64 * qty as f64 * lot;
         let rate = self.rate(&order.symbol).context("fx rate unavailable")?;
         let notional = notional_quote * rate;
-        let fees = self
-            .config
-            .fees
-            .get(self.config.market_of(&order.symbol))
-            .cloned()
-            .unwrap_or_default();
-        let fee = notional
+        let fees = self.config.fees_of(&order.symbol);
+        let spot = self.symbol_spot.get(&order.symbol).cloned();
+        // swap fee base is the CNY notional at the TOD (fallback TOM) mid,
+        // not the tiny swap-point price
+        let fee_notional = if matches!(spot, Some((_, SpotRole::Swap))) {
+            let g = &self.config.spot_groups[&spot.as_ref().unwrap().0];
+            let mid = self
+                .assets
+                .get(&g.tod)
+                .and_then(|a| a.mark)
+                .or_else(|| self.assets.get(&g.tom).and_then(|a| a.mark))
+                .unwrap_or(price as f64 / PRICE_SCALE as f64);
+            qty as f64 * mid * lot * rate
+        } else {
+            notional
+        };
+        let fee = fee_notional
             * if maker {
                 fees.maker_bps
             } else {
@@ -788,11 +1280,13 @@ impl State {
             }
             / 10_000.0;
         ensure!(
-            notional.is_finite() && fee.is_finite(),
+            notional.is_finite() && fee.is_finite() && fee_notional.is_finite(),
             "fill numeric overflow"
         );
         let asset = self.assets.get_mut(&order.symbol).unwrap();
-        asset.position += order.side.sign() * qty;
+        if spot.is_none() {
+            asset.position += order.side.sign() * qty;
+        }
         asset.cash -= order.side.sign() as f64 * notional_quote;
         asset.fees += fee;
         asset.turnover += notional;
@@ -807,6 +1301,41 @@ impl State {
         }
         asset.mark.get_or_insert(price as f64 / PRICE_SCALE as f64);
         order.remaining -= qty;
+        if let Some((gname, role)) = spot {
+            let day = self.day;
+            let cny = order.side.sign() * qty * lot as i64;
+            let rt = self.spot.get_mut(&gname).unwrap();
+            let vd = next_settlement(&rt.settlement, day)
+                .with_context(|| format!("spot {gname}: settlement calendar ends before {day}"))?;
+            let ledger = &mut rt.ledger;
+            match role {
+                SpotRole::Tod => *ledger.entry(day).or_insert(0) += cny,
+                SpotRole::Tom => *ledger.entry(vd).or_insert(0) += cny,
+                SpotRole::Swap => {
+                    *ledger.entry(day).or_insert(0) -= cny;
+                    *ledger.entry(vd).or_insert(0) += cny;
+                    // the balance moved between two differently-marked
+                    // buckets mid-day: settle each leg at its own mark so
+                    // per-symbol PnL stays interpretable (group PnL is
+                    // unchanged: cash delta + mark delta cancel exactly)
+                    let g = &self.config.spot_groups[&gname];
+                    let tod_mid = self
+                        .assets
+                        .get(&g.tod)
+                        .and_then(|a| a.mark)
+                        .or_else(|| self.assets.get(&g.tom).and_then(|a| a.mark))
+                        .unwrap_or(0.0);
+                    let tom_mid = self
+                        .assets
+                        .get(&g.tom)
+                        .and_then(|a| a.mark)
+                        .unwrap_or(tod_mid);
+                    self.assets.get_mut(&g.tod).unwrap().cash += cny as f64 * tod_mid;
+                    self.assets.get_mut(&g.tom).unwrap().cash -= cny as f64 * tom_mid;
+                }
+            }
+            self.spot_derive(&gname)?;
+        }
         let fill = Fill {
             order_id: order.id,
             ts_ns: self.now,
@@ -830,7 +1359,10 @@ impl State {
         let mut value = serde_json::to_value(&fill)?;
         value["side"] = json!(order.side.as_char().to_string());
         self.output.fills.push(value)?;
-        self.notifications.push(fill);
+        self.notify(Notification::Fill(fill), self.now, &order.symbol)?;
+        if order.remaining == 0 && !liquidation {
+            self.emit_done(order.id, &order.symbol, "filled")?;
+        }
         self.log_order(
             order,
             if order.remaining == 0 {
@@ -841,6 +1373,29 @@ impl State {
             "",
         )?;
         Ok(())
+    }
+    fn notify(&mut self, note: Notification, at: i64, symbol: &str) -> Result<()> {
+        let latency = self.config.fill_latency_of(symbol);
+        if latency > 0 {
+            let due = at.checked_add(latency).context("fill latency overflow")?;
+            self.fill_seq += 1;
+            self.pending_fills.insert((due, self.fill_seq), note);
+            self.wakeups.insert(due);
+        } else {
+            self.notifications.push(note);
+        }
+        Ok(())
+    }
+    fn emit_done(&mut self, order_id: u64, symbol: &str, reason: &str) -> Result<()> {
+        self.notify(
+            Notification::Done {
+                order_id,
+                symbol: symbol.into(),
+                reason: reason.into(),
+            },
+            self.now,
+            symbol,
+        )
     }
     fn walk(
         &mut self,
@@ -911,23 +1466,45 @@ impl State {
             };
             if kind == 0 {
                 self.log_order(&o, "cancelled", "cancel effective")?;
+                self.emit_done(o.id, &o.symbol, "cancelled")?;
                 continue;
             }
             if !self.markets[&o.symbol].phase.is_tradable() {
                 self.log_order(&o, "rejected", "activation phase")?;
+                self.emit_done(o.id, &o.symbol, "activation phase")?;
                 continue;
             }
-            self.log_order(&o, "active", "")?;
+            // same-side queue is not touched by the taker walk, so the
+            // FIFO prefix can be snapshotted before it
+            let (queue, ahead) = if let Some(price) = o.price.filter(|_| !o.ioc) {
+                let level = self.markets[&o.symbol]
+                    .book
+                    .orders_at(o.side.as_char(), price);
+                let total: i64 = level.iter().map(|(_, q)| *q).sum();
+                let target = (o.queue_position * total as f64).ceil() as i64;
+                let mut cumulative = 0;
+                let mut prefix = Vec::new();
+                for entry in level {
+                    if cumulative >= target {
+                        break;
+                    }
+                    cumulative += entry.1;
+                    prefix.push(entry);
+                }
+                (Some((cumulative, total)), prefix)
+            } else {
+                (None, Vec::new())
+            };
+            self.log_order_queue(&o, "active", "", queue)?;
             o.active = true;
             self.walk(&mut o, &mut used, false)?;
             if o.remaining > 0 {
-                if let Some(price) = o.price.filter(|_| !o.ioc) {
-                    o.ahead = self.markets[&o.symbol]
-                        .book
-                        .orders_at(o.side.as_char(), price);
+                if o.price.is_some() && !o.ioc {
+                    o.ahead = ahead;
                     self.orders.insert(o.id, o);
                 } else {
                     self.log_order(&o, "cancelled", "unfilled IOC")?;
+                    self.emit_done(o.id, &o.symbol, "unfilled remainder")?;
                 }
             }
         }
@@ -943,6 +1520,7 @@ impl State {
         for id in ids {
             let o = self.orders.remove(&id).unwrap();
             self.log_order(&o, "cancelled", reason)?;
+            self.emit_done(o.id, &o.symbol, reason)?;
         }
         Ok(())
     }
@@ -966,6 +1544,7 @@ impl State {
             ready: self.now,
             active: true,
             ioc: true,
+            queue_position: 1.0,
             cancel_at: None,
             ahead: Vec::new(),
         };
@@ -1005,26 +1584,34 @@ impl State {
                     * a.mark.unwrap_or(0.0)
                     * *self.config.lot_sizes.get(symbol).unwrap_or(&1) as f64;
             let (cash, gross, rate) = if !fx {
-                (a.cash - a.fees, gross_quote, None)
+                (a.cash - a.fees + a.funding, gross_quote, None)
             } else {
                 match rates[symbol] {
-                    Some(rate) => (a.cash * rate - a.fees, gross_quote * rate, Some(rate)),
+                    Some(rate) => (
+                        a.cash * rate - a.fees + a.funding,
+                        gross_quote * rate,
+                        Some(rate),
+                    ),
                     None => {
                         ensure!(
                             a.position == 0 && a.cash == 0.0,
                             "fx rate unavailable with open exposure"
                         );
-                        (-a.fees, 0.0, None)
+                        (a.funding - a.fees, 0.0, None)
                     }
                 }
             };
-            equity += gross - a.fees;
-            a.peak = a.peak.max(gross - a.fees);
-            a.drawdown = a.drawdown.max(a.peak - (gross - a.fees));
+            let net = gross - a.fees + a.funding;
+            equity += net;
+            a.peak = a.peak.max(net);
+            a.drawdown = a.drawdown.max(a.peak - net);
             let mut row = json!({"ts_ns":ts,"symbol":symbol,"position":a.position,"cash":cash,
-                "mid":a.mark,"pnl_gross":gross,"pnl_net":gross-a.fees,"fees":a.fees});
+                "mid":a.mark,"pnl_gross":gross,"pnl_net":net,"fees":a.fees});
             if fx {
                 row["fx_rate"] = json!(rate);
+            }
+            if !self.config.funding.is_empty() {
+                row["funding"] = json!(a.funding);
             }
             self.output.positions.push(row)?;
         }
@@ -1035,6 +1622,7 @@ impl State {
     fn summary(&self, run_id: String, events: u64) -> Summary {
         let mut gross = 0.0;
         let mut fees = 0.0;
+        let mut funding = 0.0;
         let mut turnover = 0.0;
         let mut n = 0;
         let mut accepted = 0;
@@ -1058,13 +1646,14 @@ impl State {
             };
             gross += pnl;
             fees += a.fees;
+            funding += a.funding;
             turnover += a.turnover;
             n += a.n_orders;
             accepted += a.accepted_orders;
             filled += a.filled_orders;
             through += a.trade_through_fills;
             throughvol += a.trade_through_volume;
-            let mut row = json!({"pnl_gross":pnl,"pnl_net":pnl-a.fees,"fees":a.fees,"position":a.position,
+            let mut row = json!({"pnl_gross":pnl,"pnl_net":pnl-a.fees+a.funding,"fees":a.fees,"position":a.position,
                 "n_orders":a.n_orders,"accepted_orders":a.accepted_orders,"n_fills":a.n_fills,"turnover":a.turnover,
                 "fill_rate":a.filled_orders as f64/a.accepted_orders.max(1) as f64,
                 "liquidation_shortfall_qty":a.liquidation_shortfall_qty,
@@ -1074,13 +1663,21 @@ impl State {
                 row["currency"] = json!(self.config.currency_of(symbol));
                 row["fx_rate"] = json!(rate);
             }
+            if !self.config.funding.is_empty() {
+                row["funding"] = json!(a.funding);
+            }
             per_symbol.insert(symbol.clone(), row);
         }
         Summary {
             run_id,
             pnl_gross: gross,
-            pnl_net: gross - fees,
+            pnl_net: gross - fees + funding,
             fees,
+            funding: (!self.config.funding.is_empty()).then_some(funding),
+            deliveries: (!self.config.spot_groups.is_empty())
+                .then(|| self.spot.values().map(|rt| rt.n_deliveries).sum()),
+            delivered_cny: (!self.config.spot_groups.is_empty())
+                .then(|| self.spot.values().map(|rt| rt.delivered_cny).sum()),
             n_orders: n,
             accepted_orders: accepted,
             fill_rate: filled as f64 / accepted.max(1) as f64,
@@ -1097,8 +1694,95 @@ impl State {
 }
 
 fn notify(state: &mut State, strategy: &mut dyn Strategy) -> Result<()> {
-    for fill in std::mem::take(&mut state.notifications) {
-        strategy.on_fill(&mut Ctx { state }, &fill)?;
+    for note in std::mem::take(&mut state.notifications) {
+        match note {
+            Notification::Fill(fill) => strategy.on_fill(&mut Ctx { state }, &fill)?,
+            Notification::Done {
+                order_id,
+                symbol,
+                reason,
+            } => strategy.on_order_done(&mut Ctx { state }, order_id, &symbol, &reason)?,
+        }
+    }
+    Ok(())
+}
+fn deliver_due(state: &mut State, strategy: &mut dyn Strategy, to: i64) -> Result<()> {
+    while let Some((&key, _)) = state.pending_fills.first_key_value() {
+        if key.0 > to {
+            break;
+        }
+        let note = state.pending_fills.remove(&key).unwrap();
+        if !state.pending_fills.keys().any(|(due, _)| *due == key.0) {
+            state.wakeups.remove(&key.0);
+        }
+        match note {
+            Notification::Fill(fill) => strategy.on_fill(&mut Ctx { state }, &fill)?,
+            Notification::Done {
+                order_id,
+                symbol,
+                reason,
+            } => strategy.on_order_done(&mut Ctx { state }, order_id, &symbol, &reason)?,
+        }
+    }
+    Ok(())
+}
+type FundingDays = BTreeMap<NaiveDate, (bool, Option<f64>, Option<String>)>;
+type FundingEvents = BTreeMap<i64, Vec<(String, String, f64)>>;
+fn funding_events_for(
+    funding: &BTreeMap<String, FundingDays>,
+    day: NaiveDate,
+    window_start: i64,
+    window_end: i64,
+) -> Result<FundingEvents> {
+    let mut events: FundingEvents = BTreeMap::new();
+    for (symbol, by_day) in funding {
+        let Some(&(trading_day, swaprate, ref clearing)) = by_day.get(&day) else {
+            anyhow::bail!("funding {symbol}: day {day} missing from funding file");
+        };
+        if !trading_day {
+            continue;
+        }
+        let swaprate = swaprate.with_context(|| format!("funding {symbol} {day}: no swaprate"))?;
+        let clearing = clearing
+            .as_deref()
+            .with_context(|| format!("funding {symbol} {day}: no clearing"))?;
+        let ts = chrono::DateTime::parse_from_rfc3339(clearing)
+            .with_context(|| format!("funding {symbol} {day}: invalid clearing"))?
+            .timestamp_nanos_opt()
+            .context("funding clearing timestamp overflow")?;
+        ensure!(
+            (window_start..window_end).contains(&ts),
+            "funding {symbol} {day}: clearing outside replay window"
+        );
+        events
+            .entry(ts)
+            .or_default()
+            .push((day.to_string(), symbol.clone(), swaprate));
+    }
+    Ok(events)
+}
+fn accrue_funding(state: &mut State, ts: i64) -> Result<()> {
+    let Some(events) = state.funding_events.remove(&ts) else {
+        return Ok(());
+    };
+    for (day, symbol, swaprate) in events {
+        let lot = *state.config.lot_sizes.get(&symbol).unwrap_or(&1) as f64;
+        let asset = state.assets.get_mut(&symbol).unwrap();
+        let amount = -asset.position as f64 * swaprate * lot;
+        asset.funding += amount;
+        // optional carry fee on the marked notional (e.g. the TOD/TOM swap fee)
+        let mut fee = 0.0;
+        if let Some(bps) = state.config.funding_fee_bps.get(&symbol) {
+            let mark = asset.mark.unwrap_or(0.0);
+            fee = asset.position.abs() as f64 * mark * lot * bps / 1e4;
+            asset.fees += fee;
+        }
+        if let Some(table) = &mut state.output.funding {
+            table.push(
+                json!({"ts_ns":ts,"trading_day":day,"symbol":symbol,"position":asset.position,
+                    "swaprate":swaprate,"lot":lot,"amount":amount,"fee":fee}),
+            )?;
+        }
     }
     Ok(())
 }
@@ -1196,12 +1880,15 @@ fn complete_packet(state: &mut State, strategy: &mut dyn Strategy, events: &[Eve
                 let eligible = passive == Some(e.side)
                     || (passive.is_none() && t.rows.len() == 1 && t.rows[0].2);
                 if eligible && t.valid && state.markets[&symbol].phase.is_tradable() {
-                    let ids = state
+                    // orders closer to the queue front consume the print
+                    // first; equal depth keeps virtual-ID FIFO order
+                    let mut ids = state
                         .orders
                         .values()
                         .filter(|o| o.active && o.symbol == symbol && o.side.as_char() == e.side)
                         .map(|o| o.id)
                         .collect::<Vec<_>>();
+                    ids.sort_by_key(|id| (*before.get(id).unwrap_or(&0), *id));
                     let mut prefix = 0;
                     let mut allocated = 0;
                     for id in ids {
@@ -1244,15 +1931,25 @@ fn complete_packet(state: &mut State, strategy: &mut dyn Strategy, events: &[Eve
         }
     }
     notify(state, strategy)?;
+    deliver_due(state, strategy, ts)?;
     let mut trades = trades.into_iter().collect::<Vec<_>>();
     trades.sort_by_key(|(_, t)| t.row);
     for (key, trade) in trades {
         state.seen.insert(key);
-        strategy.on_trade(&mut Ctx { state }, &trade.print)?;
+        // strategies see the book at the exchange time T, but their orders
+        // reach the market only after the market-data delay of the
+        // triggering symbol
+        state.callback_delay = state.config.md_latency_of(&trade.print.symbol);
+        let result = strategy.on_trade(&mut Ctx { state }, &trade.print);
+        state.callback_delay = 0;
+        result?;
     }
     for symbol in touched {
         let view = state.view(&symbol).unwrap();
-        strategy.on_packet(&mut Ctx { state }, &symbol, &view)?;
+        state.callback_delay = state.config.md_latency_of(&symbol);
+        let result = strategy.on_packet(&mut Ctx { state }, &symbol, &view);
+        state.callback_delay = 0;
+        result?;
     }
     Ok(())
 }
@@ -1318,7 +2015,14 @@ impl Timers {
             let next = self
                 .next_bar
                 .min(self.next_timer)
-                .min(self.ends.first().copied().unwrap_or(i64::MAX));
+                .min(self.ends.first().copied().unwrap_or(i64::MAX))
+                .min(state.wakeups.first().copied().unwrap_or(i64::MAX))
+                .min(
+                    state
+                        .funding_events
+                        .first_key_value()
+                        .map_or(i64::MAX, |(t, _)| *t),
+                );
             if next > to {
                 break;
             }
@@ -1336,6 +2040,15 @@ impl Timers {
                     }
                 }
                 notify(state, strategy)?;
+            }
+            accrue_funding(state, next)?;
+            deliver_due(state, strategy, next)?;
+            while let Some(&wakeup) = state.wakeups.first() {
+                if wakeup <= next && !state.pending_fills.keys().any(|(due, _)| *due == wakeup) {
+                    state.wakeups.remove(&wakeup);
+                } else {
+                    break;
+                }
             }
             if next == self.next_bar {
                 state.snapshot(next)?;
@@ -1371,9 +2084,12 @@ fn digest(path: &Path) -> Result<String> {
     Ok(format!("{hash:016x}"))
 }
 pub fn run(config: Config) -> Result<PathBuf> {
-    run_with_registry(config, &Registry::builtin())
+    run_with_registry(config, &Registry::builtin(), false)
 }
-pub fn run_with_registry(mut config: Config, registry: &Registry) -> Result<PathBuf> {
+pub fn run_reuse(config: Config) -> Result<PathBuf> {
+    run_with_registry(config, &Registry::builtin(), true)
+}
+pub fn run_with_registry(mut config: Config, registry: &Registry, reuse: bool) -> Result<PathBuf> {
     fn absolute(path: &Path) -> Result<PathBuf> {
         let expanded = if let Some(suffix) = path
             .to_str()
@@ -1421,30 +2137,85 @@ pub fn run_with_registry(mut config: Config, registry: &Registry) -> Result<Path
     let mut day = start;
     loop {
         let mut files = BTreeMap::new();
+        let mut missing = Vec::new();
         for market in &market_list {
             let partition = config
                 .store
                 .join("raw_events")
                 .join(format!("market={market}"))
                 .join(format!("date={day}"));
-            let discovered = qr_store::raw::discover(&partition)?;
+            // no partition at all means a non-trading day for this market
+            let discovered = if partition.is_dir() {
+                qr_store::raw::discover(&partition)?
+            } else {
+                Vec::new()
+            };
+            if discovered.is_empty() {
+                missing.push(market.clone());
+                continue;
+            }
             ensure!(discovered.len() == 1, "expected one raw day");
             for path in &discovered[0].files {
                 versions.insert(path.to_string_lossy().into_owned(), digest(path)?);
             }
             files.insert(market.clone(), discovered.into_iter().next().unwrap().files);
         }
-        days.push((day, files));
+        if missing.is_empty() {
+            days.push((day, files));
+        } else if missing.len() < market_list.len() {
+            anyhow::bail!(
+                "day {day}: missing raw partitions for {}",
+                missing.join(", ")
+            );
+        }
         if day == end {
             break;
         }
         day = day.succ_opt().context("date overflow")?;
     }
+    ensure!(
+        !days.is_empty(),
+        "no trading days with raw partitions in {start}..{end}"
+    );
     for path in [&config.calendar, &config.section_map]
         .into_iter()
         .flatten()
     {
         versions.insert(path.to_string_lossy().into_owned(), digest(path)?);
+    }
+    let mut funding: BTreeMap<String, FundingDays> = BTreeMap::new();
+    for (symbol, path) in &config.funding {
+        versions.insert(format!("funding:{symbol}"), digest(path)?);
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("funding file {symbol}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let rows = value
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .context("funding file missing rows")?;
+        let mut by_day = BTreeMap::new();
+        for row in rows {
+            let date: NaiveDate = row
+                .get("date")
+                .and_then(|v| v.as_str())
+                .context("funding row missing date")?
+                .parse()
+                .context("invalid funding date")?;
+            let trading_day = row
+                .get("trading_day")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let swaprate = row.get("swaprate").and_then(|v| v.as_f64());
+            let clearing = row
+                .get("clearing")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            by_day.insert(date, (trading_day, swaprate, clearing));
+        }
+        funding.insert(symbol.clone(), by_day);
+    }
+    for (name, g) in &config.spot_groups {
+        versions.insert(format!("settlement:{name}"), digest(&g.settlement)?);
     }
     if config.strategy == "signal"
         || (config.strategy == "basket"
@@ -1479,6 +2250,9 @@ pub fn run_with_registry(mut config: Config, registry: &Registry) -> Result<Path
     }
     let id = format!("sim-v1-{hash:016x}");
     let root = config.out.join("runs");
+    if reuse && root.join(&id).join("summary.json").is_file() {
+        return Ok(root.join(&id));
+    }
     std::fs::create_dir_all(&root)?;
     let temp = tempfile::Builder::new()
         .prefix(".qr-sim-")
@@ -1561,6 +2335,7 @@ pub fn run_with_registry(mut config: Config, registry: &Registry) -> Result<Path
             window_start = window_start.min(start);
             window_end = window_end.max(end);
         }
+        state.funding_events = funding_events_for(&funding, day, window_start, window_end)?;
         let futures = market_list.iter().any(|m| m == "futures");
         state.markets.clear();
         state.seen.clear();
@@ -1582,6 +2357,7 @@ pub fn run_with_registry(mut config: Config, registry: &Registry) -> Result<Path
             let phase = state.phase(symbol, state.now)?;
             state.markets.get_mut(symbol).unwrap().phase = phase;
         }
+        state.spot_start_day(day)?;
         strategy.on_start_day(&mut Ctx { state: &mut state }, day)?;
         let mut timers = if futures {
             Timers::range(
@@ -1643,10 +2419,12 @@ pub fn run_with_registry(mut config: Config, registry: &Registry) -> Result<Path
             }
         }
         notify(&mut state, strategy.as_mut())?;
+        deliver_due(&mut state, strategy.as_mut(), i64::MAX)?;
         strategy.on_end_day(&mut Ctx { state: &mut state }, day)?;
         for symbol in &config.symbols {
             state.cancel_all(symbol, "end day")?;
         }
+        state.spot_end_day(day)?;
         let bar = qr_features::bar_ns(&config.bar)?;
         let end_ts = window_end;
         if day == end || end_ts.rem_euclid(bar) == 0 {
@@ -1679,6 +2457,10 @@ pub fn run_with_registry(mut config: Config, registry: &Registry) -> Result<Path
     let strategy_log = temp.path().join("strategy_log.parquet");
     if strategy_log.exists() {
         qr_store::publish_file(&strategy_log, &destination.join("strategy_log.parquet"))?;
+    }
+    let funding_log = temp.path().join("funding.parquet");
+    if funding_log.exists() {
+        qr_store::publish_file(&funding_log, &destination.join("funding.parquet"))?;
     }
     Ok(destination)
 }

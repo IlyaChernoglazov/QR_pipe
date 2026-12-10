@@ -21,7 +21,10 @@ window, lot size, duration or date values fail rather than being ignored.
 
 Paths are relative to the **process working directory**, not the TOML directory;
 `~/` expands via HOME/USERPROFILE. A normalized full config is saved as
-`run.toml`. Default order/cancel latency is 0, risk is 100 lots per symbol /
+`run.toml`. `qr sim --reuse` short-circuits the replay: when
+`<out>/runs/<fingerprint>/summary.json` already exists it prints the same
+stdout payload and exits (`qr_pipe.sim.run(..., reuse=True)` in Python).
+Default order/cancel latency is 0, risk is 100 lots per symbol /
 10 lots per order, lot multiplier 1, fees 0, bar 1s, timer 1s, depth view 5,
 and flatten mode `market`. Fees are maker/taker bps by market; negative maker
 fees can model rebates.
@@ -207,7 +210,12 @@ Modes (`params.mode`):
 ## Strategy API and latency
 
 `Strategy` provides `on_start_day`, `on_packet`, `on_trade`, `on_fill`,
-`on_timer` and `on_end_day`. `BookView` exposes timestamp, phase, BBO and
+`on_order_done`, `on_timer` and `on_end_day`. `on_order_done` (default no-op)
+fires once per terminal state of a strategy order — fully filled, cancel
+effective, unfilled IOC/market remainder, activation-phase reject, session-end
+and end-day cancel — through the same latency queue as fills for that order's
+symbol, ordered after its fills. Synchronous submit rejections return `Err`
+instead. `BookView` exposes timestamp, phase, BBO and
 configured depth; its OFI uses packet-to-packet L1 CK&S changes. `Ctx` exposes
 limit/IOC limit/market submission, cancel, position, net cash, open order
 snapshots, symbols, current book view and now. Prices are Int64 fixed-point
@@ -234,6 +242,169 @@ Risk reserves all outstanding same-side quantities, including pending orders:
 `position + buys <= max_position`, `position - sells >= -max_position`.
 Submission quantities must be positive and <= max_order_qty. Opposite pending
 orders do not net away risk reservations. Rejections are logged in orders.
+
+## Queue placement
+
+At activation a resting limit joins the back of the same-price FIFO by
+default. `queue_position` (f64 in [0, 1], default 1.0) and
+`[symbol_queue_position]` place it inside the visible queue instead:
+`Ctx::submit_limit_queue` overrides per order. With FIFO `L`, total `T` and
+target `ceil(f * T)`, the order sits behind the shortest whole-order prefix
+whose cumulative quantity reaches the target (f=0 front, f=1 back).
+Consumption, cancels and behind-adds are unchanged. `orders.parquet` carries
+nullable `queue_ahead`/`level_qty` Int64 columns on the `active` row.
+
+## Latency model
+
+| Knob | Effect | Does NOT model |
+|---|---|---|
+| `order_latency_ns`, `[symbol_order_latency_ns]` | Activation at first packet `>= submit + delay + latency`; keyed by the order's symbol | exchange-side matching delay |
+| `cancel_latency_ns`, `[symbol_cancel_latency_ns]` | Cancel effective similarly | — |
+| `md_latency_ns`, `[symbol_md_latency_ns]` | Orders/cancels from `on_packet`/`on_trade` for symbol X get an extra delay of X's md latency (`ctx.now()` stays the exchange clock) | timers see the book at T, not T−md; the book the strategy reads is not shifted |
+| `fill_latency_ns`, `[symbol_fill_latency_ns]` | `on_fill` delivered at the first clock point `>= fill.ts + latency` (wakeups integrated in the timer clock; also before `on_trade`/`on_packet` in a packet, and drained before `on_end_day`) | positions/cash stay exchange truth — `Ctx::position()` includes fills the strategy has not been told about; strategies needing the "known" position must track `on_fill` themselves (see `pair_twap`) |
+
+`on_timer`, `on_fill`, `on_start_day`/`on_end_day` carry zero callback delay.
+All-zero latencies keep byte-identical behavior. Equal-time ordering at a
+clock point: boundaries/flatten, funding, due fills, bar snapshot, timer.
+
+## Funding accrual
+
+`[funding]` maps a symbol to a funding JSON file (`rows[]` with `date`,
+`trading_day`, `swaprate`, `clearing`; built by
+`python/scripts/build_funding_cnyrubf.py`). Each file is digested into
+`data_versions.json` as `funding:<symbol>`; the map is omitted from `run.toml`
+when empty. A `trading_day` row must carry `swaprate` and a `clearing` ISO
+timestamp inside the replay window — anything else is an error. At the
+clearing timestamp `asset.funding += -position * swaprate * lot_size` (RUB):
+`pnl_gross` stays trading MTM, `pnl_net = gross - fees + funding`, cash and
+drawdown/equity include funding. With funding configured,
+`positions.parquet` gains `funding`, `summary.json` gains top-level and
+per-symbol `funding`, and `funding.parquet` (ts_ns, trading_day, symbol,
+position, swaprate, lot, amount, fee) is published.
+
+`[funding_fee_bps]` maps a funding symbol to a basis-points charge applied at
+each accrual: `fees += |position| * mark * lot * bps / 1e4` (mark = current
+mid). It models the broker fee on the carry instrument itself — e.g. the
+TOD/TOM swap fee for a CNYRUB_TOM position rolled at the start of each fx
+session (`python/scripts/build_carry_cnyrub_tom.py` writes
+`config/funding/CNYRUB_TOM_carry.json`, clearing = main-session start).
+
+Days where **no** market in the universe has a raw partition are skipped
+silently (non-trading days); a day covered by only some markets is an error
+naming the day and the missing markets. Positions, cash and funding state
+persist across skipped days.
+
+## Spot groups and value dates
+
+`[spot_groups.<name>]` models an FX spot group physically by value date:
+
+```toml
+[spot_groups.CNYRUB]
+tod = "CNY000000TOD"        # settles on the trade date
+tom = "CNYRUB_TOM"          # settles on the next settlement day
+swap = "CNYRUBTODTOM"       # optional TOD/TOM swap
+settlement = "config/settlement/CNY.json"
+on_delivery = "record"      # or "error"
+```
+
+The settlement file (`python/scripts/build_settlement_cny.py`) lists the
+currency's settlement days — dates where the TOD instrument actually traded
+(ISS `NUMTRADES > 0`). The engine keeps one ledger per group,
+`BTreeMap<value_date, cny_qty>`: a TOD fill books at today's date, a TOM fill
+at the next settlement day after today (so TOM traded across Golden Week all
+lands on the same value date), and a swap fill `q` moves `q` between the two
+dates — `CNY[today] -= q`, `CNY[VD_TOM] += q`, cash `-= q * price` — BUY swap
+sells CNY value-today and buys it at the TOM date (price = TOM - TOD rate).
+Swap symbols never hold an MTM position; their fee base is the CNY notional at
+the TOD (fallback TOM) mid, not the tiny swap-point price.
+
+The tod/tom per-symbol positions are *derived* from the ledger
+(`Ctx::position`, risk limits, MTM): position(TOD) = CNY due today (plus the
+delivered bucket), position(TOM) = CNY at the next settlement date. At the
+start of each day the bucket that became due transfers its value between the
+two asset cashes at the previous TOM mark, keeping per-symbol PnL continuous;
+group PnL is always `cash + sum_VD CNY[VD] * mark(VD)`. At day end any CNY
+still due is delivered: `deliveries.parquet` (date, group, cny, mark) rows are
+written and the balance moves to a delivered bucket still marked through TOD;
+`on_delivery = "error"` fails the run instead. `summary.json` reports
+`deliveries` count and total. Needing a value date beyond the settlement
+file's coverage is an error.
+
+`[symbol_fees.<symbol>]` overrides `[fees]` per symbol (`maker_bps` /
+`taker_bps`) — e.g. the swap's 0.06 bps taker fee.
+
+`Ctx` additions: `today()`, `value_balance(group, date)`,
+`value_dates(group)`, `tom_value_date(group)` (`NaiveDate::MIN` is the
+delivered bucket).
+
+## `weekday_carry`: spot-vs-perp carry by weekday
+
+Holds a CNY spot position (value-date ledger) against an offsetting perp,
+per `[params]`:
+
+```toml
+perp = "CNYRUBF"
+group = "CNYRUB"
+targets = { thu = 50000000, fri = -50000000 }   # CNY per weekday, other days 0
+exec_start = "10:05:00"
+exec_end = "17:30:00"
+force_end = "17:40:00"        # due-today flatten finishes by taker
+slice_ns = 5000000000
+style = "taker"               # or "passive_then_take"
+passive_timeout_ns = 10000000000
+roll = "tod"                  # or "swap"
+max_child_cny = 2000000       # per-child chunk in CNY (perp: / lot contracts)
+```
+
+Inside the window, three linear programs (`f = elapsed / window` clipped to
+[0,1]) run per slice: (a) **due-today** — the CNY balance due today goes to
+zero, via TOD (`roll = "tod"`) or via the swap in whole swap lots
+(`roll = "swap"`, sub-lot residual via TOD in the final phase); (b) **TOM** —
+the balance at the next settlement date moves from its start value to
+`targets[weekday]` by trading TOM; (c) **perp** — the perp position tracks
+`-total_spot_cny / perp_lot` (truncated toward zero) on actual fills, so net
+CNY exposure stays within one child chunk. At most one live child order per
+leg (TOD / TOM / swap / perp), tracked through `on_order_done`; rejections are
+recorded and retried next slice. With `style = "passive_then_take"` children
+rest at the own-side best for `passive_timeout_ns`, then cancel and take the
+remainder. Slices, ledger snapshots and end-of-day state go to
+`strategy_log.parquet`.
+
+## `pair_twap`: two-leg TWAP market making
+
+Quotes both legs of a pair (first `[[params.legs]]` entry is the futures) at
+`mid_other +/- TWAP(basis) +/- offset_ticks` (or `+/- edge` price units —
+`edge` and `offset_ticks` are mutually exclusive; the bid is
+`floor_to_tick(fair - edge)` and the ask `ceil_to_tick(fair + edge)` per leg
+tick), where the basis `B = mid_F -
+mid_S` is time-weighted over `[twap_start, now)` across both-valid
+piecewise-constant segments and reset daily. `size` is in base-currency
+units (a multiple of `lot*qty_step` per leg); `max_exposure` bounds the pair
+position `P = pos_F * lot_F` (`P + size` for buys / `P - size` for sells).
+`post_only` clamps quotes one tick inside the BBO; `requote_ticks` (default 1)
+bounds the price drift that triggers a re-quote and `min_requote_ns` throttles
+them; a leg `queue_position` sets placement. Known position is tracked from
+`on_fill` only (persisting across days) and every live order — quotes pending
+cancel included — sits in an `on_order_done`-driven map, so worst-case
+exposure gating counts all live long/short-increasing quote volume on top of
+P. A maker fill on leg i sends a `hedge = "market" | "ioc"` take on the other
+leg for `trunc(|residual| / (lot*step)) * step` — residual = known exposure +
+in-flight hedge/unwind remainder — chunked at `max_order_qty`; rejected chunk
+submissions are retried on the next tick and the `max_unhedged_ns` timer still
+covers slow residuals. After `trade_end` (when `unwind_at_end`) the unwind
+works every tick until flat: quotes are cancelled once and each leg sends
+chunked market orders for `-(known + in-flight unwind)` only while no unwind
+order on that leg is live, so late fills are closed too. Decisions, per-minute
+twap/basis/exposure, hedges and rejections go to `strategy_log.parquet`.
+
+`mode = "taker"` turns the strategy into a simple benchmark with no resting
+quotes: inside `[trade_start, trade_end)`, when both books are valid and TWAP
+has coverage, it sells `size` of F and buys `size` of S via market orders
+when `bid_F - ask_S >= TWAP + edge`, symmetrically buys when
+`ask_F - bid_S <= TWAP - edge`, subject to the same pair-position bounds.
+`cooldown_ns` (default 1s) throttles entries and no entry is sent while any
+strategy order is live; partial fills are covered by the same residual
+hedging path. Each entry is recorded with its exec basis, TWAP and edge.
 
 ## Passive execution
 
@@ -321,6 +492,10 @@ thresholds, latency and expiry.
 `basket`: see the dedicated section above — universal N-leg spread arbitrage
 with linear/log transforms, per-leg passive/market execution and
 foreign-currency-quoted legs.
+
+`pair_twap`: see the dedicated section above — two-leg passive quoting around
+a basis TWAP with opposite-leg take-hedging (e.g. a perpetual future against
+its spot underlying).
 
 ## Python
 

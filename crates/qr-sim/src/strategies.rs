@@ -25,6 +25,12 @@ impl Registry {
         registry.register("ofi_taker", |c| Ok(Box::new(Taker::new(c)?)));
         registry.register("signal", |c| Ok(Box::new(crate::signal::Signal::new(c)?)));
         registry.register("basket", |c| Ok(Box::new(crate::basket::Basket::new(c)?)));
+        registry.register("weekday_carry", |c| {
+            Ok(Box::new(crate::carry::WeekdayCarry::new(c)?))
+        });
+        registry.register("pair_twap", |c| {
+            Ok(Box::new(crate::pair::PairTwap::new(c)?))
+        });
         registry
     }
     pub fn create(&self, config: &Config) -> Result<Box<dyn Strategy>> {

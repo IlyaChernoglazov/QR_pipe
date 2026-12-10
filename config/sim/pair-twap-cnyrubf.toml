@@ -1,0 +1,46 @@
+# Run from the repository root: target\release\qr.exe sim --config config\sim\pair-twap-cnyrubf.toml
+# Needs C:\QR_pipe\store (qr sync --book output), C:\QR_pipe\moex_schedule.json
+# and config\funding\CNYRUBF.json (python\scripts\build_funding_cnyrubf.py).
+store = "C:/QR_pipe/store"
+out = "C:/QR_pipe/store"
+market = "futures"
+start = "2025-10-21"
+end = "2025-10-22"
+symbols = ["CNYRUBF", "CNYRUB_TOM"]
+strategy = "pair_twap"
+calendar = "C:/QR_pipe/moex_schedule.json"
+section_map = "config/instruments-map.toml"
+order_latency_ns = 1000000
+cancel_latency_ns = 1000000
+flatten = "none"
+bar = "1s"
+[symbol_markets]
+CNYRUB_TOM = "fx"
+[lot_sizes]
+CNYRUBF = 1000
+[symbol_qty_step]
+CNYRUB_TOM = 1000
+# engine limits stay above the strategy's own max_exposure so they never bind
+[symbol_max_position]
+CNYRUBF = 100
+CNYRUB_TOM = 100000
+[symbol_max_order_qty]
+CNYRUBF = 20
+CNYRUB_TOM = 20000
+[funding]
+CNYRUBF = "config/funding/CNYRUBF.json"
+[params]
+size = 1000
+max_exposure = 10000
+offset_ticks = 1
+twap_start = "10:00:00"
+trade_start = "10:05:00"
+trade_end = "18:45:00"
+unwind_at_end = true
+hedge = "market"
+[[params.legs]]
+symbol = "CNYRUBF"
+tick = 0.001
+[[params.legs]]
+symbol = "CNYRUB_TOM"
+tick = 0.0005

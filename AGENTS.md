@@ -61,7 +61,17 @@ $PY -m jupyter nbconvert --to notebook --execute \
 # 06_market_regimes_usdrubf.ipynb / 06_market_regimes_si.ipynb / 07
 ```
 
-Docs: `docs/MM_RESEARCH.md` (mm pipeline), `docs/RESEARCH.md`, `docs/SYNC.md`.
+Docs: `docs/MM_RESEARCH.md` (mm pipeline), `docs/RESEARCH.md`, `docs/SYNC.md`,
+`docs/SIM.md` (event-driven simulator).
+
+## Funding / settlement schedules (CNYRUBF perpetual, CNY spot)
+
+```sh
+$PY python/scripts/build_funding_cnyrubf.py           # fetch ISS + write config/funding/CNYRUBF.json
+$PY python/scripts/build_funding_cnyrubf.py --offline # rebuild from C:/QR_pipe/raw/iss cache
+$PY python/scripts/build_carry_cnyrub_tom.py          # TOM carry file config/funding/CNYRUB_TOM_carry.json
+$PY python/scripts/build_settlement_cny.py            # CNY settlement days config/settlement/CNY.json
+```
 
 ## Rules
 
@@ -71,6 +81,13 @@ Docs: `docs/MM_RESEARCH.md` (mm pipeline), `docs/RESEARCH.md`, `docs/SYNC.md`.
   `SMP.report()` lists dropped instrument-days and contract rolls;
   by default only dates available for ALL instruments are used
   (`QR_VOL_COMMON_DAYS=1`).
+- vol notebooks use a per-instrument trade horizon `N_MAP[inst]` from
+  `vol.n_trades_map` (`QR_VOL_N_SEC`/`QR_VOL_MAX_ZERO`;
+  `QR_VOL_N_TRADES` forces a uniform N); `vol.cb_feature_cols(n)`
+  gives the matching CB feature names. `QR_VOL_QUICK=1` shrinks the
+  compute budget (restarts/iterations/seeds) for a weak PC;
+  `QR_VOL_{EGARCH,HAWKES,HMM}_STARTS`, `QR_VOL_CATB_{ITERS,SEEDS}`
+  override each knob.
 - Never build features for 2025-01-03/06/08/22 on the local store (other data).
 
 ## Devin agent setup

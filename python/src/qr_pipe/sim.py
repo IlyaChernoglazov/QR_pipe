@@ -38,13 +38,19 @@ def _binary(value: str | Path | None) -> str:
     raise FileNotFoundError("qr binary not found; set QR_BIN or build cargo build --release")
 
 
-def run(config: dict | str | Path, *, qr_binary: str | Path | None = None) -> Path:
+def run(
+    config: dict | str | Path,
+    *,
+    qr_binary: str | Path | None = None,
+    reuse: bool = False,
+) -> Path:
     """Run qr sim, returning its deterministic run directory. Paths use process cwd."""
     binary = _binary(qr_binary)
 
     def execute(path: Path) -> Path:
         result = subprocess.run(
-            [binary, "sim", "--config", str(path)],
+            [binary, "sim", "--config", str(path)]
+            + (["--reuse"] if reuse else []),
             capture_output=True,
             text=True,
             check=False,
