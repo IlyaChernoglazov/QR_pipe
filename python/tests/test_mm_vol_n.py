@@ -129,3 +129,70 @@ def test_sample_recs_shapes():
     # keep=False row dropped, prev_day/prev_date both understood
     assert b == [{"inst": "I1", "market": None, "symbol": "S1",
                   "date": "d1", "prev": "p1"}]
+
+
+def test_asof_last():
+    ts = np.array([10, 20, 30]); v = np.array([1.0, 2.0, 3.0])
+    out = V.asof_last(ts, v, np.array([5, 10, 15, 35]))
+    assert np.isnan(out[0])
+    assert out[1:] == pytest.approx([1.0, 1.0, 3.0])
+
+
+def test_mkt_var_series_causal():
+    tr = _tr(400, rate_per_s=2.0)
+    ts, h = V.mkt_var_series(tr)
+    assert len(ts) == tr.height == len(h)
+    assert np.isfinite(h).all()
+    # spike in r at trade 200 must raise h only AFTER it (h[200] shifts
+    # only via the whole-day burn-in variance -> rel ~1e-6)
+    r = tr["r"].to_numpy().copy(); r[200] = 5.0
+    ts2, h2 = V.mkt_var_series(tr.with_columns(pl.Series("r", r)))
+    assert h2[200] == pytest.approx(h[200], rel=1e-4)
+    assert h2[201] > h[201] * 5   # (1-lam)*r^2 = 0.06*25 dominates
+
+
+def test_open_profile_boost_and_tail():
+    rows = pl.DataFrame({"rv": np.r_[np.full(20, 4.0),
+                                     np.full(300, 1.0)]})
+    prof = V.open_profile([rows, rows.clone()], k=50)
+    assert prof[:20] == pytest.approx(np.full(20, 4.0))
+    assert prof[20] == pytest.approx(1.0)
+    assert prof[-1] == 1.0
+    # cap applies to crazy days
+    hot = pl.DataFrame({"rv": np.r_[np.full(5, 1e4), np.full(300, 1.0)]})
+    assert V.open_profile([hot], k=10)[0] == pytest.approx(5.0)
+
+
+def test_min_since_open_feature():
+    tr = _tr(300, rate_per_s=1.0)          # 1 trade/s -> row t seconds
+    fr = V.feature_rows(tr, n=10)
+    assert "min_since_open" in fr.columns
+    mso = fr["min_since_open"].to_numpy()
+    assert mso[0] == 0.0                        # first trade of the day
+    assert mso[1] == pytest.approx(1 / 60.0)    # 1 trade/s -> +1s
+    assert np.all(np.diff(mso) > 0)
+    # second segment restarts the clock
+    tr2 = tr.with_columns(pl.Series("seg", np.r_[np.zeros(150, np.int64),
+                                                 np.ones(150, np.int64)]))
+    fr2 = V.feature_rows(tr2, n=10)
+    s2 = fr2.filter(pl.col("seg") == 1)["min_since_open"].to_numpy()
+    assert s2.min() < 1.0
+
+
+def test_fit_models_open_prof():
+    r = np.random.default_rng(3).normal(0, 0.5, 400)
+    rows = pl.DataFrame({
+        "t": np.arange(300) * 10**9, "i": np.arange(300),
+        "rv": np.full(300, 1.0)})
+    d_tr = {"rows": rows, "r": r, "i": rows["i"].to_numpy()}
+    d_te = {"rows": rows.clone(), "r": r.copy(),
+            "i": rows["i"].to_numpy()}
+    prof = np.full(50, 2.0)
+    p0, _ = V.fit_models([d_tr], [d_te], n=20, n_starts=1,
+                         warm=False, clip_q=None)
+    p1, _ = V.fit_models([d_tr], [d_te], n=20, n_starts=1,
+                         warm=False, clip_q=None, open_prof=prof)
+    h0 = p0.loc[p0.model == "EWMA", "h"].to_numpy()
+    h1 = p1.loc[p1.model == "EWMA", "h"].to_numpy()
+    assert h1[:50] == pytest.approx(h0[:50] * 2.0)
+    assert h1[60] == pytest.approx(h0[60])

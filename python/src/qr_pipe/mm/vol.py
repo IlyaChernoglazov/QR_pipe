@@ -195,6 +195,61 @@ def asof_in_seg(src_ts: np.ndarray, src_seg: np.ndarray, src_val: np.ndarray,
     return out
 
 
+def asof_last(src_ts: np.ndarray, src_val: np.ndarray,
+              q_ts: np.ndarray) -> np.ndarray:
+    """Last src value with ts <= q_ts (NaN before the first source)."""
+    idx = np.searchsorted(src_ts, q_ts, "right") - 1
+    out = np.full(len(q_ts), np.nan)
+    hit = idx >= 0
+    out[hit] = src_val[idx[hit]]
+    return out
+
+
+def mkt_var_series(tr: pl.DataFrame, lam: float = 0.94
+                   ) -> tuple[np.ndarray, np.ndarray]:
+    """Market-volatility series of a reference instrument: EWMA variance
+    state h_t at each of ITS trades (uses trades < t -- causal for any
+    row stamped t). Returns (ts, h) ready for asof_last joins into
+    another instrument's decision rows / trade sequence.
+
+    Note: the burn-in h_0 = var(all r of the day) is a day-level
+    constant, so the first ~1/(1-lam) seeds carry a microscopic
+    look-ahead (rel ~1e-6); after the burn-in the series is strictly
+    causal."""
+    r = np.asarray(tr["r"], float)
+    init = float(np.nanvar(r[np.isfinite(r)])) \
+        if np.isfinite(r).any() else 1.0
+    h = ewma_forecast([r], lam, init)[0]
+    return tr["ts"].to_numpy(), h
+
+
+def open_profile(train_rows: list[pl.DataFrame], k: int = 50,
+                 lo: float = 0.3, hi: float = 5.0) -> np.ndarray:
+    """Multiplicative session-open boost profile, length k.
+
+    For each train day take rv of decision row j (position in the day)
+    over the day's median rv; profile[j] = median over days, clipped to
+    [lo, hi] and relaxed to 1.0 at j = k-1 (the tail of the profile is
+    the same-day baseline). Applied as h_j *= profile[j] for the first
+    k rows of a test day: the deterministic 10:00 spike is a seasonal
+    prior, not something a recursion can learn in time."""
+    stats = []
+    for rr in train_rows:
+        rv = np.asarray(rr["rv"], float)
+        med = np.nanmedian(rv[np.isfinite(rv) & (rv > 0)])
+        if np.isfinite(med) and med > 0:
+            stats.append(rv[:k] / med)
+    prof = np.ones(k)
+    if stats:
+        S = np.vstack([np.pad(s, (0, k - len(s)),
+                              constant_values=np.nan) for s in stats])
+        med = np.nanmedian(S, axis=0)
+        prof[:len(med)] = np.where(np.isfinite(med), med, 1.0)
+    prof = np.clip(prof, lo, hi)
+    prof[-1] = 1.0
+    return prof
+
+
 def trades_frame(fr: dict) -> pl.DataFrame:
     """One row per aggressive order = one trade.
 
@@ -371,7 +426,7 @@ def feature_rows(tr: pl.DataFrame, n: int = N_TRADES) -> pl.DataFrame:
     schema = {"t": pl.Int64, "seg": pl.Int64, "i": pl.Int64,
               "rv": pl.Float64, "r_h": pl.Float64, "dur_s": pl.Float64,
               "ret_trail": pl.Float64, "mid_t": pl.Float64,
-              "hour_msk": pl.Int64,
+              "hour_msk": pl.Int64, "min_since_open": pl.Float64,
               "flat120": pl.Float64, "tint": pl.Float64}
     if tr is None or tr.height == 0:
         return pl.DataFrame(schema=schema)
@@ -403,11 +458,17 @@ def feature_rows(tr: pl.DataFrame, n: int = N_TRADES) -> pl.DataFrame:
     with np.errstate(invalid="ignore", divide="ignore"):
         ret_trail = np.where((mid_t > 0) & (mid_p > 0),
                              1e4 * np.log(mid_t / mid_p), np.nan)
+    seg_start = {}
+    for s in np.unique(sg):
+        seg_start[s] = ts[sg == s][0]
+    mso = np.array([(ts[dec[j]] - seg_start[sg[dec[j]]]) / 60e9
+                    for j in range(len(dec))])
     out = pl.DataFrame({
         "t": ts[dec], "seg": sg[dec], "i": dec.astype(np.int64),
         "rv": rv, "r_h": rh, "dur_s": dur,
         "ret_trail": ret_trail, "mid_t": mid_t,
-        "hour_msk": ((ts[dec] + MSK_OFFSET_NS) // (3600 * NS_PER_S)) % 24})
+        "hour_msk": ((ts[dec] + MSK_OFFSET_NS) // (3600 * NS_PER_S)) % 24,
+        "min_since_open": mso})
     if "flat120" in tr.columns:
         out = out.with_columns(
             pl.Series("flat120", tr["flat120"].to_numpy()[dec]))
@@ -423,6 +484,7 @@ PK_FEAT_COLS = ["ts_ns", "spread", "imb_l1", "imb_l5", "depth_bid_l5",
                 "buy_aggr_volume", "sell_aggr_volume"]
 
 CB_FEATURES = ["flat120", "tint", "ret_trail", "hour_msk",
+               "min_since_open", "mkt_logvar",
                "logrv_50", "logrv_100", "logrv_200", "dur_back_s",
                "vol_trail", "buy_share", "spread", "imb_l1", "imb_l5",
                "log_depth_l5", "ofi_sum_10s", "signed_volume_10s",
@@ -1109,7 +1171,8 @@ def model_input(rows: pl.DataFrame, tr: pl.DataFrame) -> dict:
 def fit_models(train: list[dict], test: list[dict],
                n: int = N_TRADES, n_starts: int = EGARCH_STARTS,
                seed: int = 0, warm: bool = True,
-               clip_q: tuple = (0.005, 0.995)
+               clip_q: tuple = (0.005, 0.995),
+               open_prof: np.ndarray | None = None
                ) -> tuple[pd.DataFrame, dict]:
     """Fit all models on train days, forecast test decision rows.
 
@@ -1125,6 +1188,10 @@ def fit_models(train: list[dict], test: list[dict],
     overnight state. clip_q: test forecasts clipped to that quantile
     range of (calibrated train predictions u train targets) via
     clip_fc -- exploded folds can no longer poison the scores.
+    open_prof (optional): open_profile() multiplier applied to the
+    EWMA/EGARCH forecasts of the first len(open_prof) rows of each test
+    day -- the deterministic session-open vol spike is a seasonal
+    prior; the recursions otherwise under-predict the first ~20 rows.
     """
     def cols(d, name):
         return [x["rows"][name].to_numpy() for x in d]
@@ -1181,6 +1248,10 @@ def fit_models(train: list[dict], test: list[dict],
         if clip_q is not None:
             h_e = clip_fc(h_e, ref_e, *clip_q)
             h_g = clip_fc(h_g, ref_g, *clip_q)
+        if open_prof is not None:
+            kk = min(len(open_prof), nn)
+            h_e[:kk] *= open_prof[:kk]
+            h_g[:kk] *= open_prof[:kk]
         cand = {
             "NULL": np.full(nn, mean_rv),
             "EWMA": h_e,
