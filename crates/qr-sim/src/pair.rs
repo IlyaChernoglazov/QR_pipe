@@ -62,6 +62,13 @@ pub struct PairTwap {
     hedge_slip: i64,
     max_unhedged: i64,
     hysteresis: f64,
+    // fair-value prior blended with the intraday TWAP: rows hold the
+    // chosen funding field (d_implied | swaprate) by date
+    prior_rows: BTreeMap<NaiveDate, f64>,
+    prior_lag: i64,
+    prior_until: i64,
+    prior_val: Option<f64>,
+    prior_until_ts: i64,
     force_hedge: bool,
     exposed_since: Option<i64>,
     stat_submits: [i64; 2],
@@ -118,6 +125,9 @@ impl PairTwap {
                 "hedge",
                 "hedge_slippage_ticks",
                 "max_unhedged_ns",
+                "prior",
+                "prior_lag_days",
+                "prior_until",
             ],
         )?;
         let legs_value = c.params.get("legs").context("legs parameter required")?;
@@ -164,11 +174,15 @@ impl PairTwap {
         }
         ensure!(legs[0].symbol != legs[1].symbol, "duplicate leg symbol");
         let size = int_param(c, "size", 0)?;
-        let max_exposure = int_param(c, "max_exposure", 0)?;
-        ensure!(
-            size > 0 && max_exposure > 0 && size <= max_exposure,
-            "invalid size/exposure"
-        );
+        // absent or non-positive max_exposure means "no position limit"
+        let max_exposure = match c.params.get("max_exposure") {
+            None => i64::MAX / 4,
+            Some(v) => {
+                let x = v.as_integer().context("max_exposure must be an integer")?;
+                if x <= 0 { i64::MAX / 4 } else { x }
+            }
+        };
+        ensure!(size > 0 && size <= max_exposure, "invalid size/exposure");
         for leg in &legs {
             let lot = c.lot_sizes.get(&leg.symbol).copied().unwrap_or(1);
             let step = c.qty_step_of(&leg.symbol);
@@ -239,9 +253,52 @@ impl PairTwap {
             hysteresis.is_finite() && hysteresis >= 0.0,
             "invalid hysteresis"
         );
+        // prior: a funding-file field of leg 0's symbol, looked up
+        // `prior_lag_days` back (with backward fallback), blended into TWAP
+        let prior_field = match c
+            .params
+            .get("prior")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none")
+        {
+            "none" => None,
+            "d_implied" => Some("d_implied"),
+            "swaprate" => Some("swaprate"),
+            _ => anyhow::bail!("invalid prior"),
+        };
+        let prior_lag = int_param(c, "prior_lag_days", 7)?;
+        ensure!(prior_lag >= 0, "invalid prior_lag_days");
+        let mut prior_rows = BTreeMap::new();
+        if let Some(field) = prior_field {
+            let path = c
+                .funding
+                .get(&legs[0].symbol)
+                .with_context(|| format!("prior requires a funding file for {}", legs[0].symbol))?;
+            let text =
+                std::fs::read_to_string(path).with_context(|| format!("funding file {path:?}"))?;
+            let value: serde_json::Value = serde_json::from_str(&text)?;
+            for row in value
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .context("funding file missing rows")?
+            {
+                let (Some(d), Some(v)) = (
+                    row.get("date").and_then(|v| v.as_str()),
+                    row.get(field).and_then(|v| v.as_f64()),
+                ) else {
+                    continue;
+                };
+                prior_rows.insert(d.parse::<NaiveDate>()?, v);
+            }
+        }
         let twap_start = time_param(c, "twap_start", "10:00:00")?;
         let trade_start = time_param(c, "trade_start", "10:05:00")?;
         let trade_end = time_param(c, "trade_end", "18:45:00")?;
+        let prior_until = if c.params.contains_key("prior_until") {
+            time_param(c, "prior_until", "")?
+        } else {
+            trade_end
+        };
         ensure!(
             twap_start <= trade_start && trade_start < trade_end,
             "invalid pair_twap times"
@@ -266,6 +323,11 @@ impl PairTwap {
             hedge_slip,
             max_unhedged,
             hysteresis,
+            prior_rows,
+            prior_lag,
+            prior_until,
+            prior_val: None,
+            prior_until_ts: 0,
             force_hedge: false,
             exposed_since: None,
             stat_submits: [0; 2],
@@ -296,6 +358,26 @@ impl PairTwap {
     }
     fn twap(&self) -> Option<f64> {
         (self.twap_cov > 0).then(|| self.twap_sum / self.twap_cov as f64)
+    }
+    // 0 at twap_start (prior dominates) -> 1 at prior_until (TWAP)
+    fn prior_w(&self, now: i64) -> f64 {
+        if self.prior_val.is_none() {
+            return 1.0;
+        }
+        let span = (self.prior_until_ts - self.twap_start_ts).max(1);
+        ((now - self.twap_start_ts) as f64 / span as f64).clamp(0.0, 1.0)
+    }
+    // fair basis used for quotes/taker band: blend of prior and TWAP;
+    // prior alone before TWAP has coverage
+    fn fair(&self, now: i64) -> Option<f64> {
+        match (self.prior_val, self.twap()) {
+            (Some(p), Some(t)) => {
+                let w = self.prior_w(now);
+                Some((1.0 - w) * p + w * t)
+            }
+            (Some(p), None) => Some(p),
+            (None, t) => t,
+        }
     }
     fn pair_position(&self, ctx: &Ctx<'_>) -> i64 {
         self.rt[0].known * ctx.lot(&self.legs[0].symbol)
@@ -525,9 +607,9 @@ impl PairTwap {
     fn quote(&mut self, ctx: &mut Ctx<'_>) -> Result<()> {
         let now = ctx.now();
         let in_window = now >= self.trade_start_ts && now < self.trade_end_ts;
-        let ready = in_window && self.both_valid(ctx) && self.twap_cov > 0;
-        let targets = if ready {
-            self.targets(ctx, self.twap().unwrap())
+        let fair = in_window && self.both_valid(ctx);
+        let targets = if fair && let Some(f) = self.fair(now) {
+            self.targets(ctx, f)
         } else {
             [None, None]
         };
@@ -598,7 +680,7 @@ impl PairTwap {
                         },
                         &symbol,
                         (side.sign() * chunk) as f64,
-                        "",
+                        &format!("id={id}"),
                     );
                 }
                 Err(e) => {
@@ -646,7 +728,12 @@ impl PairTwap {
                             closing: false,
                         },
                     );
-                    let _ = ctx.record("hedge", &symbol, (side.sign() * chunk) as f64, "passive");
+                    let _ = ctx.record(
+                        "hedge",
+                        &symbol,
+                        (side.sign() * chunk) as f64,
+                        &format!("passive id={id}"),
+                    );
                 }
                 Err(e) => {
                     let _ = ctx.record("reject", &symbol, 0.0, &e.to_string());
@@ -859,13 +946,15 @@ impl PairTwap {
         if now < self.trade_start_ts || now >= self.trade_end_ts {
             return Ok(());
         }
-        if self.twap_cov == 0 || !self.both_valid(ctx) {
+        if !self.both_valid(ctx) {
             return Ok(());
         }
+        let Some(twap) = self.fair(now) else {
+            return Ok(());
+        };
         if !self.live.is_empty() || now.saturating_sub(self.last_entry) < self.cooldown {
             return Ok(());
         }
-        let twap = self.twap().unwrap();
         let edge = self.edge.unwrap_or(self.offset as f64 * self.legs[0].tick);
         let book = |leg: usize| ctx.book(&self.legs[leg].symbol);
         let (Some(bf), Some(af), Some(bs), Some(as_)) = (
@@ -936,6 +1025,10 @@ impl PairTwap {
                 if let Some(twap) = self.twap() {
                     let _ = ctx.record("minute", "twap", twap, "");
                 }
+                if let Some(fair) = self.fair(now) {
+                    let _ = ctx.record("minute", "fair", fair, "");
+                    let _ = ctx.record("minute", "prior_w", self.prior_w(now), "");
+                }
                 if let Some((_, b)) = self.prev_basis {
                     let _ = ctx.record("minute", "basis", b, "");
                 }
@@ -946,11 +1039,33 @@ impl PairTwap {
     }
 }
 impl Strategy for PairTwap {
-    fn on_start_day(&mut self, _ctx: &mut Ctx<'_>, day: NaiveDate) -> Result<()> {
+    fn on_start_day(&mut self, ctx: &mut Ctx<'_>, day: NaiveDate) -> Result<()> {
         let base = midnight(day);
         self.twap_start_ts = base + self.twap_start;
         self.trade_start_ts = base + self.trade_start;
         self.trade_end_ts = base + self.trade_end;
+        self.prior_until_ts = base + self.prior_until;
+        // prior: exactly the row `prior_lag` back; a holiday/missing
+        // reference means no prior for the day (pure TWAP) -- never a
+        // row dated today or later
+        self.prior_val = None;
+        if !self.prior_rows.is_empty() {
+            let target = day - chrono::Duration::days(self.prior_lag);
+            match self.prior_rows.get(&target) {
+                Some(v) => {
+                    self.prior_val = Some(*v);
+                    let _ = ctx.record("prior", &self.legs[0].symbol, *v, &target.to_string());
+                }
+                None => {
+                    let _ = ctx.record(
+                        "prior",
+                        &self.legs[0].symbol,
+                        0.0,
+                        &format!("none: {target} holiday/missing"),
+                    );
+                }
+            }
+        }
         self.twap_sum = 0.0;
         self.twap_cov = 0;
         self.prev_basis = None;
@@ -1705,6 +1820,18 @@ hedge = \"market\"",
             ],
         );
     }
+    // sell aggressor hits the S bid at 99
+    fn hit_s_bid(s: &mut State, p: &mut PairTwap, ts: i64, bid_id: u64, sell_id: u64, qty: i64) {
+        packet(
+            s,
+            p,
+            &[
+                ev(ts, 1, sell_id, 'S', 1, 99, qty),
+                trd(ts, 1, bid_id, 'B', 99, qty, 300 + bid_id),
+                trd(ts, 1, sell_id, 'S', 99, qty, 300 + bid_id),
+            ],
+        );
+    }
     fn f_orders(s: &State, side: Side) -> Vec<(u64, i64, bool)> {
         let mut v: Vec<(u64, i64, bool)> = s
             .orders
@@ -1984,6 +2111,140 @@ requote_hysteresis_ticks = 0.5",
             .max_by_key(|(id, _)| *id)
             .map(|(_, o)| o.leg);
         assert_eq!(leg, Some(1), "breaching leg-0 hedge must reroute to leg 1");
+    }
+
+    fn prior_params() -> String {
+        PARAMS.replace(
+            "hedge = \"market\"",
+            "hedge = \"market\"\nprior = \"d_implied\"",
+        )
+    }
+    // funding file with one row at the lag-7 reference of day()
+    // (1970-01-02 -> 1969-12-26), plus a stray later row that must
+    // never be picked
+    fn write_funding(root: &Path, rows: &str) -> PathBuf {
+        let path = root.join("funding.json");
+        std::fs::write(&path, format!("{{\"rows\":[{rows}]}}")).unwrap();
+        path
+    }
+    fn prior_config(root: &Path, rows: &str) -> Config {
+        let mut c = config(&prior_params());
+        c.funding.insert("F".into(), write_funding(root, rows));
+        c
+    }
+    #[test]
+    fn prior_lookup_exact_lag_and_holiday_falls_back_to_twap() {
+        let root = tempfile::tempdir().unwrap();
+        // exact ref row + a FUTURE row (1970-01-05): the future row
+        // must never be used
+        let rows = "{\"date\":\"1969-12-26\",\"d_implied\":0.5},\
+                    {\"date\":\"1970-01-05\",\"d_implied\":9.9}";
+        let c = prior_config(root.path(), rows);
+        let mut p = PairTwap::new(&c).unwrap();
+        let mut s = state(root.path(), c);
+        let base = begin(&mut s, &mut p);
+        assert_eq!(p.prior_val, Some(0.5));
+        // before TWAP coverage the fair is the prior alone
+        assert_eq!(p.fair(base + 12 * SECOND), Some(0.5));
+        quoted(&mut s, &mut p, base);
+        // twap=1.0 (basis held at 1); w=0 at twap_start, 1 at prior_until
+        // (default trade_end = base+60s), 0.5 at the midpoint
+        assert_eq!(p.fair(base + 10 * SECOND), Some(0.5));
+        assert_eq!(p.fair(base + 60 * SECOND), Some(1.0));
+        assert_eq!(p.fair(base + 35 * SECOND), Some(0.75));
+        assert_eq!(p.prior_w(base + 90 * SECOND), 1.0);
+        // a day whose reference row is a holiday/missing -> no prior
+        let root2 = tempfile::tempdir().unwrap();
+        let c2 = prior_config(root2.path(), "{\"date\":\"1969-12-19\",\"d_implied\":0.5}");
+        let mut p2 = PairTwap::new(&c2).unwrap();
+        let mut s2 = state(root2.path(), c2);
+        let base2 = begin(&mut s2, &mut p2);
+        assert_eq!(p2.prior_val, None);
+        quoted(&mut s2, &mut p2, base2);
+        assert_eq!(p2.fair(base2 + 30 * SECOND), Some(1.0));
+        assert_eq!(p2.prior_w(base2 + 30 * SECOND), 1.0);
+    }
+    #[test]
+    fn unlimited_exposure_when_max_exposure_absent_or_zero() {
+        for params in [
+            PARAMS.replace("max_exposure = 100\n", ""),
+            PARAMS.replace("max_exposure = 100", "max_exposure = 0"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&params);
+            let mut p = PairTwap::new(&c).unwrap();
+            let mut s = state(root.path(), c);
+            let base = begin(&mut s, &mut p);
+            quoted(&mut s, &mut p, base);
+            // far past the old limit: long-side quotes still allowed
+            p.rt[0].known = 50; // P = 500
+            books(
+                &mut s,
+                &mut p,
+                base + 31 * SECOND,
+                50,
+                (100, 102),
+                (99, 101),
+            );
+            books(
+                &mut s,
+                &mut p,
+                base + 32 * SECOND,
+                60,
+                (100, 102),
+                (99, 101),
+            );
+            assert!(
+                f_orders(&s, Side::Buy).iter().any(|o| o.2),
+                "long quote must exist with unlimited exposure"
+            );
+        }
+    }
+    #[test]
+    fn leg_quote_flag_disables_only_that_legs_quotes() {
+        for (params, quoted_sym, hedge_sym) in [
+            (
+                PARAMS.replace("symbol = \"S\"", "symbol = \"S\"\nquote = false"),
+                "F",
+                "S",
+            ),
+            (
+                PARAMS.replace("symbol = \"F\"", "symbol = \"F\"\nquote = false"),
+                "S",
+                "F",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&params);
+            let mut p = PairTwap::new(&c).unwrap();
+            let mut s = state(root.path(), c);
+            let base = begin(&mut s, &mut p);
+            quoted(&mut s, &mut p, base);
+            assert!(
+                s.orders.values().all(|o| o.symbol == quoted_sym),
+                "only {quoted_sym} may be quoted"
+            );
+            // a maker fill on the quoted leg still taker-hedges on the
+            // non-quoted leg
+            if quoted_sym == "F" {
+                hit_f_bid(&mut s, &mut p, base + 35 * SECOND, 10, 50, 1);
+            } else {
+                hit_s_bid(&mut s, &mut p, base + 35 * SECOND, 12, 51, 10);
+            }
+            assert!(
+                s.orders
+                    .values()
+                    .any(|o| o.symbol == hedge_sym && o.price.is_none()),
+                "hedge must still trade on {hedge_sym}"
+            );
+        }
+    }
+    #[test]
+    fn prior_none_is_unchanged() {
+        let c = config(PARAMS);
+        let p = PairTwap::new(&c).unwrap();
+        assert!(p.prior_rows.is_empty());
+        assert_eq!(p.fair(i64::MIN), None);
     }
 
     fn passive_params() -> String {

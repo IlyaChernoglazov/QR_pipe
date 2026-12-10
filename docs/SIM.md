@@ -560,3 +560,50 @@ Full summaries are in each run directory. Local measurement/validation artifacts
 `sim-diagnostics.log`, `sim_diagnostics.py`.
 Rust fmt/clippy/full tests and Python Ruff/17 tests passed. Native Windows/MSVC
 was not executed for this milestone; no platform-specific APIs were introduced.
+
+## Backtest notebook
+
+`python/notebooks/backtests/01_cnyrubf_vs_cnyrub_tom/backtest.ipynb` is the
+interactive pair_twap workbench: edit the parameters cell (START/END,
+`BASE` kwargs, `VARIANTS = {name: overrides}`) and Run All. Variants run in
+parallel over `qr sim`; `REUSE=True` replays nothing when an identical
+config already has a run dir (the fingerprint covers config + model
+version — use `REUSE=False` after changing strategy code). Results are
+deterministic.
+
+Modeled: queue-at-back fills, per-symbol latencies, taker fees, CNYRUBF
+funding at clearing, overnight carry with unrealized-MTM daily marks at
+`MARK_TIME` MSK (fx closes 19:00, FORTS 23:50 — an end-of-day mark would
+be skewed). A TOM position carried overnight is charged the TOD/TOM swap
+points of the day plus a 0.06 bps swap commission (`tom_roll="swap"`,
+the default) — the cost of rolling via swap / TOD sale; `tom_roll="none"`
+is the old free mid-marked roll. Physical delivery is not modeled
+separately. Not modeled: market impact.
+
+Helpers in `qr_pipe.backtest`:
+
+- `pair_config(start, end, **kw)` — config dict; `quote="both"|"F"|"TOM"`
+  sets the per-leg `quote` flag, `carry`, `tom_roll="swap"|"none"`,
+  `max_exposure_lots=None` (absent
+  `max_exposure` = unlimited), `prior="none"|"d_implied"|"swaprate"` with
+  `prior_lag_days`/`prior_until`, `**params` merged into strategy params.
+- `run_variants(configs, workers, reuse)` — parallel `sim.run`, returns
+  `{name: run_dir}`.
+- `metrics(runs, mark_time)` — pnl components, daily stats (mean/sd/t,
+  max drawdown), maker/hedge/crossed/unwind volumes (exact via the order
+  ids recorded in `strategy_log`), order counts, max/last pair position.
+- `plot_overview(runs, mark_time)` — cumulative daily net, daily bars,
+  pair position + net exposure per variant.
+- `plot_fair(run_dir, day)` — basis vs TWAP, prior, blended fair±edge,
+  maker fills on the basis axis.
+- `plot_segment(run_dir, day, start, minutes)` — the 4-panel quote/fill
+  chart (price /1e8, mid as-is, quotes as step lines, maker triangles,
+  hedge/unwind markers).
+
+`pair_twap` engine notes for this flow: `prior` blends a funding-file
+field of leg 0 (`d_implied` or `swaprate`) from the row `prior_lag_days`
+back into the TWAP — `fair = (1-w)*prior + w*twap` with `w` rising 0->1
+from `twap_start` to `prior_until`; a missing/holiday reference day gives
+`w=1` (pure TWAP, `prior` record says `none: <date>`). `hedge`/`unwind`/
+`entry_send` log rows carry `id=<order id>` in `text` so notebooks can
+classify taker fills exactly.
