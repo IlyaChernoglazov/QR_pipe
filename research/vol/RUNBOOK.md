@@ -110,11 +110,25 @@ own-date trade count — e.g. `CRZ5` in October; `MMConfig.family("CRZ5")
   forces the legacy uniform N for every instrument.
 - `QR_VOL_QUICK=1` — mini-test compute budget for a weak PC: shrinks
   EGARCH restarts 8->3, Hawkes restarts 6->2, HMM restarts 10->3,
-  CatBoost iterations 2000->300, CatBoost seeds 5->1. Individual
-  overrides: `QR_VOL_EGARCH_STARTS`, `QR_VOL_HAWKES_STARTS`,
-  `QR_VOL_HMM_STARTS`, `QR_VOL_CATB_ITERS`, `QR_VOL_CATB_SEEDS`
+  CatBoost iterations 2000->300, CatBoost seeds 5->1, CatBoost rolling
+  train window 5->2 days. Individual overrides:
+  `QR_VOL_EGARCH_STARTS`, `QR_VOL_HAWKES_STARTS`, `QR_VOL_HMM_STARTS`,
+  `QR_VOL_CATB_ITERS`, `QR_VOL_CATB_SEEDS`, `QR_VOL_CATB_TRAIN_DAYS`
   (each wins over QUICK). Full runs on the main PC should leave all of
   these unset.
+
+`08_final.ipynb` is the single end-to-end validation of the agreed
+architecture (per-inst `N_MAP` -> clipped/warm-started experts
+{EWMA, EGARCH-X per-inst channel, CATB multi-day} -> ARCOR/MEAN_log/
+AF combiners -> DM gates with Benjamini-Hochberg q-values -> ACI
+intervals -> verdict). Run it after `00`; it sets
+`pl.Config.set_tbl_rows(-1)/set_tbl_cols(-1)/set_tbl_width_chars(200)`
+so nothing is truncated. Hygiene now baked into `vol.py`:
+`fit_models(warm=True, clip_q=(0.005, 0.995))` — variance recursions
+carry state across the overnight gap and test forecasts are clipped
+to the train-quantile range (exploded folds can no longer poison
+means/DM); `mz_ols` winsorizes h to [p1, p99]; `vol.bh_qvalues` gives
+the DM-family correction.
 
 Each notebook starts with `SMP = S.build_sample(require=...)` +
 `SMP.report()`: **check the report first** — it lists every dropped

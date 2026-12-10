@@ -90,6 +90,7 @@ HAWKES_STARTS = _effort("QR_VOL_HAWKES_STARTS", 6, 2)   # hawkes MLE restarts
 HMM_STARTS = _effort("QR_VOL_HMM_STARTS", 10, 3)        # fit_hmm restarts
 CATB_ITERS = _effort("QR_VOL_CATB_ITERS", 2000, 300)    # CatBoost iterations
 CATB_SEEDS = _effort("QR_VOL_CATB_SEEDS", 5, 1)         # CatBoost seeds
+CATB_TRAIN_DAYS = _effort("QR_VOL_CATB_TRAIN_DAYS", 5, 2)  # rolling train days
 
 
 # ------------------------------------------------------------------- sample
@@ -704,6 +705,47 @@ def qlike_star(y: np.ndarray, h: np.ndarray) -> np.ndarray:
     return y / h + np.log(h)
 
 
+def clip_fc(fc: np.ndarray, ref: np.ndarray,
+            lo: float = 0.005, hi: float = 0.995) -> np.ndarray:
+    """Clip forecasts to the [lo, hi] quantile range of a positive
+    reference (calibrated train predictions and/or realized targets).
+
+    A diverged recursion (or a numerically exploded fold) can emit
+    h ~ e^50; a single such value poisons mean losses, the DM test and
+    the multiplicative calibration c = mean(y)/mean(h). Clipping to the
+    range the model itself produced on train rows (unioned with the
+    target range, so realized extremes stay reachable) keeps the
+    ranking of sane rows and bounds the damage to a capped value."""
+    r = np.asarray(ref, float)
+    r = r[np.isfinite(r) & (r > 0)]
+    out = np.asarray(fc, float)
+    if not len(r):
+        return out
+    a, b = np.quantile(r, [lo, hi])
+    return np.clip(out, a, b)
+
+
+def bh_qvalues(t_stats) -> np.ndarray:
+    """Benjamini-Hochberg q-values for a family of DM t-stats
+    (two-sided, normal approximation): the smallest level at which each
+    test would still be rejected after the multiplicity correction."""
+    from scipy.stats import norm
+    t = np.asarray(t_stats, float)
+    q = np.full(len(t), np.nan)
+    m = np.isfinite(t)
+    k = int(m.sum())
+    if not k:
+        return q
+    p = 2 * norm.sf(np.abs(t[m]))
+    order = np.argsort(p)
+    adj = p[order] * k / np.arange(1, k + 1)
+    adj = np.minimum.accumulate(adj[::-1])[::-1]
+    qv = np.empty(k)
+    qv[order] = np.minimum(adj, 1.0)
+    q[np.flatnonzero(m)] = qv
+    return q
+
+
 def qlike(y: np.ndarray, h: np.ndarray) -> np.ndarray:
     """Standard Patton QLIKE on y>0 rows only."""
     m = y > 0
@@ -726,16 +768,24 @@ def folds(days: list[str], train: int = 10, test: int = 5,
 
 
 def ewma_forecast(r_by_day: list[np.ndarray], lam: float,
-                  init_var: float) -> list[np.ndarray]:
+                  init_var: float,
+                  warm_r: list[np.ndarray] | None = None
+                  ) -> list[np.ndarray]:
     """One-step EWMA variance forecasts per bar; reset to init each day.
 
     h_t = lam*h_{t-1} + (1-lam)*r_{t-1}^2, h_0 = init_var. Returns forecast
     for bar t (uses bars < t); NaN r values propagate h unchanged.
-    """
+    warm_r (optional): per-day arrays of returns that precede the day --
+    the recursion then starts from the previous day's terminal variance
+    instead of init_var (overnight state carry-over)."""
     out = []
-    for r in r_by_day:
+    for d, r in enumerate(r_by_day):
         h = np.full(len(r), np.nan)
         hp = float(init_var)
+        if warm_r is not None and warm_r[d] is not None:
+            for rt in warm_r[d]:
+                if np.isfinite(rt):
+                    hp = lam * hp + (1 - lam) * rt ** 2
         for t in range(len(r)):
             h[t] = hp
             if np.isfinite(r[t]):
@@ -945,10 +995,12 @@ def egarch_forecast(params: dict, r_by_day: list[np.ndarray],
 
 
 def ewma_fc_n(r_by_day: list[np.ndarray], lam: float, init_var: float,
-              n: int = N_TRADES) -> list[np.ndarray]:
-    """EWMA n-trade variance forecast: n * h_{i+1} (h after observing r_i)."""
+              n: int = N_TRADES,
+              warm_r: list[np.ndarray] | None = None) -> list[np.ndarray]:
+    """EWMA n-trade variance forecast: n * h_{i+1} (h after observing r_i).
+    warm_r: see ewma_forecast (overnight carry-over of the variance state)."""
     out = []
-    for h in ewma_forecast(r_by_day, lam, init_var):
+    for h in ewma_forecast(r_by_day, lam, init_var, warm_r=warm_r):
         fc = np.full(len(h), np.nan)
         fc[:-1] = n * h[1:]
         out.append(fc)
@@ -996,8 +1048,32 @@ def _egarch_fc_n(w, b, a, g, th, r, X, lens, n):
 
 def egarch_forecast_n(params: dict, r_by_day: list[np.ndarray],
                       x_by_day: list[np.ndarray] | None = None,
-                      n: int = N_TRADES) -> list[np.ndarray]:
-    """n-trade-ahead variance sum forecasts, day-reset recursion."""
+                      n: int = N_TRADES,
+                      warm_r: list[np.ndarray] | None = None,
+                      warm_x: list[np.ndarray] | None = None
+                      ) -> list[np.ndarray]:
+    """n-trade-ahead variance sum forecasts, day-reset recursion.
+
+    warm_r/warm_x (optional): per-day arrays prepended to each day --
+    the recursion then enters the day already carrying the previous
+    day's log-variance state (overnight carry-over); outputs are sliced
+    back to the own-day tail. Missing warm_x is NaN-padded (the theta
+    term drops out for those rows)."""
+    if warm_r is not None:
+        r_by_day = [np.concatenate([w_, r_]) if w_ is not None else r_
+                    for w_, r_ in zip(warm_r, r_by_day)]
+        if x_by_day is not None:
+            if warm_x is None:
+                warm_x = [None] * len(warm_r)
+            x_by_day = [
+                np.concatenate([
+                    np.asarray(wx, float) if wx is not None else
+                    np.full((len(w_),) + np.asarray(x_).shape[1:], np.nan),
+                    x_]) if w_ is not None else x_
+                for w_, wx, x_ in zip(warm_r, warm_x, x_by_day)]
+        offs = [0 if w_ is None else len(w_) for w_ in warm_r]
+    else:
+        offs = [0] * len(r_by_day)
     w, b, a, g = (params["omega"], params["beta"], params["alpha"],
                   params["gamma"])
     r, lens = _flat_days(r_by_day)
@@ -1005,8 +1081,8 @@ def egarch_forecast_n(params: dict, r_by_day: list[np.ndarray],
     th = _theta_vec(params, X.shape[1]) if X.shape[1] else np.zeros(0)
     fc = _egarch_fc_n(w, b, a, g, th, r, X, lens, n)
     out, pos = [], 0
-    for n_ in lens:
-        out.append(fc[pos:pos + n_]); pos += n_
+    for n_, off in zip(lens, offs):
+        out.append(fc[pos + off:pos + n_]); pos += n_
     return out
 
 
@@ -1032,7 +1108,9 @@ def model_input(rows: pl.DataFrame, tr: pl.DataFrame) -> dict:
 
 def fit_models(train: list[dict], test: list[dict],
                n: int = N_TRADES, n_starts: int = EGARCH_STARTS,
-               seed: int = 0) -> tuple[pd.DataFrame, dict]:
+               seed: int = 0, warm: bool = True,
+               clip_q: tuple = (0.005, 0.995)
+               ) -> tuple[pd.DataFrame, dict]:
     """Fit all models on train days, forecast test decision rows.
 
     Each day is model_input(rows, trades): {"rows", "r", "i", "flat",
@@ -1040,6 +1118,13 @@ def fit_models(train: list[dict], test: list[dict],
     index of each row. Returns (predictions DataFrame [model,date,t,h],
     params dict); h is NaN where a model is undefined on the row --
     callers intersect. Models: NULL, EWMA, EGARCH.
+
+    warm=True: each test day's recursion starts from the previous day's
+    terminal variance (train tail for the first test day, then the
+    previous test day) -- the day-boundary reset no longer discards
+    overnight state. clip_q: test forecasts clipped to that quantile
+    range of (calibrated train predictions u train targets) via
+    clip_fc -- exploded folds can no longer poison the scores.
     """
     def cols(d, name):
         return [x["rows"][name].to_numpy() for x in d]
@@ -1076,8 +1161,13 @@ def fit_models(train: list[dict], test: list[dict],
     raw_eg = at_rows(egarch_forecast_n(eg, r_tr, n=n), i_tr)
     m = np.isfinite(raw_eg) & np.isfinite(ytr) & (raw_eg > 0)
     c_eg = float(np.mean(ytr[m]) / np.mean(raw_eg[m])) if m.any() else 1.0
-    ewma_te = ewma_fc_n(r_te, lam, init, n)
-    eg_te = egarch_forecast_n(eg, r_te, n=n)
+    warm_r = ([r_tr[-1]] + list(r_te[:-1])) if (warm and r_tr) else None
+    ewma_te = ewma_fc_n(r_te, lam, init, n, warm_r=warm_r)
+    eg_te = egarch_forecast_n(eg, r_te, n=n, warm_r=warm_r)
+    if clip_q is not None:
+        raw_e_tr = at_rows(ewma_fc_n(r_tr, lam, init, n), i_tr)
+        ref_e = np.concatenate([c_ewma * raw_e_tr, ytr])
+        ref_g = np.concatenate([c_eg * raw_eg, ytr])
 
     rows = []
     for di, d in enumerate(test):
@@ -1086,10 +1176,15 @@ def fit_models(train: list[dict], test: list[dict],
         date = rr["date"][0] if "date" in rr.columns else di
         raw_e = ewma_te[di][i_te[di]]
         raw_g = eg_te[di][i_te[di]]
+        h_e = np.where(np.isfinite(raw_e), c_ewma * raw_e, np.nan)
+        h_g = np.where(np.isfinite(raw_g), c_eg * raw_g, np.nan)
+        if clip_q is not None:
+            h_e = clip_fc(h_e, ref_e, *clip_q)
+            h_g = clip_fc(h_g, ref_g, *clip_q)
         cand = {
             "NULL": np.full(nn, mean_rv),
-            "EWMA": np.where(np.isfinite(raw_e), c_ewma * raw_e, np.nan),
-            "EGARCH": np.where(np.isfinite(raw_g), c_eg * raw_g, np.nan),
+            "EWMA": h_e,
+            "EGARCH": h_g,
         }
         for model, h in cand.items():
             rows.append(pd.DataFrame({"model": model, "date": date,
@@ -1114,12 +1209,16 @@ def _egarch_z(params: dict, r_by_day: list[np.ndarray],
 
 
 def mz_ols(y: np.ndarray, h: np.ndarray) -> dict:
-    """Mincer-Zarnowitz: y = a + b h."""
+    """Mincer-Zarnowitz: y = a + b h. h is winsorized to its own
+    [p1, p99] first -- one exploded forecast otherwise dominates the
+    OLS slope (and floods the log with RankWarnings)."""
     m = np.isfinite(y) & np.isfinite(h)
     if m.sum() < 3 or np.std(h[m]) == 0:
         return {"mz_a": np.nan, "mz_b": np.nan, "mz_r2": np.nan}
-    b, a = np.polyfit(h[m], y[m], 1)
-    r = np.corrcoef(y[m], h[m])[0, 1]
+    lo, hi = np.quantile(h[m], [0.01, 0.99])
+    hw = np.clip(h[m], lo, hi)
+    b, a = np.polyfit(hw, y[m], 1)
+    r = np.corrcoef(y[m], hw)[0, 1]
     return {"mz_a": float(a), "mz_b": float(b), "mz_r2": float(r ** 2)}
 
 
