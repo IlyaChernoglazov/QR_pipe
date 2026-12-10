@@ -39,6 +39,8 @@ struct LiveOrder {
     leg: usize,
     role: Role,
     remaining: i64, // signed base units
+    price: i64,     // limit price for passive hedges, 0 otherwise
+    closing: bool,  // cancel sent; stays live until on_order_done
 }
 pub struct PairTwap {
     legs: [Leg; 2],
@@ -56,8 +58,15 @@ pub struct PairTwap {
     min_requote: i64,
     post_only: bool,
     hedge_ioc: bool,
+    hedge_passive: bool,
     hedge_slip: i64,
     max_unhedged: i64,
+    hysteresis: f64,
+    force_hedge: bool,
+    exposed_since: Option<i64>,
+    stat_submits: [i64; 2],
+    stat_moves: [i64; 2],
+    stat_pulls: [i64; 2],
     // runtime state
     twap_sum: f64,
     twap_cov: i64,
@@ -97,6 +106,7 @@ impl PairTwap {
                 "offset_ticks",
                 "edge",
                 "requote_ticks",
+                "requote_hysteresis_ticks",
                 "mode",
                 "cooldown_ns",
                 "twap_start",
@@ -207,16 +217,28 @@ impl PairTwap {
                 && max_unhedged >= 0,
             "invalid pair_twap params"
         );
-        let hedge_ioc = match c
+        let (hedge_ioc, hedge_passive) = match c
             .params
             .get("hedge")
             .and_then(|v| v.as_str())
             .unwrap_or("market")
         {
-            "market" => false,
-            "ioc" => true,
+            "market" => (false, false),
+            "ioc" => (true, false),
+            "passive" => (false, true),
             _ => anyhow::bail!("invalid hedge mode"),
         };
+        let hysteresis = match c.params.get("requote_hysteresis_ticks") {
+            Some(v) => v
+                .as_float()
+                .or_else(|| v.as_integer().map(|x| x as f64))
+                .context("requote_hysteresis_ticks must be a number")?,
+            None => 0.0,
+        };
+        ensure!(
+            hysteresis.is_finite() && hysteresis >= 0.0,
+            "invalid hysteresis"
+        );
         let twap_start = time_param(c, "twap_start", "10:00:00")?;
         let trade_start = time_param(c, "trade_start", "10:05:00")?;
         let trade_end = time_param(c, "trade_end", "18:45:00")?;
@@ -240,8 +262,15 @@ impl PairTwap {
             min_requote,
             post_only: bool_param(c, "post_only", true)?,
             hedge_ioc,
+            hedge_passive,
             hedge_slip,
             max_unhedged,
+            hysteresis,
+            force_hedge: false,
+            exposed_since: None,
+            stat_submits: [0; 2],
+            stat_moves: [0; 2],
+            stat_pulls: [0; 2],
             twap_sum: 0.0,
             twap_cov: 0,
             prev_basis: None,
@@ -283,12 +312,16 @@ impl PairTwap {
             .map(|o| o.remaining)
             .sum()
     }
-    // base units of live quote volume that would push the pair long/short
+    // base units of live volume that would push the pair long/short if
+    // everything filled now: quotes on both legs plus any leg-0 order
+    // (hedge/unwind moves P too -- a resting passive hedge is invisible
+    // to the gate otherwise and its later fill can push |P| past the
+    // limit while quotes keep filling on top)
     fn quote_inflight(&self, long: bool) -> i64 {
         self.live
             .values()
             .filter(|o| {
-                o.role == Role::Quote
+                (o.role == Role::Quote || o.leg == 0)
                     && if long {
                         (o.leg == 0 && o.remaining > 0) || (o.leg == 1 && o.remaining < 0)
                     } else {
@@ -318,23 +351,60 @@ impl PairTwap {
     fn qty(&self, ctx: &Ctx<'_>, leg: usize) -> i64 {
         self.size / ctx.lot(&self.legs[leg].symbol)
     }
-    fn targets(&self, ctx: &Ctx<'_>, twap: f64) -> [Option<(i64, i64)>; 2] {
+    /// (bid, ask, ideal bid u, ideal ask v) per leg; ideals are the
+    /// unrounded fair -/+ half levels used by the hysteresis band
+    fn targets(&self, ctx: &Ctx<'_>, twap: f64) -> [Option<(i64, i64, f64, f64)>; 2] {
         let mut out = [None, None];
         let (Some(mid_f), Some(mid_s)) = (self.mid(ctx, 0), self.mid(ctx, 1)) else {
             return out;
         };
         // worst-case exposure: count all live quote volume on each side,
-        // including orders whose cancels are still in flight
+        // including orders whose cancels are still in flight -- except the
+        // side's own resting order (excluding it is what stops the
+        // pull/resubmit flapping at the limit; a pending cancel stays counted)
         let p = self.pair_position(ctx);
-        let long_ok = p + self.quote_inflight(true) + self.size <= self.max_exposure;
-        let short_ok = p - self.quote_inflight(false) - self.size >= -self.max_exposure;
-        for (i, (fair, allow_buy, allow_sell)) in [
-            (mid_s + twap, long_ok, short_ok),
-            (mid_f - twap, short_ok, long_ok),
-        ]
-        .into_iter()
-        .enumerate()
+        let long_il = self.quote_inflight(true);
+        let short_il = self.quote_inflight(false);
+        let own = |i: usize, idx: usize| -> i64 {
+            self.rt[i].sides[idx]
+                .order
+                .and_then(|id| self.live.get(&id))
+                .filter(|o| !o.closing)
+                .map(|o| o.remaining.abs())
+                .unwrap_or(0)
+        };
+        // the same-direction slot on the other leg: when it is empty it
+        // can be (re)submitted in this same round, so `size` is reserved
+        // for it -- without the reservation the gate alternates between
+        // allowing both sides and pulling both every packet
+        let sib = |i: usize, idx: usize| -> i64 {
+            if own(1 - i, 1 - idx) == 0 {
+                self.size
+            } else {
+                0
+            }
+        };
+        for (i, (fair, long_side, short_side)) in
+            [(mid_s + twap, 0usize, 1usize), (mid_f - twap, 1, 0)]
+                .into_iter()
+                .enumerate()
         {
+            let leg = &self.legs[i];
+            if !leg.quote {
+                continue;
+            }
+            // `long_side`/`short_side` index rt[i].sides: the (leg,side) that
+            // pushes the pair long/short (leg0 buy/leg1 sell = long,
+            // leg0 sell/leg1 buy = short)
+            let long_ok = p + long_il - own(i, long_side) + self.size + sib(i, long_side)
+                <= self.max_exposure;
+            let short_ok = p - short_il + own(i, short_side) - self.size - sib(i, short_side)
+                >= -self.max_exposure;
+            let (allow_buy, allow_sell) = if i == 0 {
+                (long_ok, short_ok)
+            } else {
+                (short_ok, long_ok)
+            };
             let leg = &self.legs[i];
             if !leg.quote {
                 continue;
@@ -356,6 +426,8 @@ impl PairTwap {
             out[i] = Some((
                 if allow_buy && bid > 0 { bid } else { 0 },
                 if allow_sell && ask > 0 { ask } else { 0 },
+                fair - half,
+                fair + half,
             ));
         }
         out
@@ -366,6 +438,7 @@ impl PairTwap {
         leg: usize,
         side: Side,
         target: Option<i64>,
+        ideal: f64,
     ) -> Result<()> {
         let now = ctx.now();
         let idx = usize::from(side == Side::Sell);
@@ -373,12 +446,39 @@ impl PairTwap {
         let tick_fixed = (self.legs[leg].tick * PRICE_SCALE as f64).round() as i64;
         let side_rt = &self.rt[leg].sides[idx];
         // requote only when the target moved at least requote_ticks
-        let requote = target.is_some()
-            && (side_rt.order.is_none()
-                || side_rt.price.is_none()
-                || (target.unwrap() - side_rt.price.unwrap_or(0)).abs()
-                    >= self.requote_ticks * tick_fixed);
+        let requote = if self.hysteresis == 0.0 {
+            target.is_some()
+                && (side_rt.order.is_none()
+                    || side_rt.price.is_none()
+                    || (target.unwrap() - side_rt.price.unwrap_or(0)).abs()
+                        >= self.requote_ticks * tick_fixed)
+        } else {
+            // hysteresis band on the unrounded ideal: keep the resting
+            // order while its price still sits inside the band; the band
+            // is asymmetric -- wider below the ideal for a bid, wider
+            // above for an ask (the side that moves the quote away)
+            match (target, side_rt.price) {
+                (Some(_), Some(p)) => {
+                    let t = self.legs[leg].tick;
+                    let h = self.hysteresis;
+                    let pu = p as f64 / PRICE_SCALE as f64;
+                    let eps = 1e-9;
+                    let keep = if side == Side::Buy {
+                        ideal - (1.0 + h) * t - eps <= pu && pu <= ideal + h * t + eps
+                    } else {
+                        ideal - h * t - eps <= pu && pu <= ideal + (1.0 + h) * t + eps
+                    };
+                    !keep
+                }
+                _ => target.is_some(),
+            }
+        };
         if let Some(id) = side_rt.order.filter(|_| target.is_none() || requote) {
+            if target.is_some() {
+                self.stat_moves[leg] += 1;
+            } else {
+                self.stat_pulls[leg] += 1;
+            }
             ctx.cancel(id)?;
             self.rt[leg].sides[idx].order = None;
             self.rt[leg].sides[idx].price = None;
@@ -398,6 +498,7 @@ impl PairTwap {
             };
             match result {
                 Ok(id) => {
+                    self.stat_submits[leg] += 1;
                     let rt = &mut self.rt[leg].sides[idx];
                     rt.order = Some(id);
                     rt.price = Some(price);
@@ -408,6 +509,8 @@ impl PairTwap {
                             leg,
                             role: Role::Quote,
                             remaining: side.sign() * qty * ctx.lot(&symbol),
+                            price: 0,
+                            closing: false,
                         },
                     );
                 }
@@ -429,9 +532,9 @@ impl PairTwap {
             [None, None]
         };
         for (leg, target) in targets.iter().enumerate() {
-            let (bid, ask) = target.unwrap_or((0, 0));
-            self.manage_side(ctx, leg, Side::Buy, (bid > 0).then_some(bid))?;
-            self.manage_side(ctx, leg, Side::Sell, (ask > 0).then_some(ask))?;
+            let (bid, ask, u, v) = target.unwrap_or((0, 0, 0.0, 0.0));
+            self.manage_side(ctx, leg, Side::Buy, (bid > 0).then_some(bid), u)?;
+            self.manage_side(ctx, leg, Side::Sell, (ask > 0).then_some(ask), v)?;
         }
         Ok(())
     }
@@ -483,6 +586,8 @@ impl PairTwap {
                             leg,
                             role,
                             remaining: side.sign() * base,
+                            price: 0,
+                            closing: false,
                         },
                     );
                     let _ = ctx.record(
@@ -505,7 +610,74 @@ impl PairTwap {
         }
         Ok(())
     }
+    // join the best on our side for `qty` source lots, chunked by
+    // max_order_qty; falls back to market when no level is posted
+    fn send_passive(&mut self, ctx: &mut Ctx<'_>, leg: usize, side: Side, qty: i64) -> Result<()> {
+        let symbol = self.legs[leg].symbol.clone();
+        let step = ctx.qty_step(&symbol);
+        let cap = ctx.config().max_order_qty_of(&symbol) / step * step;
+        let mut left = qty;
+        while left > 0 {
+            let chunk = left.min(cap.max(step));
+            let book = ctx.book(&symbol);
+            let level = if side == Side::Buy {
+                book.and_then(|b| b.bid)
+            } else {
+                book.and_then(|b| b.ask)
+            };
+            let Some(price) = level.map(|l| l.price) else {
+                return self.send_take(ctx, leg, side, left, Role::Hedge);
+            };
+            let result = if let Some(q) = self.legs[leg].queue_position {
+                ctx.submit_limit_queue(&symbol, side, price, chunk, q)
+            } else {
+                ctx.submit_limit(&symbol, side, price, chunk)
+            };
+            match result {
+                Ok(id) => {
+                    let base = chunk * ctx.lot(&symbol);
+                    self.live.insert(
+                        id,
+                        LiveOrder {
+                            leg,
+                            role: Role::Hedge,
+                            remaining: side.sign() * base,
+                            price,
+                            closing: false,
+                        },
+                    );
+                    let _ = ctx.record("hedge", &symbol, (side.sign() * chunk) as f64, "passive");
+                }
+                Err(e) => {
+                    let _ = ctx.record("reject", &symbol, 0.0, &e.to_string());
+                    return Ok(());
+                }
+            }
+            left -= chunk;
+        }
+        Ok(())
+    }
+    // hedges move the pair position only on leg 0; reroute a leg-0 hedge to
+    // leg 1 when the take would push |P| past max_exposure -- a leg-1 fill
+    // carries the same base-unit exposure but leaves P untouched
+    fn hedge_leg_for(&self, ctx: &Ctx<'_>, residual: i64, leg: usize) -> usize {
+        if leg != 0 {
+            return leg;
+        }
+        let lot0 = ctx.lot(&self.legs[0].symbol);
+        let p = self.pair_position(ctx);
+        // worst case: every live order pushing the same way fills too
+        // (leg-0 hedges are already inside quote_inflight)
+        let delta = residual.abs() / lot0 * lot0;
+        let breaches = if residual > 0 {
+            p - self.quote_inflight(false) - delta < -self.max_exposure
+        } else {
+            p + self.quote_inflight(true) + delta > self.max_exposure
+        };
+        if breaches { 1 } else { 0 }
+    }
     fn send_hedge(&mut self, ctx: &mut Ctx<'_>, residual: i64, leg: usize) -> Result<()> {
+        let leg = self.hedge_leg_for(ctx, residual, leg);
         let qty = self.hedge_qty(ctx, residual, leg);
         if qty == 0 {
             return Ok(());
@@ -517,13 +689,20 @@ impl PairTwap {
             residual as f64,
             &format!("qty={qty}"),
         );
-        self.send_take(ctx, leg, side, qty, Role::Hedge)
+        if self.hedge_passive && !self.force_hedge {
+            self.send_passive(ctx, leg, side, qty)
+        } else {
+            self.send_take(ctx, leg, side, qty, Role::Hedge)
+        }
     }
     fn residual(&self, ctx: &Ctx<'_>) -> i64 {
         self.exposure(ctx) + self.pending_hedge()
     }
     fn check_hedge(&mut self, ctx: &mut Ctx<'_>) -> Result<()> {
         let now = ctx.now();
+        if self.hedge_passive {
+            return self.check_hedge_passive(ctx);
+        }
         let residual = self.residual(ctx);
         if residual == 0 || self.hedge_qty(ctx, residual, self.hedge_leg) == 0 {
             self.unhedged_since = None;
@@ -539,6 +718,99 @@ impl PairTwap {
         {
             self.send_hedge(ctx, residual, self.hedge_leg)?;
             self.unhedged_since = Some(now);
+        }
+        Ok(())
+    }
+    // passive hedges: rejoin when the best moves, force-take after
+    // max_unhedged measured on the *known* exposure (pending hedges do
+    // not reset the clock)
+    fn check_hedge_passive(&mut self, ctx: &mut Ctx<'_>) -> Result<()> {
+        let now = ctx.now();
+        let exposure = self.exposure(ctx);
+        if exposure == 0 {
+            self.exposed_since = None;
+            self.force_hedge = false;
+        } else if self.exposed_since.is_none() {
+            self.exposed_since = Some(now);
+        }
+        if exposure == 0 && !self.force_hedge && self.residual(ctx) == 0 {
+            return Ok(());
+        }
+        if !self.force_hedge {
+            // pull a passive hedge that is off the current best level
+            let stale: Vec<u64> = self
+                .live
+                .iter()
+                .filter(|(_, o)| {
+                    o.role == Role::Hedge && !o.closing && o.price != 0 && {
+                        let symbol = &self.legs[o.leg].symbol;
+                        let best = ctx
+                            .book(symbol)
+                            .and_then(|b| if o.remaining > 0 { b.bid } else { b.ask });
+                        best.is_some_and(|l| l.price != o.price)
+                    }
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in stale {
+                if let Some(o) = self.live.get_mut(&id) {
+                    o.closing = true;
+                }
+                ctx.cancel(id)?;
+            }
+            let timed_out = self
+                .exposed_since
+                .is_some_and(|t| now - t >= self.max_unhedged);
+            if timed_out {
+                let hedges: Vec<u64> = self
+                    .live
+                    .iter()
+                    .filter(|(_, o)| o.role == Role::Hedge && !o.closing)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in hedges {
+                    if let Some(o) = self.live.get_mut(&id) {
+                        o.closing = true;
+                    }
+                    ctx.cancel(id)?;
+                }
+                self.force_hedge = true;
+                let _ = ctx.record("hedge_force", "", 0.0, "");
+            }
+        }
+        let residual = self.residual(ctx);
+        if self.force_hedge {
+            // wait for the cancelled passive hedges to report Done so a
+            // late fill is netted into the residual before the take; if
+            // the residual is smaller than one hedge-leg lot, fall back to
+            // the other leg so the remainder always goes out
+            if !self.live.values().any(|o| o.role == Role::Hedge) {
+                for leg in [self.hedge_leg, 1 - self.hedge_leg] {
+                    let leg = self.hedge_leg_for(ctx, residual, leg);
+                    let qty = self.hedge_qty(ctx, residual, leg);
+                    if qty > 0 {
+                        self.send_take(
+                            ctx,
+                            leg,
+                            if residual > 0 { Side::Sell } else { Side::Buy },
+                            qty,
+                            Role::Hedge,
+                        )?;
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // uncovered residual -> join the best again
+        if residual != 0
+            && self.hedge_qty(ctx, residual, self.hedge_leg) > 0
+            && !self
+                .live
+                .values()
+                .any(|o| o.role == Role::Hedge && !o.closing)
+        {
+            self.send_hedge(ctx, residual, self.hedge_leg)?;
         }
         Ok(())
     }
@@ -684,6 +956,8 @@ impl Strategy for PairTwap {
         self.prev_basis = None;
         self.unhedged_since = None;
         self.unwinding = false;
+        self.force_hedge = false;
+        self.exposed_since = None;
         self.last_minute = i64::MIN;
         // known positions persist across days (funding-arb carries
         // overnight inventory); only order bookkeeping is per-day
@@ -743,6 +1017,20 @@ impl Strategy for PairTwap {
         for order in ctx.open_orders() {
             ctx.cancel(order.id)?;
         }
+        for leg in 0..2 {
+            let _ = ctx.record(
+                "requote_stats",
+                &self.legs[leg].symbol,
+                self.stat_submits[leg] as f64,
+                &format!(
+                    "price_moves={} pulls={}",
+                    self.stat_moves[leg], self.stat_pulls[leg]
+                ),
+            );
+        }
+        self.stat_submits = [0; 2];
+        self.stat_moves = [0; 2];
+        self.stat_pulls = [0; 2];
         Ok(())
     }
 }
@@ -967,11 +1255,12 @@ queue_position = 0.0
             .price
             .unwrap();
         assert_eq!(f_bid, 100 * P);
-        // worst-case: a live F bid itself counts toward the long side.
-        // known F position 8 lots -> P=80; live F bid (size 10) -> 80+10+10=100 ok,
-        // but live S ask also counts -> gate binds and only shorts stay.
-        p.rt[0].known = 8;
-        s.assets.get_mut("F").unwrap().position = 8;
+        // worst-case gating excludes the side's own resting order but counts
+        // every other live quote. P=90: each long side sees
+        // 90 + (20 - 10 own) + 10 = 110 > 100 -> both long quotes pulled,
+        // shorts stay (90 - (20 - 10) - 10 = 70 >= -100).
+        p.rt[0].known = 9;
+        s.assets.get_mut("F").unwrap().position = 9;
         books(
             &mut s,
             &mut p,
@@ -1394,5 +1683,484 @@ hedge = \"market\"",
             (99, 101),
         );
         assert!(s.orders.values().any(|o| o.price.is_some()));
+    }
+
+    // buy aggressor lifts the S ask at `px` (fills our passive sell hedge)
+    fn hit_s_ask(
+        s: &mut State,
+        p: &mut PairTwap,
+        ts: i64,
+        ask_id: u64,
+        buy_id: u64,
+        px: i64,
+        qty: i64,
+    ) {
+        packet(
+            s,
+            p,
+            &[
+                ev(ts, 1, buy_id, 'B', 1, px, qty),
+                trd(ts, 1, ask_id, 'S', px, qty, 200 + ask_id),
+                trd(ts, 1, buy_id, 'B', px, qty, 200 + ask_id),
+            ],
+        );
+    }
+    fn f_orders(s: &State, side: Side) -> Vec<(u64, i64, bool)> {
+        let mut v: Vec<(u64, i64, bool)> = s
+            .orders
+            .values()
+            .filter(|o| o.symbol == "F" && o.side == side)
+            .map(|o| (o.id, o.price.unwrap_or(0) / P, o.active))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn hysteresis_keeps_order_inside_band() {
+        let root = tempfile::tempdir().unwrap();
+        let params = PARAMS.replace(
+            "hedge = \"market\"",
+            "hedge = \"market\"
+requote_hysteresis_ticks = 0.5",
+        );
+        let c = config(&params);
+        let mut p = PairTwap::new(&c).unwrap();
+        let mut s = state(root.path(), c);
+        let base = begin(&mut s, &mut p);
+        quoted(&mut s, &mut p, base);
+        // F bid rests at 100 (fair_F ~101, u ~100, tick 1, band [98.5,100.5])
+        let (id0, px0, _) = f_orders(&s, Side::Buy)[0];
+        assert_eq!(px0, 100);
+        // S ask steps down to 100: mid_S 99.5, u ~99.5 -> band [98.0,100.0]
+        // still covers 100 -> nothing is resubmitted
+        packet(
+            &mut s,
+            &mut p,
+            &[
+                ev(base + 31 * SECOND, 0, 70, 'B', 1, 100, 10),
+                ev(base + 31 * SECOND, 1, 60, 'S', 1, 100, 100),
+            ],
+        );
+        let (id1, px1, _) = f_orders(&s, Side::Buy)[0];
+        assert_eq!((id1, px1), (id0, 100));
+        assert_eq!(p.stat_moves[0], 0);
+        assert_eq!(p.stat_submits[0], 2); // initial bid + ask
+        // pull every S bid at 99 (adds left by books at t5..t30) and rest a
+        // bid at 97: mid_S drops to (97+100)/2 = 98.5, u ~98.5, band
+        // [97.0,99.0] -> the resting 100 bid is out; exactly one cancel and
+        // one new quote at floor(u) = 98
+        packet(
+            &mut s,
+            &mut p,
+            &[
+                ev(base + 32 * SECOND, 0, 71, 'B', 1, 100, 10),
+                ev(base + 32 * SECOND, 1, 12, 'B', 0, 0, 0),
+                ev(base + 32 * SECOND, 1, 22, 'B', 0, 0, 0),
+                ev(base + 32 * SECOND, 1, 32, 'B', 0, 0, 0),
+                ev(base + 32 * SECOND, 1, 42, 'B', 0, 0, 0),
+                ev(base + 32 * SECOND, 1, 61, 'B', 1, 97, 100),
+            ],
+        );
+        packet(
+            &mut s,
+            &mut p,
+            &[
+                ev(base + 33 * SECOND, 0, 72, 'B', 1, 100, 10),
+                ev(base + 33 * SECOND, 1, 62, 'B', 1, 97, 100),
+            ],
+        );
+        let orders = f_orders(&s, Side::Buy);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].1, 98);
+        assert_ne!(orders[0].0, id0);
+        // only the bid left its band (the wider basis lifted the ask
+        // ideal too, so the 102 ask stayed inside): one cancel + resubmit
+        assert_eq!(p.stat_moves[0], 1);
+        assert_eq!(p.stat_submits[0], 3);
+        assert_eq!(p.stat_pulls[0], 0);
+        // S bid improves to 98 -> mid_S 99, u ~99, band [97.5,99.5]: the
+        // resting 98 bid stays inside -> no further requote
+        packet(
+            &mut s,
+            &mut p,
+            &[
+                ev(base + 34 * SECOND, 0, 73, 'B', 1, 100, 10),
+                ev(base + 34 * SECOND, 1, 63, 'B', 1, 98, 100),
+            ],
+        );
+        let orders = f_orders(&s, Side::Buy);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].1, 98);
+        assert_eq!(p.stat_moves[0], 1);
+    }
+
+    #[test]
+    fn gating_does_not_count_own_resting_order() {
+        // pair position held near the limit: size=10, max_exposure=30,
+        // F already long 1 lot (10 base). A resting long-side quote must
+        // not be pulled/replaced even though p + inflight + size sits at
+        // the limit -- the side's own order is excluded from inflight.
+        let params = PARAMS.replace("max_exposure = 100", "max_exposure = 30");
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&params);
+        let mut p = PairTwap::new(&c).unwrap();
+        let mut s = state(root.path(), c);
+        let base = begin(&mut s, &mut p);
+        quoted(&mut s, &mut p, base);
+        // pair position long one lot -> p = 10 = size
+        p.rt[0].known = 1;
+        let (id0, px0, _) = f_orders(&s, Side::Buy)[0];
+        assert_eq!(px0, 100);
+        // many packets, no fair change: the long-side quote survives
+        for (k, id) in [(1, 50), (2, 60), (3, 70), (4, 80)] {
+            books(
+                &mut s,
+                &mut p,
+                base + (30 + k) * SECOND,
+                id,
+                (100, 102),
+                (99, 101),
+            );
+        }
+        let (id1, px1, _) = f_orders(&s, Side::Buy)[0];
+        assert_eq!((id1, px1), (id0, px0), "long-side quote must not flap");
+        assert_eq!(p.stat_pulls[0], 0);
+        assert_eq!(p.stat_moves[0], 0);
+        assert_eq!(p.stat_submits[0], 2);
+        // the limit still binds: at p = 30 the long side cannot be quoted
+        p.rt[0].known = 3;
+        books(
+            &mut s,
+            &mut p,
+            base + 36 * SECOND,
+            90,
+            (100, 102),
+            (99, 101),
+        );
+        books(
+            &mut s,
+            &mut p,
+            base + 37 * SECOND,
+            91,
+            (100, 102),
+            (99, 101),
+        );
+        assert_eq!(
+            f_orders(&s, Side::Buy).iter().filter(|o| o.2).count(),
+            0,
+            "no active long-side quote once the limit is hit"
+        );
+        // pulled exactly once, never resubmitted
+        assert_eq!(p.stat_pulls[0], 1);
+        assert_eq!(p.stat_submits[0], 2);
+    }
+
+    #[test]
+    fn hedge_does_not_push_pair_position_past_limit() {
+        // F short 90, S long 110 -> residual +20; selling it on F (lot 10)
+        // would take P to -110 < -max_exposure, so the hedge must land on S
+        let root = tempfile::tempdir().unwrap();
+        let c = config(PARAMS);
+        let mut p = PairTwap::new(&c).unwrap();
+        let mut s = state(root.path(), c);
+        let base = begin(&mut s, &mut p);
+        quoted(&mut s, &mut p, base);
+        p.rt[0].known = -9; // P = -90
+        p.rt[1].known = 110; // exposure = -90 + 110 = +20
+        let residual = p.residual(&Ctx { state: &mut s });
+        assert_eq!(residual, 20);
+        p.send_hedge(&mut Ctx { state: &mut s }, residual, 0)
+            .unwrap();
+        // the market hedge sells 20 on S (fills vs the book bid on the
+        // next packet), nothing was sold on F
+        books(
+            &mut s,
+            &mut p,
+            base + 31 * SECOND,
+            50,
+            (100, 102),
+            (99, 101),
+        );
+        assert_eq!(p.rt[1].known, 90);
+        assert_eq!(p.rt[0].known, -9);
+        assert_eq!(p.exposure(&Ctx { state: &mut s }), 0);
+        // inside the limit a leg-0 hedge still goes to leg 0
+        p.rt[0].known = -5; // P = -50 -> sell 10 keeps -60 > -100
+        p.rt[1].known = 60;
+        let residual = p.residual(&Ctx { state: &mut s });
+        p.send_hedge(&mut Ctx { state: &mut s }, residual, 0)
+            .unwrap();
+        books(
+            &mut s,
+            &mut p,
+            base + 32 * SECOND,
+            60,
+            (100, 102),
+            (99, 101),
+        );
+        assert_eq!(p.rt[0].known, -6, "leg-0 hedge sells F inside the limit");
+    }
+
+    #[test]
+    fn resting_hedge_counts_against_limit() {
+        // a hedge resting on leg 0 moves P when it fills, so it must
+        // count as in-flight exposure: P=10 + live long quotes (20) +
+        // hedge buy (10) can reach 40 > max_exposure(30) -- the
+        // long-side quotes must come down while it rests
+        let params = passive_params().replace("max_exposure = 100", "max_exposure = 30");
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&params);
+        let mut p = PairTwap::new(&c).unwrap();
+        let mut s = state(root.path(), c);
+        let base = begin(&mut s, &mut p);
+        quoted(&mut s, &mut p, base);
+        // residual -10 -> passive hedge buys 1 F lot at the bid (stays on
+        // leg 0: 0 + 20 inflight + 10 = 30 <= 30)
+        p.send_hedge(&mut Ctx { state: &mut s }, -10, 0).unwrap();
+        let hedge_id = *p
+            .live
+            .iter()
+            .find(|(_, o)| o.role == Role::Hedge)
+            .map(|(id, _)| id)
+            .expect("hedge live");
+        assert_eq!(p.live[&hedge_id].leg, 0);
+        p.rt[0].known = 1; // P = 10
+        // unchanged books: worst case 10 + (10 + 10 + 10) + 10 > 30, so
+        // both long-side quotes are pulled, short-side quotes stay
+        books(
+            &mut s,
+            &mut p,
+            base + 31 * SECOND,
+            50,
+            (100, 102),
+            (99, 101),
+        );
+        books(
+            &mut s,
+            &mut p,
+            base + 32 * SECOND,
+            60,
+            (100, 102),
+            (99, 101),
+        );
+        assert_eq!(
+            f_orders(&s, Side::Buy).iter().filter(|o| o.2).count(),
+            1,
+            "only the hedge buy may rest; the long-side quote is pulled"
+        );
+        assert_eq!(p.stat_pulls[0], 1);
+        // the hedge fill then lands inside the limit: P = 20 <= 30.
+        // wipe every older book bid at 100 so the hedge is queue-first,
+        // then rest a fresh bid and print a sell trade against it
+        wipe(
+            &mut s,
+            &mut p,
+            base + 33 * SECOND,
+            &[10, 20, 30, 40, 50, 60],
+        );
+        packet(
+            &mut s,
+            &mut p,
+            &[
+                ev(base + 34 * SECOND, 0, 700, 'B', 1, 100, 10),
+                ev(base + 34 * SECOND, 0, 701, 'S', 1, 100, 1),
+                trd(base + 34 * SECOND, 0, 700, 'B', 100, 1, 700),
+                trd(base + 34 * SECOND, 0, 701, 'S', 100, 1, 700),
+            ],
+        );
+        assert_eq!(p.rt[0].known, 2);
+        // and a buy hedge is rerouted to leg 1 when P sits at the limit:
+        // P=30 + 10 would breach 30
+        p.rt[0].known = 3;
+        p.rt[1].known = -40; // E = 30 - 40 = -10 -> buy 10 more
+        let residual = p.residual(&Ctx { state: &mut s });
+        p.send_hedge(&mut Ctx { state: &mut s }, residual, 0)
+            .unwrap();
+        let leg = p
+            .live
+            .iter()
+            .filter(|(_, o)| o.role == Role::Hedge && !o.closing)
+            .max_by_key(|(id, _)| *id)
+            .map(|(_, o)| o.leg);
+        assert_eq!(leg, Some(1), "breaching leg-0 hedge must reroute to leg 1");
+    }
+
+    fn passive_params() -> String {
+        PARAMS.replace(
+            "hedge = \"market\"",
+            "hedge = \"passive\"
+max_unhedged_ns = 3000000000",
+        )
+    }
+
+    #[test]
+    fn passive_hedge_joins_best_and_fills() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&passive_params());
+        let mut p = PairTwap::new(&c).unwrap();
+        let mut s = state(root.path(), c);
+        let base = begin(&mut s, &mut p);
+        quoted(&mut s, &mut p, base);
+        hit_f_bid(&mut s, &mut p, base + 35 * SECOND, 10, 50, 1);
+        // maker fill -> LIMIT sell on S at the best ask 101, no market order
+        let hedge: Vec<(i64, Option<i64>)> = s
+            .orders
+            .values()
+            .filter(|o| o.symbol == "S" && o.side == Side::Sell)
+            .map(|o| (o.qty, o.price))
+            .collect();
+        assert!(hedge.iter().all(|(_, pr)| pr.is_some()));
+        assert!(hedge.iter().any(|(q, pr)| *q == 10 && *pr == Some(101 * P)));
+        // lift the ask -> the whole hedge fills, no market order ever
+        hit_s_ask(&mut s, &mut p, base + 36 * SECOND, 13, 51, 101, 10);
+        assert_eq!(p.rt[1].known, -10);
+        assert_eq!(p.exposure(&Ctx { state: &mut s }), 0);
+        assert!(
+            s.orders
+                .values()
+                .filter(|o| o.symbol == "S" && o.side == Side::Sell)
+                .all(|o| o.price.is_some())
+        );
+    }
+
+    #[test]
+    fn passive_hedge_timeout_takes_remainder() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&passive_params());
+        let mut p = PairTwap::new(&c).unwrap();
+        let mut s = state(root.path(), c);
+        let base = begin(&mut s, &mut p);
+        quoted(&mut s, &mut p, base);
+        hit_f_bid(&mut s, &mut p, base + 35 * SECOND, 10, 50, 1);
+        assert_eq!(p.rt[1].known, 0, "hedge rests, no fills yet");
+        // nobody lifts the offer; max_unhedged (3s) elapses
+        let mut market_qty = 0i64;
+        for (sec, id) in [(40, 60), (41, 70), (42, 80), (43, 90)] {
+            books(
+                &mut s,
+                &mut p,
+                base + sec * SECOND,
+                id,
+                (100, 102),
+                (99, 101),
+            );
+            market_qty += s
+                .orders
+                .values()
+                .filter(|o| o.symbol == "S" && o.side == Side::Sell && o.price.is_none())
+                .map(|o| o.qty)
+                .sum::<i64>();
+        }
+        // a market sell on S for the full remainder closed the pair
+        assert_eq!(market_qty, 10);
+        assert_eq!(p.rt[1].known, -10);
+        assert_eq!(p.exposure(&Ctx { state: &mut s }), 0);
+        assert!(!p.live.values().any(|o| o.role == Role::Hedge));
+    }
+
+    #[test]
+    fn passive_hedge_rejoins_when_best_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&passive_params());
+        let mut p = PairTwap::new(&c).unwrap();
+        let mut s = state(root.path(), c);
+        let base = begin(&mut s, &mut p);
+        quoted(&mut s, &mut p, base);
+        hit_f_bid(&mut s, &mut p, base + 35 * SECOND, 10, 50, 1);
+        assert!(
+            s.orders
+                .values()
+                .any(|o| o.symbol == "S" && o.price == Some(101 * P))
+        );
+        // the S ask improves to 100 -> stale hedge cancelled, rejoins at 100
+        packet(
+            &mut s,
+            &mut p,
+            &[
+                ev(base + 36 * SECOND, 0, 70, 'B', 1, 100, 10),
+                ev(base + 36 * SECOND, 1, 60, 'S', 1, 100, 100),
+            ],
+        );
+        packet(
+            &mut s,
+            &mut p,
+            &[
+                ev(base + 36 * SECOND + SECOND / 2, 0, 71, 'B', 1, 100, 10),
+                ev(base + 36 * SECOND + SECOND / 2, 1, 61, 'B', 1, 99, 100),
+            ],
+        );
+        packet(
+            &mut s,
+            &mut p,
+            &[
+                ev(base + 37 * SECOND, 0, 72, 'B', 1, 100, 10),
+                ev(base + 37 * SECOND, 1, 62, 'B', 1, 99, 100),
+            ],
+        );
+        let live_hedge: Vec<i64> = p
+            .live
+            .values()
+            .filter(|o| o.role == Role::Hedge && !o.closing)
+            .map(|o| o.price / P)
+            .collect();
+        assert_eq!(live_hedge, [100]);
+    }
+
+    #[test]
+    fn passive_hedge_partial_fill_then_market_remainder() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&passive_params());
+        let mut p = PairTwap::new(&c).unwrap();
+        let mut s = state(root.path(), c);
+        let base = begin(&mut s, &mut p);
+        quoted(&mut s, &mut p, base);
+        hit_f_bid(&mut s, &mut p, base + 35 * SECOND, 10, 50, 1);
+        assert!(
+            s.orders
+                .values()
+                .any(|o| o.symbol == "S" && o.price == Some(101 * P))
+        );
+        // F bid improves to 101 -> mid_F 101.5, the S ask quote reprices to
+        // 102 while the passive hedge keeps resting at the book best 101
+        packet(
+            &mut s,
+            &mut p,
+            &[
+                ev(base + 35 * SECOND + SECOND / 2, 0, 70, 'B', 1, 101, 10),
+                ev(base + 35 * SECOND + SECOND / 2, 1, 60, 'B', 1, 99, 100),
+            ],
+        );
+        // an aggressor lifting 4 at 101 now fills only the hedge
+        hit_s_ask(&mut s, &mut p, base + 36 * SECOND, 13, 51, 101, 4);
+        assert_eq!(p.rt[1].known, -4);
+        let hedge_rem: i64 = p
+            .live
+            .values()
+            .filter(|o| o.role == Role::Hedge)
+            .map(|o| o.remaining)
+            .sum();
+        assert_eq!(hedge_rem, -6, "4 of the 10 hedge lots filled");
+        // timeout: cancel the rest, then market-take only the remainder
+        let mut market_qty = 0i64;
+        for (sec, id) in [(40, 60), (41, 70), (42, 80), (43, 90)] {
+            books(
+                &mut s,
+                &mut p,
+                base + sec * SECOND,
+                id,
+                (100, 102),
+                (99, 101),
+            );
+            market_qty += s
+                .orders
+                .values()
+                .filter(|o| o.symbol == "S" && o.side == Side::Sell && o.price.is_none())
+                .map(|o| o.qty)
+                .sum::<i64>();
+        }
+        assert_eq!(market_qty, 6);
+        assert_eq!(p.rt[1].known, -10);
+        assert_eq!(p.exposure(&Ctx { state: &mut s }), 0);
     }
 }
