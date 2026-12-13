@@ -86,8 +86,10 @@ $PY python/scripts/build_settlement_cny.py            # CNY settlement days conf
   `QR_VOL_N_TRADES` forces a uniform N); `vol.cb_feature_cols(n)`
   gives the matching CB feature names. `QR_VOL_QUICK=1` shrinks the
   compute budget (restarts/iterations/seeds) for a weak PC;
-  `QR_VOL_{EGARCH,HAWKES,HMM}_STARTS`, `QR_VOL_CATB_{ITERS,SEEDS}`
-  override each knob.
+  `QR_VOL_{EGARCH,HAWKES,HMM}_STARTS`, `QR_VOL_CATB_{ITERS,SEEDS,TRAIN_DAYS}`
+  override each knob. `vol/08_final.ipynb` is the single end-to-end
+  validation (fit_models already warm-starts recursions overnight and
+  clips forecasts to train quantiles; DM gates get BH q-values).
 - Never build features for 2025-01-03/06/08/22 on the local store (other data).
 
 ## Devin agent setup
