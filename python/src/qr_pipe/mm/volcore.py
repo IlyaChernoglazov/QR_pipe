@@ -78,6 +78,14 @@ def _ewma_fc_at(r: np.ndarray, i_rows: np.ndarray, lam: float,
     return n * after, h_last
 
 
+# Lambda grid for ewma_vertox_fit: the Vertox 0.70..0.999 grid plus a
+# log-spaced tail in (1 - lam) up to 0.99999. On the trade clock the
+# optimum half-life can exceed ~700 trades (ln(0.5)/ln(lam)), i.e. lam
+# well above 0.999 -- the plain grid kept pinning its ceiling.
+EWMA_GRID = np.r_[np.linspace(0.70, 0.999, 100),
+                  1 - np.geomspace(1e-3, 1e-5, 41)[1:]]
+
+
 def ewma_vertox_fit(r_days: list[np.ndarray],
                     i_days: list[np.ndarray],
                     y_days: list[np.ndarray],
@@ -96,7 +104,7 @@ def ewma_vertox_fit(r_days: list[np.ndarray],
     (diagnostic — ~1 means the scaling-free EWMA is calibrated).
     """
     if grid is None:
-        grid = np.linspace(0.70, 0.999, 100)
+        grid = EWMA_GRID
     flat = np.concatenate([np.asarray(r, float) for r in r_days]) \
         if r_days else np.array([1.0])
     init = float(warm_r0) if warm_r0 is not None \
