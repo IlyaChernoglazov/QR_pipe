@@ -1293,6 +1293,46 @@ def mz_ols(y: np.ndarray, h: np.ndarray) -> dict:
     return {"mz_a": float(a), "mz_b": float(b), "mz_r2": float(r ** 2)}
 
 
+def avail_rows(i_rows: np.ndarray, n: int) -> np.ndarray:
+    """Delayed-feedback schedule for forward-window targets.
+
+    Row j's target RV_n covers trades i_j+1..i_j+n, so it is known only
+    once trade i_j+n has printed: avail[j] = first row k with
+    i_k >= i_j + n (len(i_rows) if the window outlives the frame).
+    Feed to combine.*_combine(avail=...) / aci_band(avail=...)."""
+    i_rows = np.asarray(i_rows, dtype=np.int64)
+    return np.searchsorted(i_rows, i_rows + int(n), side="left")
+
+
+def aci_band(s: np.ndarray, avail: np.ndarray | None = None,
+             alpha0: float = 0.10, gamma: float = 0.01,
+             window: int = 2000, warm: int = 50
+             ) -> tuple[np.ndarray, np.ndarray]:
+    """Adaptive conformal radius on nonconformity scores s (log-scale).
+
+    Row t emits Q_t = quantile(scores of rows j with avail[j] <= t,
+    1 - alpha_t) over the last `window` of them; alpha is updated with
+    err_j = s_j > Q_j only once s_j is observable (avail[j]).
+    avail=None -> legacy one-step feedback. Returns (Q, err) with
+    Q = inf / err = False during warm-up."""
+    s = np.asarray(s, float)
+    T = len(s)
+    av = np.arange(1, T + 1) if avail is None else np.asarray(avail)
+    Q = np.full(T, np.inf)
+    alpha, hist, k = alpha0, [], 0
+    for t in range(T):
+        while k < T and av[k] <= t:
+            if np.isfinite(s[k]):
+                hist.append(s[k])
+                e = float(s[k] > Q[k]) if np.isfinite(Q[k]) else alpha0
+                alpha = min(max(alpha + gamma * (alpha0 - e), 0.01), 0.5)
+            k += 1
+        if len(hist) >= warm:
+            Q[t] = float(np.quantile(hist[-window:], 1 - alpha))
+    err = np.isfinite(Q) & np.isfinite(s) & (s > Q)
+    return Q, err
+
+
 def dm_stat(loss_a: np.ndarray, loss_b: np.ndarray, lag: int = 1) -> float:
     """Diebold-Mariano t on paired loss differences, Newey-West lag `lag`."""
     d = np.asarray(loss_a) - np.asarray(loss_b)
