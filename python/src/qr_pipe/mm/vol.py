@@ -205,21 +205,24 @@ def asof_last(src_ts: np.ndarray, src_val: np.ndarray,
     return out
 
 
-def mkt_var_series(tr: pl.DataFrame, lam: float = 0.94
+def mkt_var_series(tr: pl.DataFrame, lam: float = 0.94,
+                   init_var: float | None = None
                    ) -> tuple[np.ndarray, np.ndarray]:
     """Market-volatility series of a reference instrument: EWMA variance
     state h_t at each of ITS trades (uses trades < t -- causal for any
     row stamped t). Returns (ts, h) ready for asof_last joins into
     another instrument's decision rows / trade sequence.
 
-    Note: the burn-in h_0 = var(all r of the day) is a day-level
-    constant, so the first ~1/(1-lam) seeds carry a microscopic
-    look-ahead (rel ~1e-6); after the burn-in the series is strictly
-    causal."""
+    ``init_var`` (optional): starting variance state. Pass the previous
+    day's terminal variance (or the previous day's variance of ref
+    returns) to make the series strictly causal end-to-end; the default
+    h_0 = var(all r of the day) is a day-level constant, so the first
+    ~1/(1-lam) seeds carry a microscopic look-ahead (rel ~1e-6)."""
     r = np.asarray(tr["r"], float)
-    init = float(np.nanvar(r[np.isfinite(r)])) \
-        if np.isfinite(r).any() else 1.0
-    h = ewma_forecast([r], lam, init)[0]
+    if init_var is None:
+        init_var = float(np.nanvar(r[np.isfinite(r)])) \
+            if np.isfinite(r).any() else 1.0
+    h = ewma_forecast([r], lam, float(init_var))[0]
     return tr["ts"].to_numpy(), h
 
 
@@ -495,7 +498,22 @@ def cb_features(cfg: MMConfig, day: str, symbol: str,
                 n: int = N_TRADES,
                 prev_day: str | None = None,
                 sessions: tuple | None = None) -> pl.DataFrame:
+    """Loader wrapper around cb_features_frame: pulls the day's trade
+    frame and packet state from the cache/store and builds the
+    decision-row feature matrix."""
+    tr, _ = day_frames(cfg, day, symbol, prev_day=prev_day,
+                       sessions=sessions)
+    pk = data.load_packets(cfg, day, symbol, PK_FEAT_COLS)
+    return cb_features_frame(tr, pk, n)
+
+
+def cb_features_frame(tr: pl.DataFrame, pk: pl.DataFrame | None,
+                      n: int = N_TRADES) -> pl.DataFrame:
     """Phase-2b decision-row feature matrix for nonlinear forecasters.
+
+    Pure function of the trade frame ``tr`` (build_day output) and the
+    packet-state frame ``pk`` (PK_FEAT_COLS columns, may be None/empty) --
+    no store access, safe for truncation checks.
 
     Rows = feature_rows() decision rows (target ``rv``, plus ``r_h``,
     ``dur_s``, ``mid_t``). All features are causal (ts <= ts_i):
@@ -509,8 +527,6 @@ def cb_features(cfg: MMConfig, day: str, symbol: str,
       signed_volume_10s, trade_count_10s, rv_10s, aggr_buy_share
                          -- packet state, asof last packet with ts <= t_i
     """
-    tr, _ = day_frames(cfg, day, symbol, prev_day=prev_day,
-                       sessions=sessions)
     rows = feature_rows(tr, n)
     if rows.height == 0:
         return rows
@@ -539,8 +555,7 @@ def cb_features(cfg: MMConfig, day: str, symbol: str,
     feats["vol_trail"] = trail(cs_vol, n) / n
     feats["buy_share"] = trail(cs_buy, n) / n
 
-    pk = data.load_packets(cfg, day, symbol, PK_FEAT_COLS)
-    if pk.height:
+    if pk is not None and pk.height:
         pts = pk["ts_ns"].cast(pl.Int64).to_numpy()
         j = np.clip(np.searchsorted(pts, rows["t"].to_numpy(),
                                     "right") - 1, 0, None)
@@ -829,6 +844,24 @@ def folds(days: list[str], train: int = 10, test: int = 5,
     return out
 
 
+@njit(cache=True)
+def _ewma_path(r, lam, h0):
+    """EWMA variance recursion on one return array.
+
+    h[t] = state BEFORE observing r[t]; NaN r leaves the state
+    unchanged. Returns (h, h_last) with h_last = state after the last
+    finite r (overnight carry / warming also uses this: run it on the
+    warm array and keep only h_last)."""
+    h = np.empty(len(r))
+    hp = h0
+    for t in range(len(r)):
+        h[t] = hp
+        rt = r[t]
+        if np.isfinite(rt):
+            hp = lam * hp + (1 - lam) * rt ** 2
+    return h, hp
+
+
 def ewma_forecast(r_by_day: list[np.ndarray], lam: float,
                   init_var: float,
                   warm_r: list[np.ndarray] | None = None
@@ -842,16 +875,10 @@ def ewma_forecast(r_by_day: list[np.ndarray], lam: float,
     instead of init_var (overnight state carry-over)."""
     out = []
     for d, r in enumerate(r_by_day):
-        h = np.full(len(r), np.nan)
         hp = float(init_var)
         if warm_r is not None and warm_r[d] is not None:
-            for rt in warm_r[d]:
-                if np.isfinite(rt):
-                    hp = lam * hp + (1 - lam) * rt ** 2
-        for t in range(len(r)):
-            h[t] = hp
-            if np.isfinite(r[t]):
-                hp = lam * hp + (1 - lam) * r[t] ** 2
+            _, hp = _ewma_path(np.asarray(warm_r[d], float), lam, hp)
+        h, _ = _ewma_path(np.asarray(r, float), lam, hp)
         out.append(h)
     return out
 

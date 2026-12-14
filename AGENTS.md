@@ -107,6 +107,12 @@ metrics `swap_carry_metrics`; validated days persist to
   override each knob. `vol/08_final.ipynb` is the single end-to-end
   validation (fit_models already warm-starts recursions overnight and
   clips forecasts to train quantiles; DM gates get BH q-values).
+- `vol/09_core.ipynb` supersedes 08 (08's ARCOR/ACI numbers were inflated by
+  a feedback look-ahead): NAIVE past-N RV baseline, Vertox EWMA (QLIKE lambda
+  grid, no scale), CATB on EWMA baseline, NGBoost LogNormal, Mondrian
+  conformal + ACI with delayed feedback (`vol.avail_rows`), truncation
+  leakage check (`volcore.truncation_check`, must be exactly 0). Knobs:
+  `QR_VOL_TRAIN_DAYS` (10), `QR_VOL_CB_MAXROWS`, `QR_VOL_NGB_{ITERS,MAXROWS}`.
 - Never build features for 2025-01-03/06/08/22 on the local store (other data).
 
 ## Devin agent setup
