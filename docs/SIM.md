@@ -497,6 +497,68 @@ foreign-currency-quoted legs.
 a basis TWAP with opposite-leg take-hedging (e.g. a perpetual future against
 its spot underlying).
 
+## `swap_carry`: edge-driven physical CNY carry + swap trap
+
+Edge-driven variant of the carry idea: instead of a fixed per-weekday target,
+`swap_carry` measures the day's funding from the observable basis and decides
+the carry direction itself. Per `[params]`:
+
+```toml
+perp = "CNYRUBF"
+group = "CNYRUB"                # [spot_groups.CNYRUB] with tod/tom/swap
+carry_cny = 10000000            # CNY notional of a full carry position
+allow_reverse = false           # also sell swap + long perp when swap is rich
+min_edge = 0.0005               # RUB/CNY edge needed to carry
+funding_k1 = 0.0                # constant subtracted from the observed basis
+db_forecast = 0.0               # E[dB] overnight basis drift forecast
+basis_start = "10:00:00"
+basis_end = "18:45:00"          # f_hat = time-weighted (F - TOM) basis here
+decide_at = "17:15:00"          # funding is ~fully observable by then
+flat_by = "17:40:00"            # due CNY flattened via TOD before this
+roll_by = "18:30:00"            # kept CNY rolled via the swap before this
+max_vd_span = 1                 # never roll into a >N-day value-date gap
+trap = true                     # passive swap bid at parity - trap_offset
+trap_offset = 0.001
+trap_requote_ticks = 1
+trap_scalp = false              # resell trap fills at parity same-day
+trap_use_inventory = true       # delivered-bucket CNY can also be trapped
+trap_start = "10:00:00"
+trap_end = "17:50:00"
+entry = "tom"                   # or "tod_swap" (fresh CNY also via the trap)
+max_child_cny = 2000000         # per-child chunk; perp children use perp lots
+slice_ns = 5000000000
+```
+
+At `decide_at` the strategy computes `f_hat` — the intraday time-weighted
+`mid(CNYRUBF) - mid(CNYRUB_TOM)` basis over `[basis_start, basis_end)` minus
+`funding_k1` — then `edge_long = f_hat - swap_ask - db_forecast` and
+`edge_short = swap_bid - f_hat + db_forecast` (executable book prices, not
+mids). `edge_long > min_edge` sets `want = +carry_cny`; `edge_short >
+min_edge` with `allow_reverse` sets `want = -carry_cny`. If the TOM value
+date is further than `max_vd_span` days out, `want` is forced to 0 (Friday
+and pre-holiday gaps pay N days of swap points for one funding, so the carry
+never crosses them).
+
+Three sliced programs then enforce the ledger: (a) due-today CNY goes to
+zero — sold/bought via TOD before `flat_by` when flat, or rolled through the
+swap in whole swap lots before `roll_by` when carrying; (b) the TOM
+value-date bucket moves to `want` via TOM (or via the trap flow with
+`entry = "tod_swap"`); (c) the perp tracks `-total_spot_cny / perp_lot` on
+every tick, so net CNY exposure stays within one child chunk.
+
+While `trap` is on and inside `[trap_start, trap_end)`, a resting swap bid
+sits at `(TOM_mid - TOD_mid) - trap_offset`, sized to the deliverable CNY
+(today's due bucket plus, with `trap_use_inventory`, the delivered bucket);
+it never crosses the offer and is cancelled once `want <= 0`. A fill is a
+roll priced below parity; with `trap_scalp` the filled volume is re-offered
+at parity until `trap_end`. Decisions, slices, trap placements/fills,
+rejections and end-of-day ledgers go to `strategy_log.parquet`; undelivered
+CNY lands in `deliveries.parquet`.
+
+`swap_carry_metrics` in `qr_pipe.backtest` gives the per-variant table
+(daily MTM attribution, per-leg volumes, trap fills, deliveries) matching
+this strategy's log kinds.
+
 ## Python
 
 ```python

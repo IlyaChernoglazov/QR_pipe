@@ -132,6 +132,7 @@ _STORE = Path(r"C:/QR_pipe/store")
 _CALENDAR = Path(r"C:/QR_pipe/moex_schedule.json")
 _FUNDING_CNYRUBF = _REPO / "config" / "funding" / "CNYRUBF.json"
 _FUNDING_TOM_CARRY = _REPO / "config" / "funding" / "CNYRUB_TOM_carry.json"
+_SETTLEMENT_CNY = _REPO / "config" / "settlement" / "CNY.json"
 _LOT_CNY = {"CNYRUBF": 1000, "CNYRUB_TOM": 1}
 _MSK_TZ = dt.timezone(dt.timedelta(hours=3))
 
@@ -256,6 +257,143 @@ def pair_config(
     }
 
 
+def swap_carry_config(
+    start: str,
+    end: str,
+    *,
+    carry_cny: int = 10_000_000,
+    min_edge: float = 0.0005,
+    funding_k1: float = 0.0,
+    db_forecast: float = 0.0,
+    basis_start: str = "10:00:00",
+    basis_end: str = "18:45:00",
+    decide_at: str = "17:15:00",
+    flat_by: str = "17:40:00",
+    roll_by: str = "18:30:00",
+    max_vd_span: int = 1,
+    allow_reverse: bool = False,
+    entry: str = "tom",
+    trap: bool = True,
+    trap_offset: float = 0.001,
+    trap_requote_ticks: int = 1,
+    trap_scalp: bool = False,
+    trap_use_inventory: bool = True,
+    trap_start: str = "10:00:00",
+    trap_end: str = "17:50:00",
+    max_child_cny: int = 2_000_000,
+    slice_ns: int = 5_000_000_000,
+    latency_ms: float = 1.0,
+    queue_position: float = 1.0,
+    swap_fee_bps: float = 0.08,
+    fees: dict | None = None,
+    **params,
+) -> dict:
+    """Config dict for sim.run() of a swap_carry physical CNY carry run.
+
+    Universe: CNYRUBF (perp hedge) + the CNYRUB spot group (TOD/TOM/swap),
+    physically booked by value date via config/settlement/CNY.json.
+
+    Each day at `decide_at` the strategy computes edge = f_hat - swap_price
+    - E[dB]: f_hat is the intraday time-weighted (CNYRUBF - CNYRUB_TOM) basis
+    over [basis_start, basis_end) minus `funding_k1` (the observable part of
+    the day's funding), E[dB] = `db_forecast`. edge > min_edge buys
+    `carry_cny` CNY via TOM (or via the swap trap with entry="tod_swap") and
+    shorts the perp; edge < -min_edge with allow_reverse does the mirror.
+    CNY due today is flattened via TOD by `flat_by` when the target is flat,
+    else rolled through the swap before `roll_by` (never into a value-date
+    gap longer than max_vd_span days -- kills the Friday/points carry).
+
+    While `trap` is on, a passive swap BID rests at (TOM-TOD parity mid -
+    trap_offset) inside [trap_start, trap_end) against deliverable CNY --
+    a fill is a roll priced below parity. trap_scalp additionally posts the
+    resale offer at parity after each fill.
+
+    swap_fee_bps: MOEX TOD/TOM swap commission as bps of the CNY notional
+    (~0.0007 RUB/1000 CNY ~= 0.08 bps), charged on both sides.
+    """
+    if entry not in ("tom", "tod_swap"):
+        raise ValueError(f"invalid entry {entry!r}")
+    lat = int(latency_ms * 1_000_000)
+    fx = ["CNY000000TOD", "CNYRUB_TOM", "CNYRUBTODTOM"]
+    p = {
+        "perp": "CNYRUBF",
+        "group": "CNYRUB",
+        "carry_cny": int(carry_cny),
+        "allow_reverse": bool(allow_reverse),
+        "min_edge": float(min_edge),
+        "funding_k1": float(funding_k1),
+        "db_forecast": float(db_forecast),
+        "basis_start": basis_start,
+        "basis_end": basis_end,
+        "decide_at": decide_at,
+        "flat_by": flat_by,
+        "roll_by": roll_by,
+        "max_vd_span": int(max_vd_span),
+        "trap": bool(trap),
+        "trap_offset": float(trap_offset),
+        "trap_requote_ticks": int(trap_requote_ticks),
+        "trap_scalp": bool(trap_scalp),
+        "trap_use_inventory": bool(trap_use_inventory),
+        "trap_start": trap_start,
+        "trap_end": trap_end,
+        "entry": entry,
+        "max_child_cny": int(max_child_cny),
+        "slice_ns": int(slice_ns),
+    }
+    p.update(params)
+    return {
+        "store": str(_STORE),
+        "out": str(_STORE),
+        "market": "futures",
+        "start": start,
+        "end": end,
+        "symbols": ["CNYRUBF"] + fx,
+        "strategy": "swap_carry",
+        "calendar": str(_CALENDAR),
+        "section_map": str(_REPO / "config" / "instruments-map.toml"),
+        "order_latency_ns": lat,
+        "cancel_latency_ns": lat,
+        "md_latency_ns": lat,
+        "fill_latency_ns": lat,
+        "flatten": "none",
+        "bar": "1s",
+        "symbol_markets": {s: "fx" for s in fx},
+        "lot_sizes": {"CNYRUBF": 1000},
+        "symbol_qty_step": {
+            "CNY000000TOD": 1000,
+            "CNYRUB_TOM": 1000,
+            "CNYRUBTODTOM": 100_000,
+        },
+        "symbol_max_position": {s: 1_000_000_000 for s in ["CNYRUBF"] + fx},
+        "symbol_max_order_qty": {
+            "CNYRUBF": 500,
+            "CNY000000TOD": 1_000_000,
+            "CNYRUB_TOM": 1_000_000,
+            "CNYRUBTODTOM": 1_000_000,
+        },
+        "spot_groups": {
+            "CNYRUB": {
+                "tod": "CNY000000TOD",
+                "tom": "CNYRUB_TOM",
+                "swap": "CNYRUBTODTOM",
+                "settlement": str(_SETTLEMENT_CNY),
+                "on_delivery": "record",
+            }
+        },
+        "funding": {"CNYRUBF": str(_FUNDING_CNYRUBF)},
+        "queue_position": queue_position,
+        "fees": fees
+        or {
+            "futures": {"maker_bps": 0.0, "taker_bps": 0.44},
+            "fx": {"maker_bps": 0.0, "taker_bps": 0.45},
+        },
+        "symbol_fees": {
+            "CNYRUBTODTOM": {"maker_bps": swap_fee_bps, "taker_bps": swap_fee_bps}
+        },
+        "params": p,
+    }
+
+
 def run_variants(configs: dict, workers: int = 3, reuse: bool = True) -> dict:
     """Run {name: config} in parallel via sim.run, returning {name: run_dir}.
 
@@ -286,14 +424,20 @@ def run_variants(configs: dict, workers: int = 3, reuse: bool = True) -> dict:
 
 def _load_tables(run_dir):
     out = {}
-    for name in ("fills", "orders", "positions", "strategy_log", "funding"):
+    for name in (
+        "fills", "orders", "positions", "strategy_log", "funding", "deliveries"
+    ):
         fp = Path(run_dir) / f"{name}.parquet"
         if fp.exists():
             df = pl.read_parquet(fp)
-            out[name] = df.with_columns(
-                pl.from_epoch("ts_ns", time_unit="ns")
-                .dt.convert_time_zone(MSK)
-                .alias("ts")
+            out[name] = (
+                df.with_columns(
+                    pl.from_epoch("ts_ns", time_unit="ns")
+                    .dt.convert_time_zone(MSK)
+                    .alias("ts")
+                )
+                if "ts_ns" in df.columns
+                else df
             )
     import json as _json
 
@@ -373,7 +517,12 @@ def _trade_days(pos: pl.DataFrame, start: str | None, end: str | None) -> list:
 
 
 def _daily_attribution(
-    t: dict, mark_time: str, start: str | None, end: str | None
+    t: dict,
+    mark_time: str,
+    start: str | None,
+    end: str | None,
+    lots: dict | None = None,
+    fund_map: dict | None = None,
 ) -> pl.DataFrame:
     """Per trading day PnL attribution.
 
@@ -383,7 +532,15 @@ def _daily_attribution(
     marks), resid. Funding rows are attributed to the mark window containing
     their ts -- the 18:50 accrual lands after the 18:45 mark, so day d's
     funding shows up in day d+1, exactly as the pnl_net diff sees it.
+
+    `lots`: {symbol: CNY per qty unit}; `fund_map`: {symbol: output column}
+    for funding.parquet rows (defaults cover the F/TOM pair runs).
     """
+    lots = lots or dict(_LOT_CNY)
+    fund_map = fund_map or {
+        "CNYRUBF": "funding_perp",
+        "CNYRUB_TOM": "funding_tom",
+    }
     pos, fills, funding = t["positions"], t["fills"], t.get("funding")
     hh, mm = map(int, mark_time.split(":"))
     w = pos.filter(
@@ -407,14 +564,14 @@ def _daily_attribution(
         (r["day"], r["symbol"]): r
         for r in marks.iter_rows(named=True)
     }
-    lot = {"CNYRUBF": 1000.0, "CNYRUB_TOM": 1.0}
+    lot = lots
     rows = []
     prev = None
     for day in days_all:
         cur = {s: mk.get((day, s)) for s in lot}
         if day in scope:
             rec = {"day": day, "pnl_trades": 0.0, "pnl_inventory": 0.0,
-                   "funding_perp": 0.0, "funding_tom": 0.0, "net": 0.0}
+                   "net": 0.0, **{c: 0.0 for c in fund_map.values()}}
             for sym, m in cur.items():
                 if m is None:
                     continue
@@ -454,8 +611,7 @@ def _daily_attribution(
                     if "fee" in funding.columns
                     else pl.col("amount").alias("amt")
                 ).filter(pl.col("trading_day") == str(day))
-                for sym, col in (("CNYRUBF", "funding_perp"),
-                                 ("CNYRUB_TOM", "funding_tom")):
+                for sym, col in fund_map.items():
                     rec[col] = float(
                         fw.filter(pl.col("symbol") == sym)["amt"].sum()
                     )
@@ -465,8 +621,7 @@ def _daily_attribution(
             rec["resid"] = rec["net"] - (
                 rec["pnl_trades"]
                 + rec["pnl_inventory"]
-                + rec["funding_perp"]
-                + rec["funding_tom"]
+                + sum(rec[c] for c in fund_map.values())
             )
             rows.append(rec)
         prev = cur
@@ -556,6 +711,130 @@ def metrics(
                     float(pos_f["position"].abs().max() * 1000) / 1e6, 1
                 ),
                 "last_pair_m": round(float(pos_f["position"][-1] * 1000) / 1e6, 2),
+            }
+        )
+    return pl.DataFrame(rows)
+
+
+_SWAP_CARRY_LOTS = {
+    "CNYRUBF": 1000.0,
+    "CNY000000TOD": 1.0,
+    "CNYRUB_TOM": 1.0,
+    "CNYRUBTODTOM": 1.0,
+}
+
+
+def swap_carry_metrics(
+    runs: dict,
+    mark_time: str = "18:45",
+    start: str | None = None,
+    end: str | None = None,
+) -> pl.DataFrame:
+    """Per-variant summary for swap_carry runs (physical CNY carry).
+
+    Same daily MTM attribution as metrics() but with the four-leg universe:
+    every symbol's fills/marks count into pnl_trades/pnl_inventory, perp
+    funding is the only funding column. Extra columns: per-leg traded CNY
+    volume, trap fills (passive swap bids hit), decided long/short days,
+    forced deliveries (CNY still due at day end -- should be 0).
+    """
+    import numpy as np
+
+    fund_map = {"CNYRUBF": "funding_perp"}
+    rows = []
+    for name, d in runs.items():
+        t = _load_tables(Path(d))
+        s = t["summary"]
+        fills = t["fills"]
+        slog = t.get("strategy_log")
+        deliveries = t.get("deliveries")
+        funding = t.get("funding")
+        vol = fills.with_columns(
+            (
+                pl.col("qty")
+                * pl.col("symbol")
+                .replace_strict(_SWAP_CARRY_LOTS, default=1.0)
+            ).alias("cny")
+        )
+        leg_v = {
+            leg: float(
+                vol.filter(pl.col("symbol") == sym)["cny"].sum()
+            )
+            / 1e6
+            for leg, sym in (
+                ("perp", "CNYRUBF"),
+                ("tod", "CNY000000TOD"),
+                ("tom", "CNYRUB_TOM"),
+                ("swap", "CNYRUBTODTOM"),
+            )
+        }
+        trap_fills = (
+            slog.filter(pl.col("kind") == "trap_fill") if slog is not None
+            else pl.DataFrame()
+        )
+        decided = (
+            slog.filter(pl.col("kind") == "decide")["value"].to_list()
+            if slog is not None
+            else []
+        )
+        daily = _daily_attribution(
+            t, mark_time, start, end,
+            lots=_SWAP_CARRY_LOTS, fund_map=fund_map,
+        )
+        resid_max = (
+            float(daily["resid"].abs().max()) if len(daily) else 0.0
+        )
+        print(f"[{name}] attribution max|resid| = {resid_max:.1f} RUB")
+        pnl = daily["net"].to_numpy()
+        cum = pnl.cumsum()
+        dd = float((cum - np.maximum.accumulate(cum)).min()) if len(cum) else 0.0
+        pos_f = t["positions"].filter(pl.col("symbol") == "CNYRUBF")
+
+        rows.append(
+            {
+                "run": name,
+                "gross": round(s["pnl_gross"], 0),
+                "fees": round(s["fees"], 0),
+                "funding": round(
+                    float(funding["amount"].sum())
+                    if funding is not None else 0.0, 0
+                ),
+                "net": round(float(daily["net"].sum()), 0),
+                "net_engine_end": round(s["pnl_net"], 0),
+                "pnl_trades": round(float(daily["pnl_trades"].sum()), 0),
+                "pnl_inventory": round(float(daily["pnl_inventory"].sum()), 0),
+                "funding_perp": round(float(daily["funding_perp"].sum()), 0),
+                "days": len(pnl),
+                "days+": int((pnl > 0).sum()) if len(pnl) else 0,
+                "d_mean": round(float(pnl.mean()), 0) if len(pnl) else 0.0,
+                "d_sd": round(float(pnl.std()), 0) if len(pnl) else 0.0,
+                "t": (
+                    round(float(pnl.mean() / pnl.std() * len(pnl) ** 0.5), 2)
+                    if len(pnl) and pnl.std() > 0
+                    else None
+                ),
+                "max_dd": round(dd, 0),
+                "days_long": int(sum(1 for v in decided if v > 0)),
+                "days_short": int(sum(1 for v in decided if v < 0)),
+                "days_flat": int(sum(1 for v in decided if v == 0)),
+                "perp_vol_m": round(leg_v["perp"], 1),
+                "tod_vol_m": round(leg_v["tod"], 1),
+                "tom_vol_m": round(leg_v["tom"], 1),
+                "swap_vol_m": round(leg_v["swap"], 1),
+                "trap_fills": len(trap_fills),
+                "trap_cny_m": round(
+                    float(trap_fills["value"].abs().sum()) / 1e6
+                    if len(trap_fills) else 0.0, 1
+                ),
+                "deliveries": int(s.get("deliveries") or 0),
+                "delivered_m": round(
+                    float(deliveries["cny"].abs().sum()) / 1e6
+                    if deliveries is not None and len(deliveries) else 0.0, 1
+                ),
+                "orders": s["n_orders"],
+                "max_abs_perp_m": round(
+                    float(pos_f["position"].abs().max() * 1000) / 1e6, 1
+                ),
             }
         )
     return pl.DataFrame(rows)

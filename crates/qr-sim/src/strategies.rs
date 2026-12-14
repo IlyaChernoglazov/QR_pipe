@@ -31,6 +31,9 @@ impl Registry {
         registry.register("pair_twap", |c| {
             Ok(Box::new(crate::pair::PairTwap::new(c)?))
         });
+        registry.register("swap_carry", |c| {
+            Ok(Box::new(crate::swapcarry::SwapCarry::new(c)?))
+        });
         registry
     }
     pub fn create(&self, config: &Config) -> Result<Box<dyn Strategy>> {

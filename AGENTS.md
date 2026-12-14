@@ -73,6 +73,23 @@ $PY python/scripts/build_carry_cnyrub_tom.py          # TOM carry file config/fu
 $PY python/scripts/build_settlement_cny.py            # CNY settlement days config/settlement/CNY.json
 ```
 
+## swap_carry backtest (CNY/RUB funding-vs-swap arb)
+
+```sh
+cd python/notebooks/backtests/02_swap_carry
+# 1) validate the 4-leg FX/futures L3 data on the data PC
+$PY -m jupyter nbconvert --to notebook --execute \
+    --ExecutePreprocessor.timeout=-1 --output-dir /c/QR_pipe/_runs/backtests 00_validate.ipynb
+# 2) backtest on the validated days (QR_START/QR_END, QR_CARRY_M envs)
+$PY -m jupyter nbconvert --to notebook --execute \
+    --ExecutePreprocessor.timeout=-1 --output-dir /c/QR_pipe/_runs/backtests 01_backtest.ipynb
+```
+
+Strategy: `crates/qr-sim/src/swapcarry.rs` (docs `docs/SIM.md`
+"swap_carry"); config builder `qr_pipe.backtest.swap_carry_config`,
+metrics `swap_carry_metrics`; validated days persist to
+`store/research/swap_carry/`.
+
 ## Rules
 
 - Notebooks are committed WITHOUT outputs; executed copies go to `_runs/`.

@@ -20,6 +20,7 @@ mod pair;
 mod replay;
 mod signal;
 mod strategies;
+mod swapcarry;
 #[cfg(test)]
 mod tests;
 pub use strategies::Registry;
