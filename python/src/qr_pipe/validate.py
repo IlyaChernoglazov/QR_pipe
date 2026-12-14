@@ -67,13 +67,23 @@ def check_raw(tab, px_bounds: tuple[float, float] | None = None):
     r["systems"] = sorted(set(tab["system"].to_pylist()) - {None})
 
     add, cxl, trd = act == 1, act == 0, act == 2
-    r["add_px_le0"] = int((price[add] <= 0).sum())
+    # price==0 is a valid market order (kept out of the resting levels in
+    # qr-lob). Negative add prices are legitimate when the instrument is
+    # quoted as a signed basis (swap, px_bounds lower bound < 0); otherwise
+    # they are a real problem.
+    allow_neg = bool(px_bounds and px_bounds[0] < 0)
+    # For a signed-basis instrument (swap, px_bounds[0] < 0) both add and
+    # trade prices may legitimately be <= 0 (negative basis, market fill at
+    # zero). For spot/futures they are real problems.
+    r["add_px_lt0"] = int((price[add] < 0).sum())
+    r["add_px_eq0"] = int((price[add] == 0).sum())
     r["add_vol_le0"] = int((vol[add] <= 0).sum())
     r["cxl_vol_le0"] = int((vol[cxl] <= 0).sum())
     r["trade_px_le0"] = int((tp[trd] <= 0).sum())
     r["trade_vol_le0"] = int((vol[trd] <= 0).sum())
     r["trade_tid_neg"] = int((tid[trd] < 0).sum())
-    if r["add_px_le0"] or r["add_vol_le0"] or r["trade_px_le0"]:
+    bad_px = (not allow_neg) and (r["add_px_lt0"] or r["trade_px_le0"])
+    if bad_px or r["add_vol_le0"] or r["trade_vol_le0"]:
         r["issues"].append("nonpositive px/vol")
     r["n_orders"] = int(len(np.unique(oid[add | cxl])))
     r["n_trades"] = int(trd.sum())
