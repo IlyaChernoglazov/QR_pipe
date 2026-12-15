@@ -51,25 +51,38 @@ def _fill_nan(X, fill):
 
 # ------------------------------------------------------------------ fitting
 
+def _base_learner(base, depth, min_leaf, seed):
+    if base == 'catb':
+        from catboost import CatBoostRegressor
+        return CatBoostRegressor(
+            iterations=1, max_depth=depth, min_data_in_leaf=min_leaf,
+            verbose=False, random_seed=seed, thread_count=-1,
+            allow_writing_files=False)
+    from sklearn.tree import DecisionTreeRegressor
+    return DecisionTreeRegressor(max_depth=depth,
+                                 min_samples_leaf=min_leaf)
+
+
 def fit_ngb(X, z, Xv=None, zv=None, dist='laplace', depth=3,
             min_leaf=500, lr=0.03, n_est=1500, minibatch=0.5,
-            es=100, seed=0, verbose=False) -> dict:
+            es=100, seed=0, base='tree', verbose=False) -> dict:
     """Fit one NGBRegressor on (X, z). NaN features -> train medians
     (stored). Early stopping on (Xv, zv) when given (es rounds); else
-    n_est fixed. Returns dict(model, fill, clamp, dist, cfg, best_iter,
-    val_nll, seconds). ``clamp`` = train-predicted scale quantiles
-    [0.5%, 99.5%] -- applied at predict to stop scale explosions."""
+    n_est fixed. ``base``: 'tree' = sklearn decision tree, 'catb' =
+    single-iteration CatBoost oblivious tree (~5x faster per iter on
+    wide matrices). Returns dict(model, fill, clamp, dist, cfg,
+    best_iter, val_nll, seconds). ``clamp`` = train-predicted scale
+    quantiles [0.5%, 99.5%] -- applied at predict to stop scale
+    explosions."""
     from ngboost import NGBRegressor
     from ngboost.scores import LogScore
-    from sklearn.tree import DecisionTreeRegressor
 
     t0 = time.time()
     w = np.isfinite(z)
     fill = np.nanmedian(X[w], axis=0)
     fill = np.where(np.isfinite(fill), fill, 0.0)
     m = NGBRegressor(Dist=get_dist(dist), Score=LogScore,
-                     Base=DecisionTreeRegressor(
-                         max_depth=depth, min_samples_leaf=min_leaf),
+                     Base=_base_learner(base, depth, min_leaf, seed),
                      n_estimators=n_est, learning_rate=lr,
                      minibatch_frac=minibatch, verbose=verbose,
                      random_state=seed)
@@ -96,7 +109,7 @@ def fit_ngb(X, z, Xv=None, zv=None, dist='laplace', depth=3,
     return {'model': m, 'fill': fill, 'clamp': clamp, 'dist': dist,
             'eps_q': eps_q,
             'cfg': {'dist': dist, 'depth': depth, 'min_leaf': min_leaf,
-                    'lr': lr, 'minibatch': minibatch},
+                    'lr': lr, 'minibatch': minibatch, 'base': base},
             'best_iter': best_iter, 'val_nll': val_nll,
             'seconds': time.time() - t0}
 
@@ -115,17 +128,25 @@ def pred_params(fit: dict, X) -> dict:
     return out
 
 
-def tune_ngb(X, z, Xv, zv, grid: list[dict]) -> dict:
+def tune_ngb(X, z, Xv, zv, grid: list[dict], verbose: bool = True,
+             **fitkw) -> dict:
     """Fit each grid config (keys: dist/depth/min_leaf, optional
-    lr/minibatch), pick min validation NLL (LogScore). Returns
+    lr/minibatch), pick min validation NLL (LogScore). ``fitkw`` are
+    extra fit_ngb kwargs (n_est, es, ...). Returns
     {'best': fit dict, 'table': DataFrame(config, val_nll, best_iter,
     seconds)}."""
     rows, best = [], None
-    for cfg in grid:
-        f = fit_ngb(X, z, Xv, zv, **cfg)
+    for ci, cfg in enumerate(grid):
+        t0 = time.time()
+        f = fit_ngb(X, z, Xv, zv, **{**fitkw, **cfg})
         rows.append({'val_nll': f['val_nll'],
                      'best_iter': f['best_iter'],
                      'seconds': f['seconds'], **cfg})
+        if verbose:
+            print(f'    cfg {ci + 1}/{len(grid)} {cfg}: '
+                  f'val_nll={f["val_nll"]:.4f} '
+                  f'iter={f["best_iter"]} [{f["seconds"]:.0f}s]',
+                  flush=True)
         if best is None or f['val_nll'] < best['val_nll']:
             best = f
     tbl = pl.DataFrame(rows).sort('val_nll')
