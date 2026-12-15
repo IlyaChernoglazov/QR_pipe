@@ -113,6 +113,17 @@ metrics `swap_carry_metrics`; validated days persist to
   conformal + ACI with delayed feedback (`vol.avail_rows`), truncation
   leakage check (`volcore.truncation_check`, must be exactly 0). Knobs:
   `QR_VOL_TRAIN_DAYS` (10), `QR_VOL_CB_MAXROWS`, `QR_VOL_NGB_{ITERS,MAXROWS}`.
+- `vol/10_ngb.ipynb` is the tuned-NGB + online-intervals notebook: residual
+  NGB on log EWMA_V residuals (normal/laplace/t3/t5 laws, scale clamped),
+  14-day train window, refit every 3 test days on ALL rows (row caps only
+  for the tuning stage: `QR_NGB_TUNE_ROWS`, `QR_NGB_VALROWS`), `__null__`
+  noise-floor feature for importance sanity. Interval layer `volint.py`:
+  EMP/RAW/CQR_{SYM,ASYM}/QT_ASYM (conformal-PID quantile tracking,
+  `QR_QT_GAMMA`)/NORM_ASYM/NORM_MOND/AGACI, rolling pools `QR_INT_WINDOW`,
+  delayed feedback via `vol.avail_rows`; ACI alpha may go negative
+  (no floor -> widest finite band on bursts). Event/flow features
+  (`min_to_*`, `in_*_win`, `evt_in_hrz`, `em_*`, `em_tox_*`, `upd_rate_10s`)
+  are built in `vol.cb_features_frame`.
 - Never build features for 2025-01-03/06/08/22 on the local store (other data).
 
 ## Devin agent setup

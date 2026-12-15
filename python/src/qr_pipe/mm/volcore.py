@@ -34,6 +34,109 @@ import polars as pl
 from . import vol
 
 
+# ------------------------------------------------------------------ data
+
+def build_core_data(SMP, n_map: dict, mkt_src: dict,
+                    verbose: bool = True) -> tuple:
+    """Shared feature-matrix build for the vol notebooks.
+
+    Per (inst, kept day): decision rows via vol.cb_features (target
+    ``rv`` + causal features), the trade frame, decision-row trade
+    indices, the delayed-feedback schedule avail = vol.avail_rows(i, n),
+    and the 30-min MSK bucket per row. ``mkt_logvar`` = log of the
+    reference instrument's EWMA variance state (vol.mkt_var_series)
+    asof t_i, with a causal init chain: day d starts at the ref's
+    terminal state of the previous kept day; the first day falls back
+    to the variance of the previous partition's ref returns, then to
+    the same-day variance constant (documented residual burn-in).
+
+    Returns (data, mkt, mkt_init, FEATS):
+      data[(inst, d)] = {'rows','tr','i','t','avail','bucket'}
+      mkt[(ref, d)]   = (ts, h) of the ref EWMA series
+      mkt_init[(ref, d)] = numeric init_var actually used that day
+      FEATS[inst]     = cb_feature_cols(n) ∩ columns + ['log_h_ewma']
+    """
+    data = {}
+    for inst, market, sym, d, prev in SMP.items():
+        cfg = SMP.cfg(market)
+        df = vol.cb_features(cfg, d, sym, n=n_map[inst], prev_day=prev)
+        tr, _ = vol.day_frames(cfg, d, sym, prev_day=prev)
+        i_rows = df['i'].to_numpy() if df.height else np.empty(0, np.int64)
+        t = df['t'].to_numpy() if df.height else np.empty(0, np.int64)
+        data[(inst, d)] = {
+            'rows': df, 'tr': tr, 'i': i_rows, 't': t,
+            'avail': vol.avail_rows(i_rows, n_map[inst]),
+            'bucket': ((t + vol.MSK_OFFSET_NS)
+                       // (1800 * vol.NS_PER_S)) % 48,
+        }
+
+    item = {(i2, d): (m2, s2, p) for i2, m2, s2, d, p in SMP.items()}
+    insts = sorted({i2 for i2, _ in data})
+    mkt, mkt_init, ref_state = {}, {}, {}
+    for inst in insts:
+        ref = mkt_src.get(inst)
+        if ref is None:
+            continue
+        for d in SMP.days(ref):
+            if (ref, d) not in data:
+                continue
+            tr_ref = data[(ref, d)]['tr']
+            init = ref_state.get(ref)
+            if init is None:
+                market, sym, prev = item[(ref, d)]
+                if prev:
+                    try:
+                        tr_p, _ = vol.day_frames(SMP.cfg(market), prev,
+                                                 sym, verbose=False)
+                        rp = tr_p['r'].to_numpy()
+                        init = float(np.nanvar(rp[np.isfinite(rp)])) \
+                            if np.isfinite(rp).any() else None
+                    except Exception:
+                        init = None
+            if init is None or not np.isfinite(init):
+                rr = tr_ref['r'].to_numpy()
+                init = float(np.nanvar(rr[np.isfinite(rr)])) \
+                    if np.isfinite(rr).any() else 1.0
+            ts_m, h_m = vol.mkt_var_series(tr_ref, init_var=init)
+            ref_state[ref] = float(h_m[-1]) if len(h_m) else init
+            mkt[(ref, d)] = (ts_m, h_m)
+            mkt_init[(ref, d)] = init
+
+    for (inst, d), v in data.items():
+        ref = mkt_src.get(inst)
+        if v['rows'].height == 0 or (ref, d) not in mkt:
+            continue
+        rts, rh = mkt[(ref, d)]
+        lv = np.log(vol.asof_last(rts, rh, v['rows']['t'].to_numpy()))
+        v['rows'] = v['rows'].with_columns(pl.Series('mkt_logvar', lv))
+
+    feats = {}
+    for inst in insts:
+        cols = vol.cb_feature_cols(n_map[inst])
+        for (i2, d2), v in data.items():
+            if i2 == inst and v['rows'].height:
+                cols = [c for c in cols if c in v['rows'].columns]
+                break
+        feats[inst] = cols + ['log_h_ewma']
+    if verbose:
+        print('features', {k: len(v) for k, v in feats.items()})
+    return data, mkt, mkt_init, feats
+
+
+def ewma_day_preds(fit: dict, r_days: list, i_days: list, n: int,
+                   h0: float | None = None) -> tuple:
+    """EWMA_V forecasts at decision rows of consecutive days, chaining
+    the terminal variance state day by day (overnight carry). Returns
+    (list of forecast arrays, list of terminal states)."""
+    h0 = fit['init'] if h0 is None else h0
+    out, states = [], []
+    for r, i in zip(r_days, i_days):
+        fc, h0 = ewma_vertox_predict(fit, r, i, n, warm_state=h0)
+        out.append(fc)
+        states.append(h0)
+    return out, states
+
+
 # ------------------------------------------------------------------ naive
 
 def naive_past_rv(tr: pl.DataFrame, i_rows: np.ndarray,

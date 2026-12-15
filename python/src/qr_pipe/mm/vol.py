@@ -418,6 +418,32 @@ def day_frames(cfg: MMConfig, day: str, symbol: str,
 
 # ------------------------------------------------------------------ targets
 
+@njit(cache=True)
+def _ewma_seq(x, sg, lam):
+    """Causal EWMA of ``x`` over the trade clock, restarted at each
+    segment boundary. The first finite value of a segment initializes
+    the state; NaN inputs are skipped (state carried)."""
+    m_ = x.shape[0]
+    out = np.full(m_, np.nan)
+    e = 0.0
+    have = False
+    prev = np.int64(-1)
+    for j_ in range(m_):
+        if sg[j_] != prev:
+            have = False
+            prev = sg[j_]
+        v = x[j_]
+        if np.isfinite(v):
+            if not have:
+                e = v
+                have = True
+            else:
+                e = lam * e + (1.0 - lam) * v
+        if have:
+            out[j_] = e
+    return out
+
+
 def feature_rows(tr: pl.DataFrame, n: int = N_TRADES) -> pl.DataFrame:
     """Decision rows on the trade clock: one row per LAST trade of each
     packet. Target RV_n(i) = sum r_j^2 over trades i+1..i+n inside the
@@ -491,7 +517,18 @@ CB_FEATURES = ["flat120", "tint", "ret_trail", "hour_msk",
                "logrv_50", "logrv_100", "logrv_200", "dur_back_s",
                "vol_trail", "buy_share", "spread", "imb_l1", "imb_l5",
                "log_depth_l5", "ofi_sum_10s", "signed_volume_10s",
-               "trade_count_10s", "rv_10s", "aggr_buy_share"]
+               "trade_count_10s", "rv_10s", "aggr_buy_share",
+               "min_day_msk", "trades_since_open",
+               "in_fix_win", "in_cbr_win", "evt_in_hrz",
+               "min_to_1000", "min_to_1530", "min_to_1700",
+               "min_to_1800", "upd_rate_10s",
+               "em_side_f", "em_side_s", "em_svol_f", "em_svol_s",
+               "em_vol_f", "em_vol_s", "em_dt_f", "em_dt_s",
+               "em_tox_f", "em_tox_s",
+               "em_imb1_f", "em_imb1_s", "em_imb5_f", "em_imb5_s",
+               "em_aimb5_f", "em_aimb5_s", "em_sprd_f", "em_sprd_s",
+               "em_ldep_f", "em_ldep_s", "em_ofi_f", "em_ofi_s",
+               "em_tcnt_f", "em_tcnt_s"]
 
 
 def cb_features(cfg: MMConfig, day: str, symbol: str,
@@ -526,6 +563,19 @@ def cb_features_frame(tr: pl.DataFrame, pk: pl.DataFrame | None,
       spread, imb_l1, imb_l5, log_depth_l5, ofi_sum_10s,
       signed_volume_10s, trade_count_10s, rv_10s, aggr_buy_share
                          -- packet state, asof last packet with ts <= t_i
+      min_day_msk      -- continuous minute of day (MSK)
+      in_fix_win       -- inside 10:00-15:30 MSK (spot algo window)
+      in_cbr_win       -- inside 17:00-18:00 MSK (CBR fixing risk)
+      min_to_{1000,1530,1700,1800} -- signed minutes to session events
+      evt_in_hrz       -- 17:00 estimated inside the n-trade horizon
+                         (min_to_1700*60 <= dur_back_s)
+      trades_since_open -- trades since segment start (EWMA staleness)
+      upd_rate_10s     -- packet updates per second, trailing 10s
+      em_{sig}_{f,s}   -- EWMA on the trade clock, hl = 64 / 512 trades:
+                         side (sign imbalance), svol (signed volume),
+                         vol, dt (inter-trade sec), imb1/imb5/aimb5
+                         (book imbalance + |.|), sprd, ldep, ofi, tcnt
+      em_tox_{f,s}     -- |EWMA signed vol| / EWMA vol (VPIN proxy)
     """
     rows = feature_rows(tr, n)
     if rows.height == 0:
@@ -576,6 +626,67 @@ def cb_features_frame(tr: pl.DataFrame, pk: pl.DataFrame | None,
         feats["rv_10s"] = pk["realized_var_10s"].to_numpy().astype(float)[j]
         feats["aggr_buy_share"] = np.where(bag + sag > 0,
                                            bag / (bag + sag), np.nan)
+
+    # ---- calendar / event clock (known in advance -> causal)
+    msk_ns = rows["t"].to_numpy() + MSK_OFFSET_NS
+    min_day = (msk_ns % DAY_NS) / (60.0 * NS_PER_S)
+    feats["min_day_msk"] = min_day
+    feats["in_fix_win"] = ((min_day >= 600.0)
+                           & (min_day < 930.0)).astype(np.float64)
+    feats["in_cbr_win"] = ((min_day >= 1020.0)
+                           & (min_day < 1080.0)).astype(np.float64)
+    feats["min_to_1000"] = 600.0 - min_day
+    feats["min_to_1530"] = 930.0 - min_day
+    feats["min_to_1700"] = 1020.0 - min_day
+    feats["min_to_1800"] = 1080.0 - min_day
+    first_i = np.zeros(int(sg.max()) + 1, np.int64)
+    for s_ in np.unique(sg):
+        first_i[s_] = np.searchsorted(sg, s_)
+    feats["trades_since_open"] = (i - first_i[seg_i]).astype(np.float64)
+    feats["evt_in_hrz"] = (
+        (feats["min_to_1700"] >= 0)
+        & (feats["min_to_1700"] * 60.0
+           <= np.nan_to_num(feats["dur_back_s"], nan=0.0))
+    ).astype(np.float64)
+
+    # ---- flow EWMAs on the trade clock (half-lives 64 / 512 trades)
+    side_f = side.astype(np.float64)
+    vol_f = np.nan_to_num(vol, nan=0.0)
+    dts = np.full(len(ts), np.nan)
+    dts[1:] = (ts[1:] - ts[:-1]) / NS_PER_S
+    dts[1:][sg[1:] != sg[:-1]] = np.nan
+    sig = {"side": side_f, "svol": side_f * vol_f, "vol": vol_f,
+           "dt": np.clip(dts, 0.0, 600.0)}
+    if pk is not None and pk.height:
+        jt = np.searchsorted(pts, ts, "right") - 1
+        ok_t = jt >= 0
+        jc = np.clip(jt, 0, None)
+
+        def _asof(col):
+            return np.where(ok_t, pk[col].to_numpy().astype(float)[jc],
+                            np.nan)
+
+        sig["imb1"] = _asof("imb_l1")
+        sig["imb5"] = _asof("imb_l5")
+        sig["aimb5"] = np.abs(sig["imb5"])
+        sig["sprd"] = _asof("spread")
+        dep = (_asof("depth_bid_l5") + _asof("depth_ask_l5"))
+        sig["ldep"] = np.where(ok_t, np.log1p(np.nan_to_num(dep)),
+                               np.nan)
+        sig["ofi"] = _asof("ofi_sum_10s")
+        sig["tcnt"] = _asof("trade_count_10s")
+        j2 = np.searchsorted(pts, rows["t"].to_numpy(), "right")
+        j1 = np.searchsorted(
+            pts, rows["t"].to_numpy() - 10 * NS_PER_S, "left")
+        feats["upd_rate_10s"] = (j2 - j1) / 10.0
+    for sfx, hl in (("f", 64.0), ("s", 512.0)):
+        lam_ = 0.5 ** (1.0 / hl)
+        em = {k_: _ewma_seq(x, sg, lam_) for k_, x in sig.items()}
+        for k_, v in em.items():
+            feats[f"em_{k_}_{sfx}"] = v[i]
+        feats[f"em_tox_{sfx}"] = (
+            np.abs(em["svol"][i])
+            / np.clip(em["vol"][i], 1e-12, None))
     return rows.hstack(pl.DataFrame(feats))
 
 
