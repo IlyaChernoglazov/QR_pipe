@@ -51,13 +51,13 @@ def _fill_nan(X, fill):
 
 # ------------------------------------------------------------------ fitting
 
-def _base_learner(base, depth, min_leaf, seed):
+def _base_learner(base, depth, min_leaf, seed, max_bin=128):
     if base == 'catb':
         from catboost import CatBoostRegressor
         return CatBoostRegressor(
             iterations=1, max_depth=depth, min_data_in_leaf=min_leaf,
-            verbose=False, random_seed=seed, thread_count=-1,
-            allow_writing_files=False)
+            border_count=max_bin, verbose=False, random_seed=seed,
+            thread_count=-1, allow_writing_files=False)
     from sklearn.tree import DecisionTreeRegressor
     return DecisionTreeRegressor(max_depth=depth,
                                  min_samples_leaf=min_leaf)
@@ -65,7 +65,8 @@ def _base_learner(base, depth, min_leaf, seed):
 
 def fit_ngb(X, z, Xv=None, zv=None, dist='laplace', depth=3,
             min_leaf=500, lr=0.03, n_est=1500, minibatch=0.5,
-            es=100, seed=0, base='tree', verbose=False) -> dict:
+            es=100, seed=0, base='tree', max_bin=128,
+            verbose=False) -> dict:
     """Fit one NGBRegressor on (X, z). NaN features -> train medians
     (stored). Early stopping on (Xv, zv) when given (es rounds); else
     n_est fixed. ``base``: 'tree' = sklearn decision tree, 'catb' =
@@ -82,7 +83,8 @@ def fit_ngb(X, z, Xv=None, zv=None, dist='laplace', depth=3,
     fill = np.nanmedian(X[w], axis=0)
     fill = np.where(np.isfinite(fill), fill, 0.0)
     m = NGBRegressor(Dist=get_dist(dist), Score=LogScore,
-                     Base=_base_learner(base, depth, min_leaf, seed),
+                     Base=_base_learner(base, depth, min_leaf, seed,
+                                        max_bin),
                      n_estimators=n_est, learning_rate=lr,
                      minibatch_frac=minibatch, verbose=verbose,
                      random_state=seed)
@@ -109,7 +111,8 @@ def fit_ngb(X, z, Xv=None, zv=None, dist='laplace', depth=3,
     return {'model': m, 'fill': fill, 'clamp': clamp, 'dist': dist,
             'eps_q': eps_q,
             'cfg': {'dist': dist, 'depth': depth, 'min_leaf': min_leaf,
-                    'lr': lr, 'minibatch': minibatch, 'base': base},
+                    'lr': lr, 'minibatch': minibatch, 'base': base,
+                    'max_bin': max_bin},
             'best_iter': best_iter, 'val_nll': val_nll,
             'seconds': time.time() - t0}
 
