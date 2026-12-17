@@ -521,7 +521,8 @@ CB_FEATURES = ["flat120", "tint", "ret_trail", "hour_msk",
                "min_day_msk", "trades_since_open",
                "in_fix_win", "in_cbr_win", "evt_in_hrz",
                "min_to_1000", "min_to_1530", "min_to_1700",
-               "min_to_1800", "upd_rate_10s",
+               "min_to_1800", "min_after_1530", "min_after_1800",
+               "upd_rate_10s",
                "em_side_f", "em_side_s", "em_svol_f", "em_svol_s",
                "em_vol_f", "em_vol_s", "em_dt_f", "em_dt_s",
                "em_tox_f", "em_tox_s",
@@ -567,6 +568,8 @@ def cb_features_frame(tr: pl.DataFrame, pk: pl.DataFrame | None,
       in_fix_win       -- inside 10:00-15:30 MSK (spot algo window)
       in_cbr_win       -- inside 17:00-18:00 MSK (CBR fixing risk)
       min_to_{1000,1530,1700,1800} -- signed minutes to session events
+      min_after_{1530,1800}        -- minutes PAST the event boundary
+                                      (0 before it) -- post-fixing decay
       evt_in_hrz       -- 17:00 estimated inside the n-trade horizon
                          (min_to_1700*60 <= dur_back_s)
       trades_since_open -- trades since segment start (EWMA staleness)
@@ -639,6 +642,8 @@ def cb_features_frame(tr: pl.DataFrame, pk: pl.DataFrame | None,
     feats["min_to_1530"] = 930.0 - min_day
     feats["min_to_1700"] = 1020.0 - min_day
     feats["min_to_1800"] = 1080.0 - min_day
+    feats["min_after_1530"] = np.clip(min_day - 930.0, 0.0, None)
+    feats["min_after_1800"] = np.clip(min_day - 1080.0, 0.0, None)
     first_i = np.zeros(int(sg.max()) + 1, np.int64)
     for s_ in np.unique(sg):
         first_i[s_] = np.searchsorted(sg, s_)

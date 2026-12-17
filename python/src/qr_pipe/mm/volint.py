@@ -73,6 +73,14 @@ def _aci(a, target, err, gamma):
     return min(max(a + gamma * (target - err), _A_LO), _A_HI)
 
 
+def _aci2(a, target, err, g_up, g_dn):
+    """ACI integrator with asymmetric step sizes: g_up on a miss (band
+    widens fast), g_dn on a hit (band narrows slowly). g_up=g_dn=gamma
+    recovers the symmetric _aci."""
+    g = g_up if err >= 0.5 else g_dn
+    return min(max(a + g * (target - err), _A_LO), _A_HI)
+
+
 # ------------------------------------------------------------- static bands
 
 def emp_band(log_h, z_train, alpha=ALPHA):
@@ -94,7 +102,7 @@ def raw_band(params: dict, log_h, ppf_fn, alpha=ALPHA):
 
 def cqr_aci(q_lo, q_hi, ly, avail, state=None, mode='asym',
             gamma=GAMMA, alpha=ALPHA, W=W_DEF, min_pool=MIN_POOL,
-            raw_lo=None, raw_hi=None):
+            raw_lo=None, raw_hi=None, g_up=None, g_dn=None):
     """Conformalized quantile regression with ACI, on CQR scores.
 
     mode='sym': s = max(q_lo-ly, ly-q_hi), one alpha, band widened by
@@ -105,6 +113,10 @@ def cqr_aci(q_lo, q_hi, ly, avail, state=None, mode='asym',
     ly = np.asarray(ly, float)
     av = _check_avail(avail)
     T = len(ly)
+    if g_up is None:
+        g_up = gamma
+    if g_dn is None:
+        g_dn = gamma
     if state is None or not state:
         state = {'mode': mode}
         if mode == 'sym':
@@ -126,18 +138,19 @@ def cqr_aci(q_lo, q_hi, ly, avail, state=None, mode='asym',
                     _pool_add(state['P'], s_, W)
                     if np.isfinite(em_lo[k]):
                         e = float(ly[k] < em_lo[k] or ly[k] > em_hi[k])
-                        state['a'] = _aci(state['a'], alpha, e, gamma)
+                        state['a'] = _aci2(state['a'], alpha, e,
+                                           g_up, g_dn)
                 else:
                     _pool_add(state['PL'], q_lo[k] - ly[k], W)
                     _pool_add(state['PH'], ly[k] - q_hi[k], W)
                     if np.isfinite(em_lo[k]):
-                        state['a_lo'] = _aci(
+                        state['a_lo'] = _aci2(
                             state['a_lo'], alpha / 2,
-                            float(ly[k] < em_lo[k]), gamma)
+                            float(ly[k] < em_lo[k]), g_up, g_dn)
                     if np.isfinite(em_hi[k]):
-                        state['a_hi'] = _aci(
+                        state['a_hi'] = _aci2(
                             state['a_hi'], alpha / 2,
-                            float(ly[k] > em_hi[k]), gamma)
+                            float(ly[k] > em_hi[k]), g_up, g_dn)
             k += 1
         if mode == 'sym':
             Q = _pool_kth(state['P'], 1 - state['a'], min_pool)
@@ -159,7 +172,7 @@ def cqr_aci(q_lo, q_hi, ly, avail, state=None, mode='asym',
 
 def norm_aci(loc, scale, log_h, ly, avail, state=None, mode='asym',
              gamma=GAMMA, alpha=ALPHA, W=W_DEF, min_pool=MIN_POOL,
-             raw_lo=None, raw_hi=None):
+             raw_lo=None, raw_hi=None, g_up=None, g_dn=None):
     """ACI on NORMALIZED scores z = (ly - log_h - loc)/scale.
 
     asym: pools of -z (lower side) and +z (upper side), each at target
@@ -169,6 +182,10 @@ def norm_aci(loc, scale, log_h, ly, avail, state=None, mode='asym',
     lh = np.asarray(log_h, float); ly = np.asarray(ly, float)
     av = _check_avail(avail)
     T = len(ly)
+    if g_up is None:
+        g_up = gamma
+    if g_dn is None:
+        g_dn = gamma
     z = (ly - lh - loc) / np.clip(sc, 1e-12, None)
     if state is None or not state:
         state = {'mode': mode}
@@ -190,18 +207,18 @@ def norm_aci(loc, scale, log_h, ly, avail, state=None, mode='asym',
                     _pool_add(state['P'], abs(z[k]), W)
                     e = float(np.isfinite(lo[k])
                               and (z[k] < z_lo_em[k] or z[k] > z_hi_em[k]))
-                    state['a'] = _aci(state['a'], alpha, e, gamma)
+                    state['a'] = _aci2(state['a'], alpha, e, g_up, g_dn)
                 else:
                     _pool_add(state['PL'], -z[k], W)
                     _pool_add(state['PH'], z[k], W)
                     if np.isfinite(z_lo_em[k]):
-                        state['a_lo'] = _aci(state['a_lo'], alpha / 2,
-                                             float(z[k] < z_lo_em[k]),
-                                             gamma)
+                        state['a_lo'] = _aci2(state['a_lo'], alpha / 2,
+                                              float(z[k] < z_lo_em[k]),
+                                              g_up, g_dn)
                     if np.isfinite(z_hi_em[k]):
-                        state['a_hi'] = _aci(state['a_hi'], alpha / 2,
-                                             float(z[k] > z_hi_em[k]),
-                                             gamma)
+                        state['a_hi'] = _aci2(state['a_hi'], alpha / 2,
+                                              float(z[k] > z_hi_em[k]),
+                                              g_up, g_dn)
             k += 1
         if mode == 'sym':
             Q = _pool_kth(state['P'], 1 - state['a'], min_pool)
@@ -226,7 +243,7 @@ def norm_aci(loc, scale, log_h, ly, avail, state=None, mode='asym',
 
 def qt_aci(q_lo, q_hi, ly, avail, state=None, gamma=0.02, alpha=ALPHA,
            kappa=1.0, icap=30.0, min_pool=30, raw_lo=None, raw_hi=None,
-           W=None):
+           W=None, r_up=1.0, r_dn=1.0):
     """Conformal PID / quantile tracking on CQR scores, one-sided per
     tail (asymmetric).
 
@@ -246,7 +263,9 @@ def qt_aci(q_lo, q_hi, ly, avail, state=None, gamma=0.02, alpha=ALPHA,
     on rows whose emitted bound was live (post warm-up) -- warm rows
     fall back to the raw band and only feed s_hat. ``W`` accepted (and
     ignored) for signature compatibility with the pool methods.
-    Returns (lo, hi, info, state)."""
+    r_up/r_dn rescale the tracker step on misses vs hits
+    (r_up > r_dn = widen fast, narrow slow). Returns (lo, hi, info,
+    state)."""
     q_lo = np.asarray(q_lo, float); q_hi = np.asarray(q_hi, float)
     ly = np.asarray(ly, float)
     av = _check_avail(avail)
@@ -277,9 +296,11 @@ def qt_aci(q_lo, q_hi, ly, avail, state=None, gamma=0.02, alpha=ALPHA,
                     if np.isfinite(used):
                         eta = gamma * max(state[sh], 1e-8)
                         err = float(s_ > used)
-                        state['Q' + suf] += eta * (err - a2)
+                        mult = r_up if err >= 0.5 else r_dn
+                        state['Q' + suf] += mult * eta * (err - a2)
                         state['I' + suf] = min(max(
-                            state['I' + suf] + err - a2, -icap), icap)
+                            state['I' + suf] + mult * (err - a2),
+                            -icap), icap)
             k += 1
         if state['n_l'] >= min_pool:
             eta = gamma * max(state['sh_l'], 1e-8)
@@ -298,7 +319,7 @@ def qt_aci(q_lo, q_hi, ly, avail, state=None, gamma=0.02, alpha=ALPHA,
 
 def pit_aci(u, params, log_h, avail, ppf_fn, state=None,
             gamma=GAMMA, alpha=ALPHA, W=W_DEF, min_pool=MIN_POOL,
-            raw_lo=None, raw_hi=None):
+            raw_lo=None, raw_hi=None, g_up=None, g_dn=None):
     """Online PIT recalibration (fixes bias AND scale miscalibration).
 
     u: PIT of each row, u_j = F_j(ly_j - log_h_j) (nan if unknown);
@@ -312,6 +333,10 @@ def pit_aci(u, params, log_h, avail, ppf_fn, state=None,
     u = np.asarray(u, float); lh = np.asarray(log_h, float)
     av = _check_avail(avail)
     T = len(u)
+    if g_up is None:
+        g_up = gamma
+    if g_dn is None:
+        g_dn = gamma
     if state is None or not state:
         state = {'PU': _pool(), 'a_lo': alpha / 2, 'a_hi': alpha / 2}
     lv_lo = np.full(T, np.nan); lv_hi = np.full(T, np.nan)
@@ -322,11 +347,13 @@ def pit_aci(u, params, log_h, avail, ppf_fn, state=None,
             if np.isfinite(uk):
                 _pool_add(state['PU'], min(max(uk, 1e-9), 1 - 1e-9), W)
                 if np.isfinite(lv_lo[k]):
-                    state['a_lo'] = _aci(state['a_lo'], alpha / 2,
-                                         float(uk < lv_lo[k]), gamma)
+                    state['a_lo'] = _aci2(state['a_lo'], alpha / 2,
+                                          float(uk < lv_lo[k]),
+                                          g_up, g_dn)
                 if np.isfinite(lv_hi[k]):
-                    state['a_hi'] = _aci(state['a_hi'], alpha / 2,
-                                         float(uk > lv_hi[k]), gamma)
+                    state['a_hi'] = _aci2(state['a_hi'], alpha / 2,
+                                          float(uk > lv_hi[k]),
+                                          g_up, g_dn)
             k += 1
         n = len(state['PU']['srt'])
         if n >= min_pool:

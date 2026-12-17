@@ -217,3 +217,29 @@ def test_mondrian_causal_and_bucket_coverage():
     lo2, hi2, _, _ = _mond(lh, loc, sc, ly2, avail, bucket)
     np.testing.assert_array_equal(lo[:t0 + 1], lo2[:t0 + 1])
     np.testing.assert_array_equal(hi[:t0 + 1], hi2[:t0 + 1])
+
+
+def test_aci_asymmetric_speed():
+    """g_up > g_dn: a miss burst must push the band wider than the
+    symmetric update; after the burst the band must not collapse."""
+    lh, loc, sc, ly, avail, _ = _mk(T=4000, seed=11)
+    qlo = lh + loc - 1.6 * sc; qhi = lh + loc + 1.6 * sc
+    ly[2000:2600] = qhi[2000:2600] + 3.0          # 600-row miss burst
+    kw = dict(mode='asym', gamma=0.01)
+    lo_s, hi_s, _, _ = volint.cqr_aci(qlo, qhi, ly, avail, **kw)
+    lo_a, hi_a, _, _ = volint.cqr_aci(qlo, qhi, ly, avail,
+                                    g_up=0.05, g_dn=0.002, **kw)
+    # inside the burst the asymmetric ACI is strictly wider
+    assert np.median(hi_a[2500:2600] - hi_s[2500:2600]) > 0.05
+    # right after the burst, symmetric shrinks faster -> asym stays wider
+    assert np.median(hi_a[2650:2700] - hi_s[2650:2700]) >= -1e-9
+
+
+def test_qt_asymmetric_step():
+    lh, loc, sc, ly, avail, _ = _mk(T=3000, seed=12)
+    qlo = lh + loc - 1.6 * sc; qhi = lh + loc + 1.6 * sc
+    ly[1500:] = qhi[1500:] + 3.0
+    _, hi_s, _, _ = volint.qt_aci(qlo, qhi, ly, avail)
+    _, hi_a, _, _ = volint.qt_aci(qlo, qhi, ly, avail,
+                                  r_up=2.0, r_dn=0.5)
+    assert np.median(hi_a[-200:] - hi_s[-200:]) > 0.5
