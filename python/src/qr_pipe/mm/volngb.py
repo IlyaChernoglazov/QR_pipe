@@ -175,8 +175,30 @@ def refit_full(best: dict, X_all, z_all,
 
 def feature_importances(fit: dict, cols: list[str]) -> pl.DataFrame:
     """Tidy frame of ngboost feature_importances_ (one row per
-    (param, feature))."""
-    fi = np.asarray(fit['model'].feature_importances_)
+    (param, feature)).
+
+    ngboost.feature_importances_ only works for sklearn DecisionTree
+    base learners and returns None for CatBoost bases, so for a CatBoost
+    base we aggregate the per-parameter importances of every booster the
+    same way (weighted by boost scalings), mapping the column-subsampled
+    importances back onto the full feature axis.
+    """
+    model = fit['model']
+    fi = model.feature_importances_
+    if fi is None:
+        n_feat = len(cols)
+        bms = model.base_models
+        n_params = len(bms[0])
+        acc = np.zeros((n_params, n_feat))
+        wsum = np.zeros(n_params)
+        for bm, s, col_idx in zip(bms, model.scalings, model.col_idxs):
+            for pi, m in enumerate(bm):
+                imp = np.asarray(m.get_feature_importance(), float)
+                acc[pi, col_idx] += s * imp
+                wsum[pi] += s
+        acc /= wsum[:, None]
+        fi = acc
+    fi = np.asarray(fi)
     params = ['loc', 'scale'][:fi.shape[0]]
     return pl.DataFrame(
         {'param': np.repeat(params, len(cols)),
