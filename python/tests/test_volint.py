@@ -243,3 +243,24 @@ def test_qt_asymmetric_step():
     _, hi_a, _, _ = volint.qt_aci(qlo, qhi, ly, avail,
                                   r_up=2.0, r_dn=0.5)
     assert np.median(hi_a[-200:] - hi_s[-200:]) > 0.5
+
+
+def test_ma_rv_baseline():
+    """Trailing time-MA of realized RV: pool = revealed rows within
+    the last t_eq_s; warm rows emit NaN; future never leaks."""
+    from qr_pipe.mm import vol as _vol
+    T = 300
+    t = np.arange(T, dtype=np.int64) * _vol.NS_PER_S   # 1s spacing
+    avail = np.minimum(np.arange(T) + 2, T)            # reveal +2 rows
+    rng = np.random.RandomState(3)
+    rv = np.exp(rng.randn(T) * 0.1)
+    m, q10, q90, warm, st = _vol.ma_rv_baseline(t, avail, rv, 30.0,
+                                              warm=5)
+    assert warm[0] and not warm[-1]
+    i = 200
+    np.testing.assert_allclose(m[i], rv[i - 30:i - 1].mean(),
+                               rtol=1e-9)
+    rv2 = rv.copy(); rv2[avail > 250] += 10
+    m2 = _vol.ma_rv_baseline(t, avail, rv2, 30.0, warm=5)[0]
+    np.testing.assert_array_equal(np.nan_to_num(m[:251]),
+                                  np.nan_to_num(m2[:251]))

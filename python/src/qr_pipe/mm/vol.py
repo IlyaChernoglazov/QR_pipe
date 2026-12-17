@@ -49,6 +49,7 @@ import math
 import json
 import os
 import time
+import collections
 from datetime import date as _date
 from pathlib import Path
 
@@ -1445,6 +1446,51 @@ def avail_rows(i_rows: np.ndarray, n: int) -> np.ndarray:
     Feed to combine.*_combine(avail=...) / aci_band(avail=...)."""
     i_rows = np.asarray(i_rows, dtype=np.int64)
     return np.searchsorted(i_rows, i_rows + int(n), side="left")
+
+
+def ma_rv_baseline(t: np.ndarray, avail: np.ndarray, rv: np.ndarray,
+                   t_eq_s: float, warm: int = 20, state: dict | None = None,
+                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray,
+                              np.ndarray, dict]:
+    """Trailing time-window moving average of realized RV -- the dumb
+    benchmark for the NGB pipeline.
+
+    At decision row i the forecast pools rv_j of rows j whose forward
+    window already closed (avail[j] <= i) and whose timestamp lies
+    within the last ``t_eq_s`` seconds. Emits (mean, q10, q90) of that
+    pool in RV units; rows with fewer than ``warm`` pool points emit
+    NaN and are flagged warm. ``state`` carries revealed (t, rv)
+    points across days -- rows whose avail never fired during a day
+    are auto-revealed at function end (their window outlived the day,
+    so next day they are known)."""
+    t = np.asarray(t, np.int64); rv = np.asarray(rv, float)
+    av = np.asarray(avail, np.int64)
+    T = len(rv)
+    if state is None or not state:
+        state = {'tq': collections.deque(), 'vq': collections.deque()}
+    tq, vq = state['tq'], state['vq']
+    mean = np.full(T, np.nan); q10 = np.full(T, np.nan)
+    q90 = np.full(T, np.nan); warm_f = np.ones(T, bool)
+    k = 0
+    cut = np.int64(t_eq_s * NS_PER_S)
+    for i in range(T):
+        while k < T and av[k] <= i:
+            if np.isfinite(rv[k]):
+                tq.append(t[k]); vq.append(rv[k])
+            k += 1
+        lim = t[i] - cut
+        while tq and tq[0] < lim:
+            tq.popleft(); vq.popleft()
+        if len(vq) >= warm:
+            v = np.fromiter(vq, float)
+            mean[i] = v.mean()
+            q10[i], q90[i] = np.quantile(v, [0.10, 0.90])
+            warm_f[i] = False
+    while k < T:          # windows outliving the day reveal overnight
+        if np.isfinite(rv[k]):
+            tq.append(t[k]); vq.append(rv[k])
+        k += 1
+    return mean, q10, q90, warm_f, state
 
 
 def aci_band(s: np.ndarray, avail: np.ndarray | None = None,
