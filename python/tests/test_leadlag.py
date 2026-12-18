@@ -1,0 +1,87 @@
+import numpy as np
+import pytest
+
+from qr_pipe.mm import leadlag as LL
+
+MS = LL.MS
+
+
+def _poisson_times(rng, rate_per_s, T_s):
+    n = rng.poisson(rate_per_s * T_s)
+    return np.sort(rng.integers(0, int(T_s * 1e9), n)).astype(np.int64)
+
+
+def _sample(path_t, path_x, t):
+    idx = np.searchsorted(path_t, t, "right") - 1
+    return path_x[np.maximum(idx, 0)]
+
+
+@pytest.mark.parametrize("lag_ms", [0, 3, -3, 17, -40])
+def test_hy_matches_brute(lag_ms):
+    rng = np.random.default_rng(1)
+    tA = np.sort(rng.choice(200_000_000, 120, replace=False)).astype(np.int64)
+    tB = np.sort(rng.choice(200_000_000, 90, replace=False)).astype(np.int64)
+    rA, rB = rng.normal(size=120), rng.normal(size=90)
+    lag = lag_ms * MS
+    assert LL.hy_cov(tA, rA, tB, rB, lag) == pytest.approx(
+        LL.hy_cov_brute(tA, rA, tB, rB, lag), abs=1e-9)
+
+
+def _lead_pair(seed, theta_ms):
+    rng = np.random.default_rng(seed)
+    T = 3600.0
+    pt = np.arange(0, int(T * 1e9), 10 * MS, dtype=np.int64)
+    px = np.cumsum(rng.normal(0, 1e-5, len(pt)))
+    tA = _poisson_times(rng, 2.0, T)
+    tB = _poisson_times(rng, 2.0, T)
+    xA = _sample(pt, px, tA)
+    xB = _sample(pt, px, tB - theta_ms * MS)    # B = path delayed
+    rA = np.r_[0, np.diff(xA)] * 1e4
+    rB = np.r_[0, np.diff(xB)] * 1e4
+    return [(tA, rA)], [(tB, rB)]
+
+
+def test_synthetic_lead_detected():
+    A, B = _lead_pair(7, 200)
+    lags = LL.lag_grid_ns()
+    s = LL.lead_lag_summary(LL.hy_profile(A, B, lags))
+    assert s["theta_ms"] == 200
+    assert s["llr"] > 1
+    s2 = LL.lead_lag_summary(LL.hy_profile(B, A, lags))
+    assert s2["theta_ms"] == -200
+    assert s2["llr"] < 1
+
+
+def test_independent_small_corr():
+    rng = np.random.default_rng(3)
+    blocks = []
+    for _ in range(2):
+        t = _poisson_times(rng, 2.0, 3600)
+        blocks.append([(t, rng.normal(size=len(t)))])
+    p = LL.hy_profile(blocks[0], blocks[1], LL.lag_grid_ns())
+    assert np.abs(p["corr"].to_numpy()).max() < 0.1
+
+
+def test_intersect_and_blocks():
+    ia = np.array([[0, 10], [20, 30]])
+    ib = np.array([[5, 25]])
+    assert LL.intersect(ia, ib).tolist() == [[5, 10], [20, 25]]
+    t = np.array([1, 6, 8, 21, 29], dtype=np.int64)
+    lm = np.log(np.array([1.0, 1.1, 1.2, 1.3, 1.4]))
+    br = LL.block_returns(t, lm, LL.intersect(ia, ib))
+    assert [len(x[0]) for x in br] == [2, 1]
+    assert br[0][1][0] == 0.0
+
+
+def test_gravitation_follower():
+    rng = np.random.default_rng(5)
+    n = 20000
+    a = np.cumsum(rng.normal(0, 1e-5, n))
+    b = np.empty(n)
+    b[0] = a[0]
+    for i in range(1, n):                     # B closes 30% of gap per s
+        b[i] = b[i - 1] + 0.3 * (a[i - 1] - b[i - 1]) + rng.normal(0, 2e-6)
+    g = LL.gravitation([a], [b], horizons_s=(1,), halflife_s=1e9)
+    r = g.row(0, named=True)
+    assert r["slope_b"] > 0 and r["t_b"] > 5
+    assert r["share_b"] > 0.8

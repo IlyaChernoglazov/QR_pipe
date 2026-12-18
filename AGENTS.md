@@ -61,6 +61,10 @@ $PY -m jupyter nbconvert --to notebook --execute \
 # 06_market_regimes_usdrubf.ipynb / 06_market_regimes_si.ipynb / 07
 ```
 
+Master plan (whole market maker, stages S0-S9, gates): `research/MM_MASTER_PLAN.md`.
+Two-PC workflow: this PC = dev + quick smoke on the local store (~23 CNY days
+Oct-2025); push to GitHub; full multi-quarter runs happen on the data PC.
+Everything must be env-driven (dates/instruments/budgets), no hardcoded paths.
 Docs: `docs/MM_RESEARCH.md` (mm pipeline), `docs/RESEARCH.md`, `docs/SYNC.md`,
 `docs/SIM.md` (event-driven simulator).
 
@@ -119,11 +123,22 @@ metrics `swap_carry_metrics`; validated days persist to
   for the tuning stage: `QR_NGB_TUNE_ROWS`, `QR_NGB_VALROWS`), `__null__`
   noise-floor feature for importance sanity. Interval layer `volint.py`:
   EMP/RAW/CQR_{SYM,ASYM}/QT_ASYM (conformal-PID quantile tracking,
-  `QR_QT_GAMMA`)/NORM_ASYM/NORM_MOND/AGACI, rolling pools `QR_INT_WINDOW`,
+  `QR_QT_GAMMA`)/NORM_ASYM/NORM_MOND, rolling pools `QR_INT_WINDOW`,
   delayed feedback via `vol.avail_rows`; ACI alpha may go negative
   (no floor -> widest finite band on bursts). Event/flow features
   (`min_to_*`, `in_*_win`, `evt_in_hrz`, `em_*`, `em_tox_*`, `upd_rate_10s`)
   are built in `vol.cb_features_frame`.
+- S0 frozen vol output: `$PY python/scripts/freeze_vol.py --version vN
+  --gates research/vol/S0_gates_vN.json` turns the nb10 export
+  (`QR_VOL_EXPORT`) into `store/research/vol/frozen/vN/` ({inst}.parquet with
+  `sigma2_trade`, `rv_lo/rv_hi` (RAW 90%), `horizon_s` + RUN_METADATA).
+  Downstream MM stages read only the frozen dir.
+- S1 atlas: `mm/10_atlas.ipynb` then `mm/11_leadlag.ipynb` (same
+  `QR_ATLAS_OUT`, default `C:/QR_pipe/_runs/atlas`); scope via
+  `QR_VOL_INSTRUMENTS`, `QR_START/QR_END` or `QR_MM_DATES`,
+  `QR_VOL_SESSIONS` (atlas default all three), `QR_LL_PAIRS`,
+  `QR_LL_LAGS_MS`, `QR_LL_BASIS_HL_S`. Fees: `config/fees/cny.toml`
+  (`QR_FEES`). Local smoke: `QR_MM_DATES=2025-10-21,2025-10-22`.
 - Never build features for 2025-01-03/06/08/22 on the local store (other data).
 
 ## Devin agent setup

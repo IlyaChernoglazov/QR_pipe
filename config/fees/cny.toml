@@ -1,0 +1,23 @@
+# MOEX fees for the CNY market-making universe, fraction of notional.
+# Source: user (2026-12-18). Maker = passive fill, taker = aggressive fill.
+# Exchange fees for inefficient orders / MM programmes: not included yet.
+
+[CNYRUB_TOM]
+market = "fx"
+maker = 0.0
+taker = 0.000045   # 0.0045%
+
+[CNY000000TOD]
+market = "fx"
+maker = 0.0
+taker = 0.000045   # 0.0045%
+
+[CNYRUBF]
+market = "futures"
+maker = 0.0
+taker = 0.000044   # 0.0044%
+
+[CR]               # family: CRZ5, CRH6, ...
+market = "futures"
+maker = 0.0
+taker = 0.000044   # 0.0044%
