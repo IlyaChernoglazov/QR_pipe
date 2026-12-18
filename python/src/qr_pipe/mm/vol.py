@@ -1506,6 +1506,68 @@ def ma_rv_baseline(t: np.ndarray, avail: np.ndarray, rv: np.ndarray,
     return mean, q10, q90, warm_f, state
 
 
+def mid_rv_grid(t_g: np.ndarray, mid_g: np.ndarray, win_pts: int,
+                min_frac: float = 0.5) -> np.ndarray:
+    """Trailing realized variance on a uniform time grid: sum of
+    squared one-step log-mid changes over the last ``win_pts`` grid
+    steps. Steps with a missing/gapped mid are excluded; a grid point
+    emits NaN until at least ``min_frac * win_pts`` valid returns lie
+    inside its window."""
+    r2 = np.diff(np.log(mid_g)) ** 2
+    ok = np.isfinite(r2)
+    C = np.r_[0.0, np.cumsum(np.where(ok, r2, 0.0))]
+    N = np.r_[0, np.cumsum(ok)]
+    n = len(mid_g)
+    rv = np.full(n, np.nan)
+    k = np.arange(win_pts, n)
+    c = N[k] - N[k - win_pts]
+    good = c >= max(1, int(win_pts * min_frac))
+    rv[k[good]] = (C[k] - C[k - win_pts])[good]
+    return rv
+
+
+def rv_ratio_band(avail: np.ndarray, y: np.ndarray, f: np.ndarray,
+                  win_pts: int = 2000, warm: int = 50,
+                  state: dict | None = None,
+                  ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Dumb conformal band around forecast ``f``: trailing q10/q90 of
+    the revealed ratio ``y_j / f_j`` (avail[j] <= i, last ``win_pts``
+    points). Band = f_i * [q10, q90]; rows before ``warm`` pool points
+    emit NaN and are flagged. ``state`` carries the ratio pool across
+    days; unrevealed rows are auto-revealed at function end."""
+    y = np.asarray(y, float); f = np.asarray(f, float)
+    av = np.asarray(avail, np.int64)
+    T = len(y)
+    if state is None or not state:
+        state = {'q': collections.deque()}
+    dq = state['q']
+    lo = np.full(T, np.nan); hi = np.full(T, np.nan)
+    wf = np.ones(T, bool)
+    k = 0
+    for i in range(T):
+        while k < T and av[k] <= i:
+            r = y[k] / f[k] if (np.isfinite(y[k]) and np.isfinite(f[k])
+                                and f[k] > 0) else np.nan
+            if np.isfinite(r) and r > 0:
+                dq.append(r)
+            k += 1
+        while len(dq) > win_pts:
+            dq.popleft()
+        if len(dq) >= warm:
+            q = np.quantile(np.fromiter(dq, float), [0.10, 0.90])
+            lo[i], hi[i] = f[i] * q[0], f[i] * q[1]
+            wf[i] = False
+    while k < T:
+        r = y[k] / f[k] if (np.isfinite(y[k]) and np.isfinite(f[k])
+                            and f[k] > 0) else np.nan
+        if np.isfinite(r) and r > 0:
+            dq.append(r)
+        k += 1
+    while len(dq) > win_pts:
+        dq.popleft()
+    return lo, hi, wf, state
+
+
 def aci_band(s: np.ndarray, avail: np.ndarray | None = None,
              alpha0: float = 0.10, gamma: float = 0.01,
              window: int = 2000, warm: int = 50

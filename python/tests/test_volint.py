@@ -276,3 +276,33 @@ def test_ma_rv_baseline():
                              win_pts=10)[0]
     np.testing.assert_array_equal(np.nan_to_num(m3[:251]),
                                   np.nan_to_num(m4[:251]))
+
+
+def test_mid_rv_grid_and_ratio_band():
+    """mid_rv_grid: trailing sum of squared log-mid diffs on a uniform
+    grid; rv_ratio_band: quantiles of the revealed y/f pool."""
+    from qr_pipe.mm import vol as _vol
+    rng = np.random.RandomState(5)
+    g = np.arange(500, dtype=np.int64) * _vol.NS_PER_S
+    mid = np.exp(np.cumsum(rng.randn(500) * 0.01))
+    rv_g = _vol.mid_rv_grid(g, mid, 100, min_frac=0.5)
+    assert np.isnan(rv_g[:100]).all() and np.isfinite(rv_g[150:]).all()
+    k = 300
+    r2 = np.diff(np.log(mid)) ** 2
+    np.testing.assert_allclose(rv_g[k], r2[k - 100:k].sum(), rtol=1e-9)
+    # gapped mid -> excluded steps -> NaN when coverage < 50%
+    mid2 = mid.copy(); mid2[200:280] = np.nan
+    rv_g2 = _vol.mid_rv_grid(g, mid2, 100, min_frac=0.5)
+    assert np.isnan(rv_g2[280])
+    # ratio band: f=const, y=const -> band covers, warm gated
+    T = 300
+    avail = np.minimum(np.arange(T) + 2, T)
+    y = np.ones(T); f = np.ones(T)
+    lo, hi, w, st = _vol.rv_ratio_band(avail, y, f, win_pts=100,
+                                       warm=10)
+    assert w[0] and not w[-1]
+    np.testing.assert_allclose(lo[-1], 1.0); np.testing.assert_allclose(hi[-1], 1.0)
+    y2 = y.copy(); y2[avail > 250] = 100
+    lo2 = _vol.rv_ratio_band(avail, y2, f, 100, 10)[0]
+    np.testing.assert_array_equal(np.nan_to_num(lo[:251]),
+                                  np.nan_to_num(lo2[:251]))
