@@ -264,3 +264,15 @@ def test_ma_rv_baseline():
     m2 = _vol.ma_rv_baseline(t, avail, rv2, 30.0, warm=5)[0]
     np.testing.assert_array_equal(np.nan_to_num(m[:251]),
                                   np.nan_to_num(m2[:251]))
+    # count-window mode: pool = last win_pts revealed rvs
+    m3, q103, q903, w3, _ = _vol.ma_rv_baseline(
+        t, avail, rv, 0.0, warm=5, win_pts=10)
+    i = 200
+    np.testing.assert_allclose(m3[i], rv[i - 11:i - 1].mean(),
+                               rtol=1e-9)
+    assert not w3[i] and w3[0]
+    rv3 = rv.copy(); rv3[avail > 250] += 10
+    m4 = _vol.ma_rv_baseline(t, avail, rv3, 0.0, warm=5,
+                             win_pts=10)[0]
+    np.testing.assert_array_equal(np.nan_to_num(m3[:251]),
+                                  np.nan_to_num(m4[:251]))

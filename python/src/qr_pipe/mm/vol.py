@@ -1450,19 +1450,25 @@ def avail_rows(i_rows: np.ndarray, n: int) -> np.ndarray:
 
 def ma_rv_baseline(t: np.ndarray, avail: np.ndarray, rv: np.ndarray,
                    t_eq_s: float, warm: int = 20, state: dict | None = None,
+                   win_pts: int = 0,
                    ) -> tuple[np.ndarray, np.ndarray, np.ndarray,
                               np.ndarray, dict]:
-    """Trailing time-window moving average of realized RV -- the dumb
-    benchmark for the NGB pipeline.
+    """Trailing moving average of realized RV -- the dumb benchmark
+    for the NGB pipeline.
 
     At decision row i the forecast pools rv_j of rows j whose forward
-    window already closed (avail[j] <= i) and whose timestamp lies
-    within the last ``t_eq_s`` seconds. Emits (mean, q10, q90) of that
-    pool in RV units; rows with fewer than ``warm`` pool points emit
-    NaN and are flagged warm. ``state`` carries revealed (t, rv)
-    points across days -- rows whose avail never fired during a day
-    are auto-revealed at function end (their window outlived the day,
-    so next day they are known)."""
+    window already closed (avail[j] <= i). Two pool modes:
+
+    - ``win_pts > 0``: the last ``win_pts`` revealed points (count
+      window; adapts to bursty row spacing).
+    - otherwise: points with ``t_j`` within the last ``t_eq_s``
+      seconds (time window).
+
+    Emits (mean, q10, q90) of that pool in RV units; rows with fewer
+    than ``warm`` pool points emit NaN and are flagged warm. ``state``
+    carries revealed (t, rv) points across days -- rows whose avail
+    never fired during a day are auto-revealed at function end (their
+    window outlived the day, so next day they are known)."""
     t = np.asarray(t, np.int64); rv = np.asarray(rv, float)
     av = np.asarray(avail, np.int64)
     T = len(rv)
@@ -1478,9 +1484,13 @@ def ma_rv_baseline(t: np.ndarray, avail: np.ndarray, rv: np.ndarray,
             if np.isfinite(rv[k]):
                 tq.append(t[k]); vq.append(rv[k])
             k += 1
-        lim = t[i] - cut
-        while tq and tq[0] < lim:
-            tq.popleft(); vq.popleft()
+        if win_pts > 0:
+            while len(vq) > win_pts:
+                tq.popleft(); vq.popleft()
+        else:
+            lim = t[i] - cut
+            while tq and tq[0] < lim:
+                tq.popleft(); vq.popleft()
         if len(vq) >= warm:
             v = np.fromiter(vq, float)
             mean[i] = v.mean()
@@ -1490,6 +1500,9 @@ def ma_rv_baseline(t: np.ndarray, avail: np.ndarray, rv: np.ndarray,
         if np.isfinite(rv[k]):
             tq.append(t[k]); vq.append(rv[k])
         k += 1
+    if win_pts > 0:
+        while len(vq) > win_pts:
+            tq.popleft(); vq.popleft()
     return mean, q10, q90, warm_f, state
 
 
