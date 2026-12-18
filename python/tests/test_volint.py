@@ -288,7 +288,7 @@ def test_mid_rv_grid_and_ratio_band():
     rv_g = _vol.mid_rv_grid(g, mid, 100, min_frac=0.5)
     assert np.isnan(rv_g[:100]).all() and np.isfinite(rv_g[150:]).all()
     k = 300
-    r2 = np.diff(np.log(mid)) ** 2
+    r2 = (1e4 * np.diff(np.log(mid))) ** 2
     np.testing.assert_allclose(rv_g[k], r2[k - 100:k].sum(), rtol=1e-9)
     # gapped mid -> excluded steps -> NaN when coverage < 50%
     mid2 = mid.copy(); mid2[200:280] = np.nan

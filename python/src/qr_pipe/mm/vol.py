@@ -1507,13 +1507,14 @@ def ma_rv_baseline(t: np.ndarray, avail: np.ndarray, rv: np.ndarray,
 
 
 def mid_rv_grid(t_g: np.ndarray, mid_g: np.ndarray, win_pts: int,
-                min_frac: float = 0.5) -> np.ndarray:
+                min_frac: float = 0.5, bp: float = 1e4) -> np.ndarray:
     """Trailing realized variance on a uniform time grid: sum of
     squared one-step log-mid changes over the last ``win_pts`` grid
-    steps. Steps with a missing/gapped mid are excluded; a grid point
-    emits NaN until at least ``min_frac * win_pts`` valid returns lie
-    inside its window."""
-    r2 = np.diff(np.log(mid_g)) ** 2
+    steps, in the repo's ``bp``-scaled units (bp=1e4 -> bps^2, same as
+    clocks logmid). Steps with a missing/gapped mid are excluded; a
+    grid point emits NaN until at least ``min_frac * win_pts`` valid
+    returns lie inside its window."""
+    r2 = (bp * np.diff(np.log(mid_g))) ** 2
     ok = np.isfinite(r2)
     C = np.r_[0.0, np.cumsum(np.where(ok, r2, 0.0))]
     N = np.r_[0, np.cumsum(ok)]
