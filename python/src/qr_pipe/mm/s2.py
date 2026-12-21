@@ -241,11 +241,15 @@ def markout_table(mk: pl.DataFrame, by=(), kind: str = "adv") -> pl.DataFrame:
     keys = list(by)
     day_col = pl.col("day") if "day" in mk.columns else pl.lit("all").alias("day")
     mk = mk.with_columns(day_col.alias("_day"))
+    # polars requires >=1 key in group_by; use a sentinel group when `by` is empty
+    gkeys = keys if keys else ["_all"]
+    if not keys:
+        mk = mk.with_columns(pl.lit("all").alias("_all"))
     frames = []
     for col in cols:
         h_ms = int(col[len(kind) + 1 : -2])
         g = mk.filter(pl.col(col).is_finite())
-        stats = g.group_by(keys + ["_day"]).agg(
+        stats = g.group_by(gkeys + ["_day"]).agg(
             pl.col(col).sum().alias("day_sum"),
             pl.col(col).len().alias("day_n"),
             (pl.col(col) * pl.col("qty")).sum().alias("day_xq"),
@@ -255,7 +259,7 @@ def markout_table(mk: pl.DataFrame, by=(), kind: str = "adv") -> pl.DataFrame:
         if n == 0:
             continue
         mean = stats["day_sum"].sum() / n
-        agg = stats.group_by(keys).agg(
+        agg = stats.group_by(gkeys).agg(
             pl.len().alias("n_days"),
             pl.col("day_n").sum().alias("n"),
             pl.col("day_sum").sum().alias("x_sum"),
