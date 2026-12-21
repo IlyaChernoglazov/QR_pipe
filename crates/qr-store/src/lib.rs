@@ -130,7 +130,7 @@ impl Sorter {
         validator: &Validator,
     ) -> Result<PathBuf> {
         ensure!(
-            matches!(market, "stock" | "fx" | "futures"),
+            matches!(market, "stock" | "fx" | "futures" | "synth"),
             "invalid market"
         );
         ensure!(

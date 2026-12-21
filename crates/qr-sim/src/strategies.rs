@@ -34,6 +34,9 @@ impl Registry {
         registry.register("swap_carry", |c| {
             Ok(Box::new(crate::swapcarry::SwapCarry::new(c)?))
         });
+        registry.register("mm_baseline", |c| {
+            Ok(Box::new(crate::mmbase::MmBaseline::new(c)?))
+        });
         registry
     }
     pub fn create(&self, config: &Config) -> Result<Box<dyn Strategy>> {

@@ -6,7 +6,7 @@ use qr_lob::{Book, Depth, Options, Quote};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -15,12 +15,14 @@ use std::{
 
 mod basket;
 mod carry;
+mod mmbase;
 mod output;
 mod pair;
 mod replay;
 mod signal;
 mod strategies;
 mod swapcarry;
+pub mod synth;
 #[cfg(test)]
 mod tests;
 pub use strategies::Registry;
@@ -99,6 +101,10 @@ pub struct Config {
     /// Per-symbol fee override; beats `[fees]` looked up by market.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub symbol_fees: BTreeMap<String, Fees>,
+    /// Fill markout horizons (ns, multiples of 1 ms, strictly increasing);
+    /// when non-empty each fill also lands in markouts.parquet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub markout_horizons_ns: Vec<i64>,
 }
 /// A physical spot group: TOD settles on the trade date, TOM on the next
 /// settlement day, the swap moves CNY between the two value dates.
@@ -188,6 +194,7 @@ impl Default for Config {
             funding_fee_bps: BTreeMap::new(),
             spot_groups: BTreeMap::new(),
             symbol_fees: BTreeMap::new(),
+            markout_horizons_ns: Vec::new(),
         }
     }
 }
@@ -206,7 +213,7 @@ impl Config {
         let end: NaiveDate = self.end.parse()?;
         ensure!(start <= end, "start after end");
         ensure!(
-            matches!(self.market.as_str(), "stock" | "fx" | "futures"),
+            matches!(self.market.as_str(), "stock" | "fx" | "futures" | "synth"),
             "invalid market"
         );
         ensure!(
@@ -264,7 +271,7 @@ impl Config {
                 "symbol_markets outside universe"
             );
             ensure!(
-                matches!(market.as_str(), "stock" | "fx" | "futures"),
+                matches!(market.as_str(), "stock" | "fx" | "futures" | "synth"),
                 "invalid symbol market"
             );
         }
@@ -384,6 +391,13 @@ impl Config {
                 "invalid symbol_fees entry"
             );
         }
+        ensure!(
+            self.markout_horizons_ns
+                .iter()
+                .all(|h| *h >= 0 && h % 1_000_000 == 0)
+                && self.markout_horizons_ns.windows(2).all(|w| w[0] < w[1]),
+            "markout horizons must be non-negative, increasing, 1ms multiples"
+        );
         Ok((start, end))
     }
     pub fn market_of(&self, symbol: &str) -> &str {
@@ -470,7 +484,7 @@ fn session_clock(value: &str, futures: bool) -> Result<i64> {
         clock(value)
     }
 }
-fn window_range(value: &str) -> Result<(i64, i64)> {
+pub(crate) fn window_range(value: &str) -> Result<(i64, i64)> {
     let (start, end) = value
         .split_once('-')
         .context("fallback window must be start-end")?;
@@ -505,7 +519,7 @@ pub(crate) fn time_param(c: &Config, name: &str, default: &str) -> Result<i64> {
         .unwrap_or(default);
     clock(value).with_context(|| format!("invalid {name}"))
 }
-fn midnight(day: NaiveDate) -> i64 {
+pub(crate) fn midnight(day: NaiveDate) -> i64 {
     day.and_hms_opt(0, 0, 0)
         .unwrap()
         .and_utc()
@@ -904,6 +918,18 @@ struct State {
     funding_events: FundingEvents,
     spot: BTreeMap<String, SpotRt>,
     symbol_spot: BTreeMap<String, (String, SpotRole)>,
+    markout_seq: u64,
+    markout_rows: BTreeMap<u64, MarkoutRow>,
+    markout_queues: BTreeMap<(String, usize), VecDeque<(u64, i64)>>,
+    markout_done: BTreeMap<u64, serde_json::Value>,
+    markout_next_out: u64,
+}
+struct MarkoutRow {
+    json: serde_json::Value,
+    open: usize,
+}
+fn markout_column(i: usize, horizons: &[i64]) -> String {
+    format!("mid_{}ms", horizons[i] / 1_000_000)
 }
 impl State {
     fn new(config: Arc<Config>, path: &Path) -> Result<Self> {
@@ -940,13 +966,19 @@ impl State {
                 .iter()
                 .map(|s| (s.clone(), Asset::default()))
                 .collect(),
-            config,
+            config: config.clone(),
             now: 0,
             next_id: 1,
             markets: BTreeMap::new(),
             windows: BTreeMap::new(),
             orders: BTreeMap::new(),
-            output: output::Output::new(path, fx, with_funding, with_spot)?,
+            output: output::Output::new(
+                path,
+                fx,
+                with_funding,
+                with_spot,
+                &config.markout_horizons_ns,
+            )?,
             notifications: Vec::new(),
             rules: BTreeSet::new(),
             seen: BTreeSet::new(),
@@ -960,7 +992,111 @@ impl State {
             day: NaiveDate::MIN,
             spot,
             symbol_spot,
+            markout_seq: 0,
+            markout_rows: BTreeMap::new(),
+            markout_queues: BTreeMap::new(),
+            markout_done: BTreeMap::new(),
+            markout_next_out: 0,
         })
+    }
+    /// Buffer a fill's markout row and register one pending due per horizon.
+    /// `mid_pre` is the asset mark at fill time (pre-packet mid; None -> NaN).
+    fn markout_add(&mut self, fill: &Fill, mid_pre: Option<f64>) -> Result<()> {
+        let seq = self.markout_seq;
+        self.markout_seq += 1;
+        let mut row = json!({
+            "order_id": fill.order_id,
+            "ts_ns": fill.ts_ns,
+            "symbol": fill.symbol,
+            "side": fill.side.as_char().to_string(),
+            "price": fill.price,
+            "qty": fill.qty,
+            "maker": fill.maker,
+            "liquidation": fill.liquidation,
+            "trade_through": fill.trade_through,
+            "mid_pre": mid_pre.unwrap_or(f64::NAN),
+        });
+        for (i, h) in self.config.markout_horizons_ns.iter().enumerate() {
+            let due = fill.ts_ns.checked_add(*h).context("markout due overflow")?;
+            self.markout_queues
+                .entry((fill.symbol.clone(), i))
+                .or_default()
+                .push_back((seq, due));
+            row[markout_column(i, &self.config.markout_horizons_ns)] = json!(f64::NAN);
+        }
+        self.markout_rows.insert(
+            seq,
+            MarkoutRow {
+                json: row,
+                open: self.config.markout_horizons_ns.len(),
+            },
+        );
+        Ok(())
+    }
+    /// Resolve pending horizons of `symbol` whose due compares to `ts`:
+    /// `inclusive` resolves `due <= ts` (post-packet mark), otherwise `due < ts`
+    /// (the mark left by the previous packet).
+    fn markout_resolve(&mut self, symbol: &str, ts: i64, inclusive: bool) -> Result<()> {
+        let mark = self.assets.get(symbol).and_then(|a| a.mark);
+        for i in 0..self.config.markout_horizons_ns.len() {
+            let Some(queue) = self.markout_queues.get_mut(&(symbol.to_owned(), i)) else {
+                continue;
+            };
+            let col = markout_column(i, &self.config.markout_horizons_ns);
+            while let Some(&(seq, due)) = queue.front() {
+                if due < ts || (inclusive && due == ts) {
+                    queue.pop_front();
+                    if let Some(row) = self.markout_rows.get_mut(&seq) {
+                        row.json[col.as_str()] = json!(mark.unwrap_or(f64::NAN));
+                        row.open -= 1;
+                        if row.open == 0 {
+                            let row = self.markout_rows.remove(&seq).unwrap();
+                            self.markout_done.insert(seq, row.json);
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.markout_flush()
+    }
+    /// Censor every still-pending horizon of `symbol` (NaN), e.g. when the
+    /// symbol leaves a tradable phase or at end of day.
+    fn markout_censor(&mut self, symbol: &str) -> Result<()> {
+        for i in 0..self.config.markout_horizons_ns.len() {
+            let Some(queue) = self.markout_queues.remove(&(symbol.to_owned(), i)) else {
+                continue;
+            };
+            let col = markout_column(i, &self.config.markout_horizons_ns);
+            for (seq, _) in queue {
+                if let Some(row) = self.markout_rows.get_mut(&seq) {
+                    row.json[col.as_str()] = json!(f64::NAN);
+                    row.open -= 1;
+                    if row.open == 0 {
+                        let row = self.markout_rows.remove(&seq).unwrap();
+                        self.markout_done.insert(seq, row.json);
+                    }
+                }
+            }
+        }
+        self.markout_flush()
+    }
+    /// Write completed rows in fill order.
+    fn markout_flush(&mut self) -> Result<()> {
+        while self
+            .markout_done
+            .first_key_value()
+            .is_some_and(|(seq, _)| *seq == self.markout_next_out)
+        {
+            let seq = self.markout_next_out;
+            let row = self.markout_done.remove(&seq).unwrap();
+            self.markout_next_out += 1;
+            if let Some(table) = &mut self.output.markouts {
+                table.push(row)?;
+            }
+        }
+        Ok(())
     }
     /// Re-derive tod/tom asset positions from the ledger:
     /// TOD = CNY due today (settlement days only) + delivered bucket,
@@ -1085,11 +1221,13 @@ impl State {
             return Ok(Phase::Closed);
         }
         let market = self.config.market_of(symbol);
-        let section = self.map.section(market, symbol)?;
+        // the section lookup only matters when a calendar resolves it;
+        // calendar-free markets (e.g. "synth") go straight to fallback
         let base = self
             .calendar
             .as_ref()
-            .map(|c| c.phase(section, ts))
+            .map(|c| self.map.section(market, symbol).map(|s| c.phase(s, ts)))
+            .transpose()?
             .transpose();
         let (phase, reason) = match base {
             Ok(Some(p)) => (p, "calendar".to_owned()),
@@ -1250,6 +1388,9 @@ impl State {
             Execution::Maker(print, through) => (true, Some(print), through, false),
             Execution::Taker(liquidation) => (false, None, false, liquidation),
         };
+        // mark at fill time: packets only update marks after completion, so
+        // this is the pre-packet mid used as the markout reference
+        let mid_pre = self.assets.get(&order.symbol).and_then(|a| a.mark);
         ensure!(qty > 0 && qty <= order.remaining, "invalid fill");
         let phase = self.markets[&order.symbol].phase.clone();
         ensure!(phase.is_tradable(), "fill outside tradable phase");
@@ -1360,6 +1501,9 @@ impl State {
         let mut value = serde_json::to_value(&fill)?;
         value["side"] = json!(order.side.as_char().to_string());
         self.output.fills.push(value)?;
+        if !self.config.markout_horizons_ns.is_empty() {
+            self.markout_add(&fill, mid_pre)?;
+        }
         self.notify(Notification::Fill(fill), self.now, &order.symbol)?;
         if order.remaining == 0 && !liquidation {
             self.emit_done(order.id, &order.symbol, "filled")?;
@@ -1845,10 +1989,17 @@ fn complete_packet(state: &mut State, strategy: &mut dyn Strategy, events: &[Eve
         trade.print.aggressor = qr_features::trade_aggressor(&trade.rows)
             .map(|s| if s == 'B' { Side::Buy } else { Side::Sell });
     }
-    let mut touched = BTreeSet::new();
+    // pending markout horizons due strictly before this packet resolve at
+    // the pre-packet mark; dues == ts resolve at the post-packet mark
+    let touched: BTreeSet<String> = events
+        .iter()
+        .map(|e| state.config.symbols[e.symbol as usize].clone())
+        .collect();
+    for symbol in &touched {
+        state.markout_resolve(symbol, ts, false)?;
+    }
     for e in events {
         let symbol = state.config.symbols[e.symbol as usize].clone();
-        touched.insert(symbol.clone());
         if e.action == 0 || e.action == 1 {
             for o in state.orders.values_mut().filter(|o| o.symbol == symbol) {
                 o.ahead.retain(|(id, _)| *id != e.order_id);
@@ -1930,6 +2081,9 @@ fn complete_packet(state: &mut State, strategy: &mut dyn Strategy, events: &[Eve
         if let Some(mid) = state.view(symbol).and_then(|v| v.mid()) {
             state.assets.get_mut(symbol).unwrap().mark = Some(mid);
         }
+    }
+    for symbol in &touched {
+        state.markout_resolve(symbol, ts, true)?;
     }
     notify(state, strategy)?;
     deliver_due(state, strategy, ts)?;
@@ -2038,6 +2192,7 @@ impl Timers {
                         && !state.phase(&symbol, next + 1)?.is_tradable()
                     {
                         state.flatten(&symbol)?;
+                        state.markout_censor(&symbol)?;
                     }
                 }
                 notify(state, strategy)?;
@@ -2418,6 +2573,7 @@ pub fn run_with_registry(mut config: Config, registry: &Registry, reuse: bool) -
             if state.markets[symbol].phase.is_tradable() {
                 state.flatten(symbol)?;
             }
+            state.markout_censor(symbol)?;
         }
         notify(&mut state, strategy.as_mut())?;
         deliver_due(&mut state, strategy.as_mut(), i64::MAX)?;
@@ -2454,6 +2610,10 @@ pub fn run_with_registry(mut config: Config, registry: &Registry, reuse: bool) -
         "data_versions.json",
     ] {
         qr_store::publish_file(&temp.path().join(name), &destination.join(name))?;
+    }
+    let markouts = temp.path().join("markouts.parquet");
+    if markouts.exists() {
+        qr_store::publish_file(&markouts, &destination.join("markouts.parquet"))?;
     }
     let strategy_log = temp.path().join("strategy_log.parquet");
     if strategy_log.exists() {

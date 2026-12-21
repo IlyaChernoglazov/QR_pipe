@@ -14,7 +14,7 @@ use std::{
 pub(crate) struct Table {
     writer: ArrowWriter<File>,
     schema: Arc<Schema>,
-    rows: Vec<Value>,
+    pub(crate) rows: Vec<Value>,
 }
 impl Table {
     pub(crate) fn new(path: &Path, fields: &[(&str, DataType)]) -> Result<Self> {
@@ -91,10 +91,17 @@ pub(crate) struct Output {
     pub positions: Table,
     pub funding: Option<Table>,
     pub deliveries: Option<Table>,
+    pub markouts: Option<Table>,
     strategy_log: Option<Table>,
 }
 impl Output {
-    pub(crate) fn new(dir: &Path, fx: bool, with_funding: bool, with_spot: bool) -> Result<Self> {
+    pub(crate) fn new(
+        dir: &Path,
+        fx: bool,
+        with_funding: bool,
+        with_spot: bool,
+        markout_horizons: &[i64],
+    ) -> Result<Self> {
         use DataType::*;
         let mut position_fields = vec![
             ("ts_ns", Int64),
@@ -184,6 +191,29 @@ impl Output {
             } else {
                 None
             },
+            markouts: if markout_horizons.is_empty() {
+                None
+            } else {
+                let mut fields = vec![
+                    ("order_id", UInt64),
+                    ("ts_ns", Int64),
+                    ("symbol", Utf8),
+                    ("side", Utf8),
+                    ("price", Int64),
+                    ("qty", Int64),
+                    ("maker", Boolean),
+                    ("liquidation", Boolean),
+                    ("trade_through", Boolean),
+                    ("mid_pre", Float64),
+                ];
+                for h in markout_horizons {
+                    fields.push((
+                        Box::leak(format!("mid_{}ms", h / 1_000_000).into_boxed_str()),
+                        Float64,
+                    ));
+                }
+                Some(Table::new(&dir.join("markouts.parquet"), &fields)?)
+            },
             dir: dir.to_path_buf(),
             strategy_log: None,
         })
@@ -223,6 +253,9 @@ impl Output {
         }
         if let Some(deliveries) = self.deliveries {
             deliveries.close()?;
+        }
+        if let Some(markouts) = self.markouts {
+            markouts.close()?;
         }
         if let Some(log) = self.strategy_log {
             log.close()?;

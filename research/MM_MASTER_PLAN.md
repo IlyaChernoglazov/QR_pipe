@@ -246,6 +246,50 @@ outflow/deplete_s/cancel_fill считаются по aggressor split.
    или ограничены видимым объёмом. Отдельный флаг no-impact-ограничения:
    наш размер ≤ x% уровня.
 
+**Реализация (v1).** Rust: стратегия `mm_baseline`
+(`crates/qr-sim/src/mmbase.rs`, по одной заявке на сторону, держит
+очередь; size/max_inventory/tick_size/skew_step/
+improve_min_spread_ticks/windows/unwind_s/sigma_*), engine-маркауты
+филлов (`Config.markout_horizons_ns` → `markouts.parquet`: mid_pre +
+`mid_{h}ms`, цензура на конце фазы/дня, `docs/SIM.md` «Fill markouts»),
+`qr synth` (`crates/qr-sim/src/synth.rs`) — синтетический raw_events
+стор (market `synth`, fallback_continuous, random walk в тиках,
+тейкеры с долей информированных θ, `spread_ticks`). Python:
+`qr_pipe.mm.s2` (baseline_config / synth_store / synth_config /
+load_markouts — edge/adv/mo в тиках, markout_table с day-clustered se,
+pnl_decomposition, plateau_h, sigma_signal) + `mm/20_baseline.ipynb`
+→ `QR_S2_OUT` (`s2_summary.json`, `s2_markouts.parquet`). Smoke (2 дня
+2025-10-21/22, CNYRUBF, 500 us round-trip (= 0 на сетке 3.3 мс), back of queue): 5418
+maker-филлов, pnl_net −14 980; декомпозиция: спред +34 735 против
+adverse −45 212, mean markout ≈ −1 тик на всех h, tt_share 21%.
+Нюанс стенда: на тиковой сетке у queue-keeping MM есть механический
+pickoff-флор (~0.5% филлов × −1 тик: стрендед-котировки, флаг
+trade_through), поэтому при n≈34k гейт «θ=0: |t|<4» недостижим —
+содержательный тест это избыток adverse над θ=0-базовой линией
+(synthetic_excess_pass). Smoke — только проверка кода, выводы по
+data-ПК.
+
+**Разрешение времени (важно для латентности и lead-lag).** Во фьючерсах
+локального стора таймстемпы лежат только на миллисекундах .000/.003/.007,
+то есть на сетке 1/300 с ≈ 3.33 мс (так округляет тип `datetime` в
+MS SQL Server); минимальный шаг между пакетами CNYRUBF — 3 мс. FX — с
+микросекундами. Следствия: (1) в симе на фьючерсах задержки 0/1/2 мс дают
+бит-в-бит одинаковый результат, различие появляется с ~4 мс; дефолт
+`QR_S2_LAT_US` = 1000 (1 мс round-trip) пока эквивалентен «следующему
+пакету»; (2) lead-lag между фьючерсами и FX и внутри FORTS на масштабе
+< ~3–5 мс не интерпретируем: это уровень квантования (плюс сдвиг до
+±1.7 мс от округления). Проверка — `s2.ts_resolution`
+(`sql_datetime_grid`, `min_gap_ms`) в `20_baseline`; на data-ПК
+проверить, есть ли у источника FORTS более точное время.
+
+**Первые выводы smoke (2 дня, не решение):** очередь важнее латентности.
+Back of queue (реалистичная постановка новой заявки): −0.18 тика на
+филл, trade-through 21%, adverse реализуется за ≤100 мс (h* по плато =
+100 мс). Front of queue (верхняя граница, недостижимая для новой
+заявки): +0.29 тика на филл. Значит, ценность в S5/S6 — решение «держать
+место в очереди / сниматься перед выбиванием уровня» и fair value от
+лидера, а не ширина котировки.
+
 - Gate: синтетический стенд проходит; на реальных днях есть таблица
   «markout(h) по контекстам». Отсюда выбираем горизонт h* для fair value
   (где markout-кривая выходит на плато) и список «токсичных контекстов».

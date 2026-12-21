@@ -146,6 +146,14 @@ metrics `swap_carry_metrics`; validated days persist to
   (keeps every symbol already in each day's partition; `--dry-run`).
 - Aggressor leg of a MOEX trade = leg with the larger (newer) order_id; row
   order is NOT aggressor-first on fx (buy leg written first).
+- S2 baseline MM + markouts: `mm/20_baseline.ipynb` (module
+  `qr_pipe.mm.s2`; output `QR_S2_OUT` default `C:/QR_pipe/_runs/s2`,
+  envs `QR_S2_*`, headless command in the notebook header). Engine fill
+  markouts: `markout_horizons_ns` in the sim config -> `markouts.parquet`.
+  Synthetic stand: `qr synth --out DIR --params '{"theta":0.4}'`
+  (all params = `SynthParams` serde defaults, market `synth`,
+  calendar-free via `fallback_continuous`). Rust strategy `mm_baseline`
+  (queue-keeping MM; params documented in `docs/SIM.md`).
 - Never build features for 2025-01-03/06/08/22 on the local store (other data).
 
 ## Devin agent setup

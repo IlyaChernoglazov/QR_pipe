@@ -17,14 +17,46 @@ pub(crate) struct Signal {
     cooldown: i64,
     last_order: BTreeMap<String, i64>,
 }
-struct Source {
+pub(crate) struct Source {
     reader: ParquetRecordBatchReader,
     batch: Option<arrow_array::RecordBatch>,
     row: usize,
     last: Option<i64>,
 }
 impl Source {
-    fn next(&mut self, symbol: &str, latency: i64) -> Result<Option<(i64, f64)>> {
+    /// Streaming cursor over a `symbol,known_at_ns,score` parquet restricted
+    /// to `symbol` (row-group min/max statistics skip foreign groups).
+    pub(crate) fn open(path: &Path, symbol: &str) -> Result<Self> {
+        let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+        for name in ["symbol", "known_at_ns", "score"] {
+            builder.schema().index_of(name)?;
+        }
+        let index = builder.schema().index_of("symbol")?;
+        let groups = builder
+            .metadata()
+            .row_groups()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| {
+                let keep = g.column(index).statistics().is_none_or(|s| {
+                    s.min_bytes_opt().is_none_or(|min| min <= symbol.as_bytes())
+                        && s.max_bytes_opt().is_none_or(|max| max >= symbol.as_bytes())
+                });
+                keep.then_some(i)
+            })
+            .collect();
+        let reader = builder
+            .with_row_groups(groups)
+            .with_batch_size(256)
+            .build()?;
+        Ok(Self {
+            reader,
+            batch: None,
+            row: 0,
+            last: None,
+        })
+    }
+    pub(crate) fn next(&mut self, symbol: &str, latency: i64) -> Result<Option<(i64, f64)>> {
         loop {
             if let Some(b) = &self.batch {
                 while self.row < b.num_rows() {
@@ -137,37 +169,8 @@ impl Signal {
             .and_then(|v| v.as_str())
             .context("signal path required")?;
         for symbol in &c.symbols {
-            let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
-            for name in ["symbol", "known_at_ns", "score"] {
-                builder.schema().index_of(name)?;
-            }
-            let index = builder.schema().index_of("symbol")?;
-            let groups = builder
-                .metadata()
-                .row_groups()
-                .iter()
-                .enumerate()
-                .filter_map(|(i, g)| {
-                    let keep = g.column(index).statistics().is_none_or(|s| {
-                        s.min_bytes_opt().is_none_or(|min| min <= symbol.as_bytes())
-                            && s.max_bytes_opt().is_none_or(|max| max >= symbol.as_bytes())
-                    });
-                    keep.then_some(i)
-                })
-                .collect();
-            let reader = builder
-                .with_row_groups(groups)
-                .with_batch_size(256)
-                .build()?;
-            s.sources.insert(
-                symbol.clone(),
-                Source {
-                    reader,
-                    batch: None,
-                    row: 0,
-                    last: None,
-                },
-            );
+            s.sources
+                .insert(symbol.clone(), Source::open(Path::new(path), symbol)?);
         }
         Ok(s)
     }

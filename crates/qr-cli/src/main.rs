@@ -101,6 +101,14 @@ enum Command {
         #[arg(long)]
         reuse: bool,
     },
+    /// Write a synthetic raw_events store (market "synth") for sim stands.
+    Synth {
+        #[arg(long)]
+        out: PathBuf,
+        /// JSON overrides merged over `SynthParams::default()`.
+        #[arg(long)]
+        params: Option<String>,
+    },
     Features {
         #[arg(long)]
         store: PathBuf,
@@ -459,6 +467,19 @@ fn process_file(
     );
     Ok(())
 }
+/// Recursive object merge: `overrides` wins, missing keys keep `base`.
+fn merge_json(base: serde_json::Value, overrides: serde_json::Value) -> serde_json::Value {
+    match (base, overrides) {
+        (serde_json::Value::Object(mut a), serde_json::Value::Object(b)) => {
+            for (k, v) in b {
+                let current = a.remove(&k).unwrap_or(serde_json::Value::Null);
+                a.insert(k, merge_json(current, v));
+            }
+            serde_json::Value::Object(a)
+        }
+        (_, v) => v,
+    }
+}
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Sync(args) => sync::run(args)?,
@@ -473,6 +494,19 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::json!({"run_dir":run,"elapsed_seconds":started.elapsed().as_secs_f64()})
+            );
+        }
+        Command::Synth { out, params } => {
+            let mut p = qr_sim::synth::SynthParams::default();
+            if let Some(params) = params {
+                let overrides: serde_json::Value = serde_json::from_str(&params)?;
+                p = serde_json::from_value(merge_json(serde_json::to_value(&p)?, overrides))?;
+            }
+            let started = Instant::now();
+            let events = qr_sim::synth::generate(&out, &p)?;
+            println!(
+                "{}",
+                serde_json::json!({"events":events,"out":out,"elapsed_seconds":started.elapsed().as_secs_f64()})
             );
         }
         Command::Features {

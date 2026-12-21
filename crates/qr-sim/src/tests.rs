@@ -1532,3 +1532,498 @@ fn spot_ledger_golden_week_shared_value_date() {
     // no TOD bucket appears on a non-settlement day
     assert_eq!(s.assets["TOD"].position, 0);
 }
+
+// ---------- fill markouts ----------
+const MS: i64 = 1_000_000;
+fn markout_config(horizons: &[i64]) -> Config {
+    Config {
+        markout_horizons_ns: horizons.to_vec(),
+        queue_position: 0.0,
+        start: "2022-11-02".into(),
+        end: "2022-11-02".into(),
+        ..config()
+    }
+}
+fn markout_rows(s: &State) -> Vec<serde_json::Value> {
+    s.output.markouts.as_ref().unwrap().rows.clone()
+}
+fn fill_buy_at(s: &mut State, c: &mut Capture, ts: i64, id: u64) {
+    packet(
+        s,
+        c,
+        &[
+            e(ts, 11, 'S', 1, 100, 1),
+            trade(ts, id, 'B', 100, 1, 900),
+            trade(ts, 11, 'S', 100, 1, 900),
+        ],
+    );
+}
+#[test]
+fn markouts_pre_and_post_packet_marks() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = state(root.path(), markout_config(&[0, 100 * MS, SECOND]));
+    let mut c = Capture::default();
+    seed(&mut s, &mut c);
+    let id = submit(&mut s, 100, 1);
+    fill_buy_at(&mut s, &mut c, SECOND, id);
+    // due 1.1s < 1.5s resolves at the pre-packet mark (101); the same
+    // packet then moves the mark to 100.5
+    packet(
+        &mut s,
+        &mut c,
+        &[
+            e(1_500 * MS, 2, 'S', 0, 102, 10),
+            e(1_500 * MS, 21, 'S', 1, 101, 10),
+        ],
+    );
+    // due 2s < 3s resolves at the mark left by the 1.5s packet (100.5)
+    packet(&mut s, &mut c, &[e(3 * SECOND, 22, 'B', 1, 90, 1)]);
+    let rows = markout_rows(&s);
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!(r["order_id"], json!(id));
+    assert_eq!(r["ts_ns"], json!(SECOND));
+    assert_eq!(r["symbol"], json!("X"));
+    assert_eq!(r["side"], json!("B"));
+    assert_eq!(r["price"], json!(100 * P));
+    assert_eq!(r["qty"], json!(1));
+    assert_eq!(r["maker"], json!(true));
+    assert_eq!(r["mid_pre"], json!(101.0));
+    assert_eq!(r["mid_0ms"], json!(101.0));
+    assert_eq!(r["mid_100ms"], json!(101.0));
+    assert_eq!(r["mid_1000ms"], json!(100.5));
+}
+#[test]
+fn markouts_due_at_packet_ts_uses_post_packet_mid() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = state(root.path(), markout_config(&[SECOND]));
+    let mut c = Capture::default();
+    seed(&mut s, &mut c);
+    let id = submit(&mut s, 100, 1);
+    fill_buy_at(&mut s, &mut c, SECOND, id);
+    // due == packet ts resolves AFTER the mark update -> 100.5
+    packet(
+        &mut s,
+        &mut c,
+        &[
+            e(2 * SECOND, 2, 'S', 0, 102, 10),
+            e(2 * SECOND, 21, 'S', 1, 101, 10),
+        ],
+    );
+    let rows = markout_rows(&s);
+    assert_eq!(rows[0]["mid_1000ms"], json!(100.5));
+}
+#[test]
+fn markouts_censored_horizons_are_null() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = state(root.path(), markout_config(&[0, SECOND]));
+    let mut c = Capture::default();
+    seed(&mut s, &mut c);
+    let id = submit(&mut s, 100, 1);
+    fill_buy_at(&mut s, &mut c, SECOND, id);
+    s.markout_censor("X").unwrap();
+    let rows = markout_rows(&s);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["mid_0ms"], json!(101.0));
+    assert!(rows[0]["mid_1000ms"].is_null());
+    // all rows for the symbol were flushed
+    assert!(s.markout_rows.is_empty() && s.markout_queues.is_empty());
+}
+#[test]
+fn markouts_mid_pre_is_the_pre_packet_mark() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = state(root.path(), markout_config(&[0]));
+    let mut c = Capture::default();
+    seed(&mut s, &mut c);
+    let id = submit(&mut s, 100, 1);
+    // fill and mid move inside one packet: mid_pre keeps the old mark
+    packet(
+        &mut s,
+        &mut c,
+        &[
+            e(SECOND, 11, 'S', 1, 100, 1),
+            trade(SECOND, id, 'B', 100, 1, 901),
+            trade(SECOND, 11, 'S', 100, 1, 901),
+            e(SECOND, 2, 'S', 0, 102, 10),
+            e(SECOND, 21, 'S', 1, 101, 10),
+        ],
+    );
+    let rows = markout_rows(&s);
+    assert_eq!(rows[0]["mid_pre"], json!(101.0));
+    assert_eq!(rows[0]["mid_0ms"], json!(100.5));
+}
+#[test]
+fn markout_horizons_validation() {
+    for bad in [
+        vec![-1],
+        vec![SECOND, SECOND],
+        vec![SECOND, 0],
+        vec![MS / 2],
+    ] {
+        let c = markout_config(&bad);
+        assert!(c.validate().is_err(), "{bad:?}");
+    }
+    assert!(markout_config(&[0, MS, SECOND]).validate().is_ok());
+}
+
+// ---------- mm_baseline ----------
+fn mm_config(pairs: &[(&str, toml::Value)]) -> Config {
+    let mut c = config();
+    c.strategy = "mm_baseline".into();
+    c.params.insert("tick_size".into(), toml::Value::Integer(P));
+    // day 0 in tests is 1970-01-01 = -3h MSK; cover the whole window
+    c.params.insert(
+        "windows".into(),
+        toml::Value::Array(vec![toml::Value::String("00:00:00-23:59:59".into())]),
+    );
+    for (k, v) in pairs {
+        c.params.insert(k.to_string(), v.clone());
+    }
+    c
+}
+fn mm_state(root: &Path, c: &Config) -> State {
+    let mut s = state(root, c.clone());
+    s.day = "1970-01-01".parse().unwrap();
+    s
+}
+fn mm(c: &Config) -> mmbase::MmBaseline {
+    mmbase::MmBaseline::new(c).unwrap()
+}
+fn mm_packet(s: &mut State, m: &mut dyn Strategy, events: &[Event]) {
+    complete_packet(s, m, events).unwrap();
+}
+fn mm_seed(s: &mut State, m: &mut dyn Strategy) {
+    mm_seed_at(s, m, 0);
+}
+fn mm_seed_at(s: &mut State, m: &mut dyn Strategy, ts: i64) {
+    complete_packet(
+        s,
+        m,
+        &[e(ts, 1, 'B', 1, 100, 10), e(ts, 2, 'S', 1, 102, 10)],
+    )
+    .unwrap();
+}
+fn own_orders(s: &State) -> Vec<(u64, char, i64)> {
+    let mut v: Vec<_> = s
+        .orders
+        .values()
+        .filter(|o| o.cancel_at.is_none())
+        .map(|o| (o.id, o.side.as_char(), o.price.unwrap_or(0)))
+        .collect();
+    v.sort();
+    v
+}
+#[test]
+fn mm_baseline_keeps_queue_on_qty_change() {
+    let root = tempfile::tempdir().unwrap();
+    let c = mm_config(&[]);
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_seed(&mut s, &mut m);
+    let before = own_orders(&s);
+    assert_eq!(before.len(), 2);
+    // more size arrives at the same best prices: queue priority kept
+    mm_packet(
+        &mut s,
+        &mut m,
+        &[e(1, 3, 'B', 1, 100, 5), e(1, 4, 'S', 1, 102, 5)],
+    );
+    assert_eq!(own_orders(&s), before);
+    // a book-improving order behind the scene does not requote either
+    mm_packet(&mut s, &mut m, &[e(2, 5, 'B', 1, 99, 5)]);
+    assert_eq!(own_orders(&s), before);
+}
+#[test]
+fn mm_baseline_requotes_when_best_moves() {
+    let root = tempfile::tempdir().unwrap();
+    let c = mm_config(&[]);
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_seed(&mut s, &mut m);
+    let before = own_orders(&s);
+    // best bid drops to 99: the bid order is cancelled and requoted
+    mm_packet(
+        &mut s,
+        &mut m,
+        &[e(1, 1, 'B', 0, 100, 10), e(1, 5, 'B', 1, 99, 10)],
+    );
+    let after = own_orders(&s);
+    assert_eq!(after.len(), 2);
+    assert!(
+        after
+            .iter()
+            .any(|&(_, side, px)| side == 'B' && px == 99 * P)
+    );
+    assert!(
+        after
+            .iter()
+            .any(|&(_, side, px)| side == 'S' && px == 102 * P)
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|&(_, side, px)| side == 'B' && px == 100 * P)
+    );
+    // the old bid order is gone (cancelled), the ask order kept its queue
+    assert!(!after.iter().any(|&(id, ..)| id == before[0].0));
+    assert!(after.iter().any(|&(id, ..)| id == before[1].0));
+}
+#[test]
+fn mm_baseline_skew_backs_off_increasing_side() {
+    let root = tempfile::tempdir().unwrap();
+    let c = mm_config(&[("skew_step", toml::Value::Integer(4))]);
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_seed(&mut s, &mut m);
+    s.assets.get_mut("X").unwrap().position = 5;
+    // long 5: the increasing (buy) side backs off 5/4 = 1 tick
+    mm_packet(&mut s, &mut m, &[e(1, 3, 'B', 1, 100, 5)]);
+    let orders = own_orders(&s);
+    assert!(
+        orders
+            .iter()
+            .any(|&(_, side, px)| side == 'B' && px == 99 * P)
+    );
+    assert!(
+        orders
+            .iter()
+            .any(|&(_, side, px)| side == 'S' && px == 102 * P)
+    );
+}
+#[test]
+fn mm_baseline_inventory_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let c = mm_config(&[("max_inventory", toml::Value::Integer(5))]);
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_seed(&mut s, &mut m);
+    s.assets.get_mut("X").unwrap().position = 5;
+    mm_packet(&mut s, &mut m, &[e(1, 3, 'B', 1, 100, 5)]);
+    let orders = own_orders(&s);
+    // at the limit: only the reducing side is quoted
+    assert!(!orders.iter().any(|&(_, side, _)| side == 'B'));
+    assert!(
+        orders
+            .iter()
+            .any(|&(_, side, px)| side == 'S' && px == 102 * P)
+    );
+}
+#[test]
+fn mm_baseline_windows_unwind_and_flatten() {
+    let root = tempfile::tempdir().unwrap();
+    let day: NaiveDate = "2024-01-08".parse().unwrap();
+    let t0 = midnight(day);
+    let c = mm_config(&[
+        (
+            "windows",
+            toml::Value::Array(vec![toml::Value::String("00:00:00-00:00:10".into())]),
+        ),
+        ("unwind_s", toml::Value::Integer(4)),
+    ]);
+    let mut s = mm_state(root.path(), &c);
+    s.day = day;
+    let mut m = mm(&c);
+    // inside the window: both sides quoted
+    mm_packet(
+        &mut s,
+        &mut m,
+        &[
+            e(t0 + 2 * SECOND, 1, 'B', 1, 100, 10),
+            e(t0 + 2 * SECOND, 2, 'S', 1, 102, 10),
+        ],
+    );
+    assert_eq!(own_orders(&s).len(), 2);
+    // unwind tail (offset > 10-4 = 6s): long -> only ask is quoted
+    s.assets.get_mut("X").unwrap().position = 3;
+    mm_packet(&mut s, &mut m, &[e(t0 + 8 * SECOND, 5, 'B', 1, 99, 1)]);
+    let orders = own_orders(&s);
+    assert!(!orders.iter().any(|&(_, side, _)| side == 'B'));
+    assert!(orders.iter().any(|&(_, side, _)| side == 'S'));
+    // past the window end: orders cancelled, residual flattened by market
+    mm_packet(&mut s, &mut m, &[e(t0 + 12 * SECOND, 6, 'B', 1, 99, 1)]);
+    assert!(own_orders(&s).iter().all(|&(_, _, px)| px == 0));
+    assert!(
+        s.orders
+            .values()
+            .any(|o| o.side == Side::Sell && o.price.is_none() && o.qty == 3)
+    );
+}
+#[test]
+fn mm_baseline_sigma_pull_cancels() {
+    let root = tempfile::tempdir().unwrap();
+    let day: NaiveDate = "2024-01-08".parse().unwrap();
+    let t0 = midnight(day);
+    let sigma = root.path().join("sigma.parquet");
+    let mut table = output::Table::new(
+        &sigma,
+        &[
+            ("symbol", arrow_schema::DataType::Utf8),
+            ("known_at_ns", arrow_schema::DataType::Int64),
+            ("score", arrow_schema::DataType::Float64),
+        ],
+    )
+    .unwrap();
+    table
+        .push(json!({"symbol": "X", "known_at_ns": t0 + 3 * SECOND, "score": 10.0}))
+        .unwrap();
+    table.close().unwrap();
+    let c = mm_config(&[
+        (
+            "sigma_file",
+            toml::Value::String(sigma.to_string_lossy().into()),
+        ),
+        ("sigma_pull", toml::Value::Float(5.0)),
+    ]);
+    let mut s = mm_state(root.path(), &c);
+    s.day = day;
+    let mut m = mm(&c);
+    mm_seed_at(&mut s, &mut m, t0 + SECOND);
+    assert_eq!(own_orders(&s).len(), 2);
+    // once the score is known and above sigma_pull the book is pulled
+    mm_packet(&mut s, &mut m, &[e(t0 + 4 * SECOND, 5, 'B', 1, 99, 1)]);
+    assert!(own_orders(&s).is_empty());
+}
+
+// ---------- synth stand ----------
+fn synth_run(root: &Path, theta: f64) -> PathBuf {
+    let p = synth::SynthParams {
+        theta,
+        session_s: 1800,
+        start_date: "2024-01-08".into(),
+        // slow walk: rare cell crossings keep the mechanical pickoff
+        // (fills coinciding with a book move) inside the noise floor
+        sigma_ticks_per_sqrt_s: 0.10,
+        taker_rate_hz: 1.2,
+        ..Default::default()
+    };
+    synth::generate(root, &p).unwrap();
+    let config = Config {
+        store: root.into(),
+        out: root.into(),
+        market: "synth".into(),
+        start: "2024-01-08".into(),
+        end: "2024-01-08".into(),
+        symbols: vec!["SYN".into()],
+        strategy: "mm_baseline".into(),
+        params: [
+            ("tick_size", toml::Value::Integer(100_000)),
+            ("size", toml::Value::Integer(1)),
+            ("max_inventory", toml::Value::Integer(1_000_000)),
+            (
+                "windows",
+                toml::Value::Array(vec![toml::Value::String("00:00:00-23:59:59".into())]),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+        queue_position: 0.0,
+        max_position: 1_000_000,
+        max_order_qty: 1_000_000,
+        flatten: "none".into(),
+        fallback_continuous: [("synth".into(), vec!["10:00:00-14:00:00".into()])].into(),
+        markout_horizons_ns: vec![0, SECOND, 2 * SECOND, 5 * SECOND, 10 * SECOND, 20 * SECOND],
+        ..Config::default()
+    };
+    run_with_registry(config, &Registry::builtin(), false).unwrap()
+}
+/// mean and standard error of `side * (mid_h - mid_pre)` in ticks over
+/// maker fills of the run's markouts.parquet
+fn adverse(run: &Path, column: &str) -> (f64, f64, usize) {
+    use arrow_array::{Array, BooleanArray, Float64Array, StringArray};
+    let file = File::open(run.join("markouts.parquet")).unwrap();
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+    let (mut sum, mut sum2, mut n) = (0.0, 0.0, 0usize);
+    for batch in reader {
+        let batch = batch.unwrap();
+        let side = batch
+            .column_by_name("side")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let maker = batch
+            .column_by_name("maker")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let pre = batch
+            .column_by_name("mid_pre")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let post = batch
+            .column_by_name(column)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            if !maker.value(i) || post.is_null(i) || pre.is_null(i) {
+                continue;
+            }
+            let sign = if side.value(i) == "B" { 1.0 } else { -1.0 };
+            let a = sign * (post.value(i) - pre.value(i)) / 0.001;
+            sum += a;
+            sum2 += a * a;
+            n += 1;
+        }
+    }
+    let mean = sum / n as f64;
+    let var = (sum2 - n as f64 * mean * mean) / (n - 1) as f64;
+    (mean, (var / n as f64).sqrt(), n)
+}
+#[test]
+fn synth_informed_takers_show_adverse_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let run0 = synth_run(&root.path().join("t0"), 0.0);
+    let run4 = synth_run(&root.path().join("t4"), 0.4);
+    for h in [
+        "mid_0ms",
+        "mid_1000ms",
+        "mid_2000ms",
+        "mid_5000ms",
+        "mid_10000ms",
+        "mid_20000ms",
+    ] {
+        let (m0, s0, n0) = adverse(&run0, h);
+        let (m4, s4, n4) = adverse(&run4, h);
+        eprintln!(
+            "{h}: theta0 mean={m0:.4} se={s0:.4} n={n0} | theta4 mean={m4:.4} se={s4:.4} n={n4}"
+        );
+    }
+    let tick5 = "mid_5000ms";
+    let (_, _, n0) = adverse(&run0, tick5);
+    let (m4_5, se4_5, n4) = adverse(&run4, tick5);
+    assert!(n0 > 500 && n4 > 500, "n0={n0} n4={n4}");
+    // uninformed flow: markouts are centred on zero
+    for h in [
+        "mid_0ms",
+        "mid_1000ms",
+        "mid_2000ms",
+        tick5,
+        "mid_10000ms",
+        "mid_20000ms",
+    ] {
+        let (m, se, _) = adverse(&run0, h);
+        assert!(m.abs() < 4.0 * se, "theta=0 {h}: mean={m} se={se}");
+    }
+    // informed flow: significantly negative at the horizon, monotone build
+    assert!(
+        m4_5 / se4_5 < -4.0,
+        "theta=0.4 mid_5000ms mean={m4_5} se={se4_5}"
+    );
+    let (m4_1, _, _) = adverse(&run4, "mid_1000ms");
+    assert!(m4_1.abs() < m4_5.abs(), "1s={m4_1} 5s={m4_5}");
+    // past the information horizon the markout plateaus
+    let (m4_20, se4_20, _) = adverse(&run4, "mid_20000ms");
+    assert!(
+        (m4_20 - m4_5).abs() < 0.25 * m4_5.abs() + 3.0 * se4_20,
+        "5s={m4_5} 20s={m4_20} se20={se4_20}"
+    );
+}

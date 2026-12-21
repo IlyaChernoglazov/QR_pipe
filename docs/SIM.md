@@ -472,8 +472,72 @@ remaining orders; a still-tradable full-day session is flattened at day end.
   Turnover includes liquidation. Drawdown is absolute currency, sampled on the
   output bars (starting equity/PnL 0), not a guaranteed packet-level maximum.
 - `run.toml`, `data_versions.json`: reproducibility inputs.
+- `markouts.parquet` (only when `markout_horizons_ns` is non-empty): one row
+  per fill — order_id, ts_ns, symbol, side ("B"/"S"), price, qty, maker,
+  liquidation, trade_through, `mid_pre` plus one `mid_{h}ms` column per
+  horizon. See "Fill markouts" below.
+
+## Fill markouts
+
+`markout_horizons_ns` (config, ns list; must be non-negative, strictly
+increasing, multiples of 1 ms) enables engine-level fill markouts for every
+strategy: `markouts.parquet` holds one row per fill in fill order with the
+fill fields plus as-of mid marks per horizon.
+
+Semantics (same "as-of mid" convention as qr-mm `MidPath`): `mid_pre` is the
+symbol's asset mark at fill time — fills happen while a packet is applied,
+before `complete_packet` updates the mark, so this is the mid left by the
+previous packet. `mid_{h}ms` is the mark as of `ts_fill + h`, i.e. the state
+after the last packet with `ts <= ts + h`. Resolution happens twice per
+packet per touched symbol: pending horizons due strictly before the packet
+resolve at the pre-packet mark, and after the mark update dues equal to the
+packet timestamp resolve at the post-packet mark. A symbol leaving a
+tradable phase (the `ends` boundary in the timer advance, regardless of
+`flatten` mode) and end of day censor all still-pending horizons to null;
+a missing mark is null as well. Rows are buffered until complete or fully
+censored, then written in fill order.
+
+## `qr synth`: synthetic stand
+
+`qr synth --out <dir> [--params '<json>']` writes a raw_events store for
+market `synth` (calendar-free; sims run on `fallback_continuous` sessions,
+e.g. `{"synth": ["10:00:00-14:00:00"]}`). Model: the efficient price is a
+Gaussian random walk in tick cells; the book is one background order per
+side (`bid = floor(p)*tick`, `ask = bid + spread_ticks*tick`,
+`level_qty` each) cancelled/re-added on every cell crossing; Poisson
+takers (`taker_rate_hz`) trade `taker_qty`, a share `theta` of them
+informed about the price `horizon_s` ahead. All parameters are
+`SynthParams` fields with serde defaults (seed, days, start_date,
+session_s, dt_ms, tick, p0, sigma_ticks_per_sqrt_s, taker_rate_hz, theta,
+horizon_s, taker_qty, level_qty, spread_ticks>=2); `--params` JSON is
+merged over the defaults. Writes `synth_meta.json` (params + event count)
+next to the store. Purpose: markout/PnL measurement validation — fills of
+a market maker must show no adverse selection at `theta=0` and a negative
+markout plateauing at `horizon_s` for `theta>0` (note: a queue-keeping MM
+keeps a small mechanical pickoff floor — `trade_through` fills at ~-1
+tick when the walk crosses through a stale quote — so the precise null is
+excess adverse selection over the `theta=0` baseline).
 
 ## Built-in strategies
+
+`mm_baseline`: large-tick queue market maker — one resting order per side at
+best bid/ask that KEEPS queue priority: unlike `passive_mm` it never cancels
+on book qty/count churn, only when the desired price itself changes. Params:
+`size` (1), `max_inventory` (10), `tick_size` (required, fixed-point),
+`skew_step` (0 = off; the inventory-increasing side backs off
+floor(|pos|/skew_step) ticks), `improve_min_spread_ticks` (0 = never; when
+the spread is at least this wide, quote one tick inside on both sides),
+`windows` (MSK "HH:MM:SS-HH:MM:SS" list; default 10:01-13:59 +
+14:06-18:44; outside a window all own orders are cancelled), `unwind_s`
+(300; in the last `unwind_s` of the LAST window only the reducing side is
+quoted, and a market order flattens any residual at the window end — keep
+config `flatten` on "none" so interim phase ends like the 14:00 clearing do
+not flatten). Optional sigma layer: `sigma_file` (parquet with
+symbol/known_at_ns/score, same format as `signal`), `sigma_backoff` (+inf;
+score above it backs both sides off `sigma_backoff_ticks` = 1 ticks) and
+`sigma_pull` (+inf; score above it pulls all quotes). Empty, locked,
+crossed or non-tradable books are skipped; partially filled orders keep
+their queue slot.
 
 `passive_mm`: size, inventory_limit, tick_size (fixed-point), skew_ticks.
 Requotes on BBO price/quantity/count change or own fill; shifts both quotes by

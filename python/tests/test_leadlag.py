@@ -106,3 +106,66 @@ def test_fwd_skip():
     x = np.arange(6, dtype=float) / 1e4
     np.testing.assert_allclose(LL._fwd(x, 2, 1)[:3], [2, 2, 2])
     assert np.isnan(LL._fwd(x, 2, 1)[3:]).all()
+
+
+def test_delta_filter_hand():
+    lm = np.array([0, 0.5, 1.0, 0.4, 1.9, 2.1, 0.0]) / 1e4
+    t = np.arange(7, dtype=np.int64) * MS
+    to, lo, so = LL.delta_filter(t, lm, 1.0)
+    assert (to / MS).tolist() == [0, 2, 5, 6]
+    assert (lo * 1e4).tolist() == pytest.approx([0, 1.0, 2.1, 0.0])
+    assert so.tolist() == [0, 1, 1, -1]
+    # bounce below delta emits nothing
+    lm2 = np.array([0, 0.9, 0.0, 0.9, 0.0, 0.9, 0.0]) / 1e4
+    t2, l2, s2 = LL.delta_filter(t, lm2, 1.0)
+    assert len(t2) == 1 and s2[0] == 0
+
+
+def test_matched_moves():
+    base = np.arange(0, 10_000, 100, dtype=np.int64) * MS
+    s = np.array([1, -1] * 50, dtype=np.int8)
+    tB = base + 30 * MS
+    dt = LL.matched_moves(base, s, tB, s, 500 * MS)
+    assert np.median(dt) == 30 * MS
+    sm = LL.matched_summary([dt])
+    assert sm["share_pos"] == 1.0 and sm["median_ms"] == 30.0
+    dt2 = LL.matched_moves(tB, s, base, s, 500 * MS)
+    assert np.median(dt2) == -30 * MS
+    # different signs never match: A all +1 vs B all -1 -> nothing
+    dt3 = LL.matched_moves(base, np.ones(100, np.int8), tB, -np.ones(100, np.int8), 500 * MS)
+    assert len(dt3) == 0
+    # window respected
+    dt4 = LL.matched_moves(base, s, tB, s, 10 * MS)
+    assert len(dt4) == 0
+
+
+def _quantized_stream(px_bps, times_ns, tick_bp):
+    """Event stream of a price quantized to tick_bp grid (level crossing)."""
+    q = np.floor(px_bps / tick_bp + 1e-9) * tick_bp
+    ch = np.r_[True, np.diff(q) != 0]
+    return times_ns[ch], q[ch]
+
+
+def test_delta_clock_tick_bias():
+    # common efficient walk; A quantized at 0.46 bp seen immediately,
+    # B quantized at 0.9 bp seen 20 ms later. On the 1.8 bp equal-move
+    # clock A's move should still complete first (finer quantization +
+    # earlier reaction), so median matched dt > 0.
+    rng = np.random.default_rng(11)
+    step_ms = 5
+    n = 2000 * 200                     # 20 min at 5 ms
+    t = np.arange(n, dtype=np.int64) * step_ms * MS
+    px = np.cumsum(rng.normal(0, 0.3, n))          # bps
+    tA, lA = _quantized_stream(px, t, 0.46)
+    lag = int(20 / step_ms)
+    pxb = np.r_[np.full(lag, px[0]), px[:-lag]]
+    tB, lB = _quantized_stream(pxb, t, 0.9)
+    lA = np.log(1 + lA / 1e4)
+    lB = np.log(1 + lB / 1e4)
+    dA = LL.delta_filter(tA, lA, 1.8)
+    dB = LL.delta_filter(tB, lB, 1.8)
+    dt = LL.matched_moves(dA[0], dA[2], dB[0], dB[2], 2000 * MS)
+    sm = LL.matched_summary([dt])
+    assert sm["n"] > 20
+    assert sm["median_ms"] > 0
+    assert sm["share_pos"] > 0.6

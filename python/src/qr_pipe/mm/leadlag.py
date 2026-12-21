@@ -12,6 +12,16 @@
 
 Returns are computed inside *blocks* = common active windows of both
 instruments; intervals never straddle blocks.
+
+Equal-move clock: the raw mid-change stream mixes real moves with
+bid-ask bounce/flicker whose amplitude differs across instruments
+(futures tick 0.001 ~ 0.9 bp vs fx tick 0.0005 ~ 0.46 bp; TOD alone
+has ~1M mid changes a day). HY on raw mid changes is therefore both
+noisier and biased. ``delta_filter`` resamples each series only when
+its log-mid has moved >= delta bp *from the last emitted level* (the
+same delta on both legs), so both series share one resolution and
+sub-delta bounce never emits an event. ``matched_moves`` then pairs
+same-sign moves in time: the sign of dt says which leg moved first.
 """
 from __future__ import annotations
 
@@ -19,6 +29,7 @@ import os
 
 import numpy as np
 import polars as pl
+from numba import njit
 
 from . import clocks
 
@@ -264,3 +275,70 @@ def gravitation(gA, gB, horizons_s=(1, 5, 30), halflife_s: float = 300.0,
                      "t_b": tb, "share_b": sb / den if den else np.nan,
                      "n": int(np.isfinite(dev).sum())})
     return pl.DataFrame(rows)
+
+
+# ------------------------------------------------- equal-move clock
+@njit(cache=True)
+def _delta_filter(t_ns, lm, delta_bp):
+    t_out, lm_out, s_out = [], [], []
+    level = lm[0]
+    t_out.append(t_ns[0])
+    lm_out.append(lm[0])
+    s_out.append(np.int8(0))
+    for i in range(1, len(t_ns)):
+        d = (lm[i] - level) * 1e4
+        if abs(d) >= delta_bp:
+            level = lm[i]
+            t_out.append(t_ns[i])
+            lm_out.append(lm[i])
+            s_out.append(np.int8(1) if d > 0 else np.int8(-1))
+    t = np.empty(len(t_out), np.int64)
+    l = np.empty(len(t_out), np.float64)
+    s = np.empty(len(t_out), np.int8)
+    for i in range(len(t_out)):
+        t[i], l[i], s[i] = t_out[i], lm_out[i], s_out[i]
+    return t, l, s
+
+
+def delta_filter(t_ns, lm, delta_bp: float):
+    """Resample to moves of >= delta_bp from the last emitted level.
+
+    First point kept as anchor (sign 0). Emitted level = actual log-mid,
+    so a bounce below delta produces nothing and drift across several
+    small moves emits once the cumulative move clears delta."""
+    return _delta_filter(np.asarray(t_ns, np.int64),
+                         np.asarray(lm, np.float64), float(delta_bp))
+
+
+def matched_moves(tA, sA, tB, sB, window_ns: int) -> np.ndarray:
+    """dt = tB - tA for each A event matched to the nearest same-sign B
+    event within +-window_ns (unmatched dropped). dt > 0: A moved
+    first."""
+    tA = np.asarray(tA, np.int64)
+    sA = np.asarray(sA, np.int8)
+    tB = np.asarray(tB, np.int64)
+    sB = np.asarray(sB, np.int8)
+    out = []
+    for sign in (np.int8(1), np.int8(-1)):
+        ta = tA[sA == sign]
+        tb = tB[sB == sign]
+        if len(ta) == 0 or len(tb) == 0:
+            continue
+        k = np.clip(np.searchsorted(tb, ta), 0, len(tb) - 1)
+        d0 = tb[k] - ta
+        d1 = ta - tb[np.maximum(k - 1, 0)]
+        best = np.where(d0 < d1, d0, -d1)
+        out.append(best[np.abs(best) <= window_ns])
+    return np.concatenate(out) if out else np.zeros(0, np.int64)
+
+
+def matched_summary(dts) -> dict:
+    """Summary over a list of dt arrays (e.g. one per block/day)."""
+    dt = (np.concatenate(dts) if dts else np.zeros(0, np.int64))
+    dt = np.asarray(dt, np.int64)
+    nz = dt[dt != 0]
+    return {"n": int(len(dt)),
+            "median_ms": float(np.median(dt) / MS) if len(dt) else np.nan,
+            "mean_ms": float(dt.mean() / MS) if len(dt) else np.nan,
+            "share_pos": float((nz > 0).mean()) if len(nz) else np.nan,
+            "share_zero": float((dt == 0).mean()) if len(dt) else np.nan}
