@@ -374,11 +374,6 @@ impl Accumulator {
                 .trade_id
                 .is_none_or(|id| !self.seen_trades.contains(&id) && !self.trades.contains_key(&id));
             if first_leg {
-                match event.side {
-                    'B' => self.row.fill_bid_n += 1,
-                    'S' => self.row.fill_ask_n += 1,
-                    _ => {}
-                }
                 let mid = self
                     .book
                     .best_bid()
@@ -488,7 +483,7 @@ impl Accumulator {
                 None
             } else if aggressor.is_none() {
                 self.rules.malformed += 1;
-                Some(trade.rows[0].1)
+                None
             } else {
                 if trade.rows[0].2 && trade.rows[1].2 {
                     self.rules.both_resting += 1;
@@ -497,9 +492,15 @@ impl Accumulator {
                 } else {
                     self.rules.non_resting += 1;
                 }
-                // first row is the taker leg
-                Some(trade.rows[0].1)
+                // row order is not aggressor-first on every market (MOEX fx
+                // writes the buy leg first), so use the resting/order-id rule
+                aggressor
             };
+            match side {
+                Some('B') => self.row.fill_bid_n += 1,
+                Some('S') => self.row.fill_ask_n += 1,
+                _ => {}
+            }
             if let Some(ideas) = &mut self.ideas
                 && self.packet_main
                 && trade.last_index != 0

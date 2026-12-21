@@ -220,14 +220,29 @@ def ols_nw(y: np.ndarray, x: np.ndarray, lags: int) -> tuple[float, float]:
     return float(b), float(b / se) if se > 0 else np.nan
 
 
-def gravitation(gA, gB, horizons_s=(1, 5, 30), halflife_s: float = 300.0):
+def _fwd(x: np.ndarray, h: int, skip: int = 0) -> np.ndarray:
+    """(x[t+skip+h] - x[t+skip]) * 1e4, NaN where out of range."""
+    out = np.full(len(x), np.nan)
+    k = len(x) - skip - h
+    if k > 0:
+        out[:k] = (x[skip + h:] - x[skip:skip + k]) * 1e4
+    return out
+
+
+def gravitation(gA, gB, horizons_s=(1, 5, 30), halflife_s: float = 300.0,
+                skip_s: int = 0):
     """Error-correction: regress forward moves of each leg (bps over h
     seconds) on dev = basis - EWMA(basis), basis = log mA - log mB.
 
     A leg that follows moves to close the gap: B up when dev > 0
     (slope_B > 0), A down (slope_A < 0). share_B = slope_B /
     (slope_B - slope_A) = fraction of the correction done by B;
-    share_B > 0.5 <=> A leads (price discovery in A)."""
+    share_B > 0.5 <=> A leads (price discovery in A).
+
+    ``skip_s``: forward move measured over [t+skip, t+skip+h] instead of
+    [t, t+h]. Each leg's bid-ask bounce enters dev and reverts in that
+    same leg within ~1 s, which biases the correcting share toward the
+    leg with the larger tick in bps; skip > 0 removes that reversion."""
     rows = []
     devs, fa, fb = [], {h: [] for h in horizons_s}, {h: [] for h in horizons_s}
     for a, b in zip(gA, gB):
@@ -236,10 +251,8 @@ def gravitation(gA, gB, horizons_s=(1, 5, 30), halflife_s: float = 300.0):
         basis = (a - b) * 1e4
         devs.append(basis - ewma_causal(basis, halflife_s))
         for h in horizons_s:
-            fa[h].append(np.r_[(a[h:] - a[:-h]) * 1e4, np.full(h, np.nan)]
-                         if len(a) > h else np.full(len(a), np.nan))
-            fb[h].append(np.r_[(b[h:] - b[:-h]) * 1e4, np.full(h, np.nan)]
-                         if len(b) > h else np.full(len(b), np.nan))
+            fa[h].append(_fwd(a, h, skip_s))
+            fb[h].append(_fwd(b, h, skip_s))
     if not devs:
         return pl.DataFrame()
     dev = np.concatenate(devs)
@@ -247,7 +260,7 @@ def gravitation(gA, gB, horizons_s=(1, 5, 30), halflife_s: float = 300.0):
         sa, ta = ols_nw(np.concatenate(fa[h]), dev, h)
         sb, tb = ols_nw(np.concatenate(fb[h]), dev, h)
         den = sb - sa
-        rows.append({"h_s": h, "slope_a": sa, "t_a": ta, "slope_b": sb,
+        rows.append({"h_s": h, "skip_s": skip_s, "slope_a": sa, "t_a": ta, "slope_b": sb,
                      "t_b": tb, "share_b": sb / den if den else np.nan,
                      "n": int(np.isfinite(dev).sum())})
     return pl.DataFrame(rows)

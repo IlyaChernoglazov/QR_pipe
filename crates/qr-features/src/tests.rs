@@ -399,7 +399,7 @@ fn ideas_projection_clocks_and_context_golden() {
     };
     let value = |name, i: usize| rows[i].event[index(name)];
     assert_eq!(value("last_print_sign", 7), Some(-1.0));
-    assert_eq!(rows[7].buy_aggr_volume, 1);
+    assert_eq!((rows[7].buy_aggr_volume, rows[7].sell_aggr_volume), (0, 1));
     let (_, occupied) = replay(DepthMode::OccupiedRanks, 4);
     assert_eq!(occupied[0].event[index("cum_qty_2")], Some(32.0));
     assert_eq!(value("cum_qty_2", 0), Some(20.0));
@@ -875,8 +875,11 @@ fn hand_computed_book_flow_ofi_trades_and_returns() {
     );
     assert_eq!(
         (r.buy_aggr_volume, r.sell_aggr_volume, r.unknown_aggr_volume),
-        (11, 0, 2)
+        (7, 4, 2)
     );
+    // 200: both resting -> larger id (5, S); 300: 20 not resting -> B;
+    // 400: neither resting -> larger id (22, S); 500: single row
+    assert_eq!((r.fill_bid_n, r.fill_ask_n), (1, 2));
     assert_eq!(
         (r.bid_adds_n, r.bid_adds_vol, r.ask_adds_n, r.ask_adds_vol),
         (2, 6, 1, 1)
@@ -1144,10 +1147,14 @@ fn sell_aggressor_malformed_and_missing_id() {
             r.n_trades,
             r.volume,
             r.buy_aggr_volume,
+            r.sell_aggr_volume,
             r.unknown_aggr_volume
         ),
-        (3, 4, 4, 0)
+        // trade 11: buy leg written first but the sell order is the
+        // non-resting one (MOEX fx row order) -> sell; 12/13 malformed
+        (3, 4, 0, 2, 2)
     );
+    assert_eq!((r.fill_bid_n, r.fill_ask_n), (0, 1));
     assert_eq!(
         (
             a.rules.non_resting,

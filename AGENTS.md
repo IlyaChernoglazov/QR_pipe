@@ -139,6 +139,13 @@ metrics `swap_carry_metrics`; validated days persist to
   `QR_VOL_SESSIONS` (atlas default all three), `QR_LL_PAIRS`,
   `QR_LL_LAGS_MS`, `QR_LL_BASIS_HL_S`. Fees: `config/fees/cny.toml`
   (`QR_FEES`). Local smoke: `QR_MM_DATES=2025-10-21,2025-10-22`.
+- S1 atlas / lead-lag: `mm/10_atlas.ipynb`, `mm/11_leadlag.ipynb` (output
+  `QR_ATLAS_OUT`, default `C:/QR_pipe/_runs/atlas`; gravitation skip
+  `QR_LL_GRAV_SKIP_S`=0,2). Force-rebuild features after a builder fix:
+  `$PY python/scripts/rebuild_features.py --market fx --start .. --end ..`
+  (keeps every symbol already in each day's partition; `--dry-run`).
+- Aggressor leg of a MOEX trade = leg with the larger (newer) order_id; row
+  order is NOT aggressor-first on fx (buy leg written first).
 - Never build features for 2025-01-03/06/08/22 on the local store (other data).
 
 ## Devin agent setup

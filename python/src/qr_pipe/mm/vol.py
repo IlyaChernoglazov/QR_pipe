@@ -66,7 +66,8 @@ NS_PER_S = clocks.NS_PER_S
 MSK_OFFSET_NS = clocks.MSK_OFFSET_NS
 DAY_NS = clocks.DAY_NS
 
-VOL_VERSION = "v11"  # v11: prev session day = previous partition with
+VOL_VERSION = "v12"  # v12: aggressor leg = larger order_id (fx side fix);
+# v11: prev session day = previous partition with
 # own-date trades of the symbol (weekend/holiday partitions skipped);
 # v10: entropy channels removed (negative result)
 N_TRADES = int(os.environ.get("QR_VOL_N_TRADES", "50"))  # horizon, trades
@@ -257,9 +258,12 @@ def open_profile(train_rows: list[pl.DataFrame], k: int = 50,
 def trades_frame(fr: dict) -> pl.DataFrame:
     """One row per aggressive order = one trade.
 
-    Raw tape: each trade_id has exactly 2 legs; the first (seq order) is
-    the aggressor and carries its order_id across all its fills. A trade
-    groups the aggressor's first legs by order_id (never spans packets):
+    Raw tape: each trade_id has exactly 2 legs; the aggressor leg is the
+    one with the larger (newer) order_id -- row order is NOT aggressor-
+    first on MOEX fx (buy leg always written first), and on both markets
+    the order-id rule agrees 100% with the add-time rule. The aggressor
+    carries its order_id across all its fills. A trade groups the
+    aggressor legs by order_id (never spans packets):
     volume = sum of fill volumes, side = aggressor side, ts/seg/pkt of the
     packet. Trades in non-tradable segments are dropped. mid = last valid
     packet mid <= ts in the same segment; r = log-mid return in bp vs the
@@ -275,8 +279,9 @@ def trades_frame(fr: dict) -> pl.DataFrame:
             "vol": pl.Float64, "side": pl.Int8, "mid": pl.Float64,
             "r": pl.Float64})
     tid = tape.trade_id[idx]
-    _, first_pos = np.unique(tid, return_index=True)
-    first = idx[first_pos]                    # aggressor legs, seq order
+    o = np.lexsort((tape.order_id[idx], tid))   # by tid, then order_id
+    last = np.r_[tid[o][1:] != tid[o][:-1], True]
+    first = np.sort(idx[o[last]])             # aggressor legs, seq order
     oid = tape.order_id[first]
     _, inv = np.unique(oid, return_inverse=True)
     rep = np.full(inv.max() + 1, len(first))  # first-leg index per order_id

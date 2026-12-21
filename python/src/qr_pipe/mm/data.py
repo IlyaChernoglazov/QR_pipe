@@ -131,15 +131,16 @@ def ensure_features(cfg: MMConfig, day: str, force: bool = False) -> bool:
     return True
 
 
-def ensure_features_days(cfg: MMConfig, days: list[str]) -> list[str]:
+def ensure_features_days(cfg: MMConfig, days: list[str], force: bool = False) -> list[str]:
     """One ``qr features --dates`` call covering every listed day that needs a
     rebuild, parallelizing across (day, symbol) jobs on all cores.
 
     Each rebuilt day keeps every symbol already in its features partition (see
     ``_plan_builds``); days with no wanted symbol in raw_events are excluded
-    from the call. Returns the sorted list of days that were rebuilt.
+    from the call. ``force=True`` rebuilds days that already look complete
+    (e.g. after a feature-builder fix). Returns the sorted rebuilt days.
     """
-    builds = _plan_builds(cfg, days)
+    builds = _plan_builds(cfg, days, force)
     if not builds:
         return []
     todo = sorted(builds)

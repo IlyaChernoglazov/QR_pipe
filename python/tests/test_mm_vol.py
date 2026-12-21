@@ -327,17 +327,21 @@ def test_ewma_fc_n_scaling():
 
 
 def test_trades_frame_toy():
-    """action=1 add + action=2 pairs; first leg per trade_id = aggressor."""
+    """Aggressor leg = larger (newer) order_id, NOT row order: MOEX fx
+    writes the buy leg first even when the seller is the aggressor."""
     from qr_pipe.mm.tape import RawTape
     ev = [
-        dict(action=1, side=0, order_id=11, volume=10, trade_id=-1, ts=0),
-        dict(action=1, side=1, order_id=21, volume=10, trade_id=-1, ts=0),
-        dict(action=2, side=0, order_id=11, volume=4, trade_id=100, ts=NS),
+        dict(action=1, side=0, order_id=12, volume=10, trade_id=-1, ts=0),
+        dict(action=1, side=1, order_id=21, volume=4, trade_id=-1, ts=0),
+        dict(action=1, side=1, order_id=22, volume=6, trade_id=-1, ts=0),
+        # buy 31 sweeps resting asks 21, 22 (buy leg written first)
+        dict(action=2, side=0, order_id=31, volume=4, trade_id=100, ts=NS),
         dict(action=2, side=1, order_id=21, volume=4, trade_id=100, ts=NS),
-        dict(action=2, side=0, order_id=11, volume=6, trade_id=101, ts=NS),
+        dict(action=2, side=0, order_id=31, volume=6, trade_id=101, ts=NS),
         dict(action=2, side=1, order_id=22, volume=6, trade_id=101, ts=NS),
+        # sell 32 hits resting bid 12 (buy leg still written first)
         dict(action=2, side=0, order_id=12, volume=7, trade_id=102, ts=NS),
-        dict(action=2, side=1, order_id=23, volume=7, trade_id=102, ts=NS),
+        dict(action=2, side=1, order_id=32, volume=7, trade_id=102, ts=NS),
     ]
     n = len(ev)
     tape = RawTape(
@@ -356,7 +360,7 @@ def test_trades_frame_toy():
     tr = vol.trades_frame(fr)
     assert tr.height == 2
     assert tr["vol"].to_list() == [10.0, 7.0]
-    assert (tr["side"] == 0).all()
+    assert tr["side"].to_list() == [0, 1]
     assert tr["ts"].to_list() == [NS, NS]
 
 

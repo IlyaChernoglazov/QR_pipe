@@ -46,19 +46,18 @@ def load_trades(store, market: str, day: str, symbol: str,
                 keep_dates: Sequence[str] | None = None,
                 ts_filter: Callable[[np.ndarray], np.ndarray] | None = None
                 ) -> pl.DataFrame:
-    """Match-level trades: one row per (trade_id group), taker side kept.
+    """Match-level trades: one row per trade_id, taker side kept.
 
-    OrderLog writes taker leg first + maker leg(s) after; grouping by
-    trade_id collapses each match to its taker row (volume summed over
-    fills — same match on fx; on futures trade_id is the aggressor order
-    id, but group_by(trade_id) still collapses match pairs correctly
-    because a match shares tid AND ts within one row-pair)."""
+    Taker = leg with the larger (newer) order_id: MOEX fx writes the buy
+    leg first regardless of aggressor, so row order cannot be used.
+    ``qty`` = sum of the leg volumes of the trade_id (both legs)."""
     p = (Path(store) / "raw_events" / f"market={market}"
          / f"date={day}" / "part-0.parquet")
     df = (
         pl.scan_parquet(p)
         .filter((pl.col("symbol") == symbol) & (pl.col("action") == 2))
-        .select("ts_ns", "trade_id", "trade_price", "volume", "side")
+        .select("ts_ns", "trade_id", "order_id", "trade_price", "volume",
+                "side")
         .collect(engine="in-memory")
         .sort("ts_ns")
     )
@@ -71,7 +70,7 @@ def load_trades(store, market: str, day: str, symbol: str,
             pl.col("ts_ns").first(),
             (pl.col("trade_price").first() * PXL).alias("px"),
             pl.col("volume").sum().alias("qty"),
-            pl.col("side").first().alias("side"),
+            pl.col("side").sort_by("order_id").last().alias("side"),
         )
         .sort("ts_ns")
     )

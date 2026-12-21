@@ -297,14 +297,16 @@ def day_tables(fr: pl.DataFrame, tick: int, stale_s: float = 60.0) -> dict:
             trades_per_min=pl.col("n_trades") / a * 60,
             trade_size=pl.col("volume") / pl.col("n_trades"),
             eta=pl.col("n_cont") / (2 * pl.col("n_alt")),
-            bid_outflow_s=(pl.col("l3_bid_touch_fill_qty")
+            # passive fills from the aggressor split (sell aggr hits bids);
+            # L3 touch fills are order-leg metrics and include the
+            # aggressor's own legs (docs/FEATURES.md)
+            bid_outflow_s=(pl.col("sell_aggr_volume")
                            + pl.col("l3_bid_touch_cancel_qty")) / a,
-            ask_outflow_s=(pl.col("l3_ask_touch_fill_qty")
+            ask_outflow_s=(pl.col("buy_aggr_volume")
                            + pl.col("l3_ask_touch_cancel_qty")) / a,
             cancel_fill=(pl.col("l3_bid_touch_cancel_qty")
                          + pl.col("l3_ask_touch_cancel_qty"))
-            / (pl.col("l3_bid_touch_fill_qty")
-               + pl.col("l3_ask_touch_fill_qty")),
+            / (pl.col("buy_aggr_volume") + pl.col("sell_aggr_volume")),
             flow_share=flow_expr,
             aggr_ok=pl.lit(aggr_ok),
         ).with_columns(

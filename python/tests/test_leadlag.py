@@ -85,3 +85,24 @@ def test_gravitation_follower():
     r = g.row(0, named=True)
     assert r["slope_b"] > 0 and r["t_b"] > 5
     assert r["share_b"] > 0.8
+
+
+def test_gravitation_skip_removes_bounce():
+    # common efficient price, A has a big i.i.d. bounce (reverts in A
+    # within 1 s), B lags the price by 3 s: B is the follower.
+    rng = np.random.default_rng(1)
+    n = 40_000
+    p = np.cumsum(rng.normal(0, 1e-5, n))
+    a = p + rng.normal(0, 3e-5, n)
+    b = np.r_[np.full(3, p[0]), p[:-3]]
+    g0 = LL.gravitation([a], [b], horizons_s=(5,), halflife_s=60, skip_s=0)
+    g2 = LL.gravitation([a], [b], horizons_s=(5,), halflife_s=60, skip_s=2)
+    assert g0["share_b"][0] < 0.5          # bounce makes A look like the follower
+    assert g2["share_b"][0] > 0.5          # skip recovers A as the leader
+    assert g2["skip_s"][0] == 2
+
+
+def test_fwd_skip():
+    x = np.arange(6, dtype=float) / 1e4
+    np.testing.assert_allclose(LL._fwd(x, 2, 1)[:3], [2, 2, 2])
+    assert np.isnan(LL._fwd(x, 2, 1)[3:]).all()
