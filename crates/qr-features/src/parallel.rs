@@ -11,7 +11,9 @@ use parquet::{
 };
 use std::{
     fs::File,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::Mutex,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Instant,
 };
 
 /// One day's worth of feature work: the raw files to replay and the parquet
@@ -81,15 +83,21 @@ struct Job {
     rows: i64,
 }
 
-/// Runs the shared (unit, symbol) job pool: jobs are claimed largest-first off
-/// a single counter, so all cores stay busy even when one day has few symbols.
-/// Statistics-less units enter the pool as one serial job. Returns a Summary
-/// per unit, in unit order.
+/// Runs the shared (unit, symbol) job pool: jobs are claimed off a single
+/// counter ordered by unit, largest-first within a unit, so days complete in
+/// order while big jobs still start first. Statistics-less units enter the
+/// pool as one serial job. When a unit's last job lands, the worker that
+/// finished it merges the unit's part files and invokes `on_unit_done`
+/// (progressive publish — parts are merged in symbol order, identical to the
+/// old end-of-run merge). On a job error an abort flag stops workers from
+/// taking new jobs; units already published stay published and the first
+/// error is returned. Returns a Summary per unit, in unit order.
 fn execute(
     units: &[Unit<'_>],
     scanned: Vec<(Split, i64)>,
     plan: &Arc<FeaturePlan>,
     threads: usize,
+    on_unit_done: &(dyn Fn(usize, &mut Summary) -> Result<()> + Sync),
 ) -> Result<Vec<Summary>> {
     let mut jobs = Vec::new();
     for (u, (split, total)) in scanned.into_iter().enumerate() {
@@ -111,35 +119,54 @@ fn execute(
         }
     }
     jobs.sort_by(|a, b| {
-        b.rows
-            .cmp(&a.rows)
-            .then(a.unit.cmp(&b.unit))
+        a.unit
+            .cmp(&b.unit)
+            .then(b.rows.cmp(&a.rows))
             .then(a.symbol.cmp(&b.symbol))
     });
+    let mut counts = vec![0usize; units.len()];
+    for job in &jobs {
+        counts[job.unit] += 1;
+    }
+    let remaining: Vec<AtomicUsize> = counts.into_iter().map(AtomicUsize::new).collect();
+    // (symbol, part, label_part) per unit; serial units carry no parts.
+    let parts: Vec<Mutex<UnitParts>> = (0..units.len()).map(|_| Mutex::new(Vec::new())).collect();
+    let summaries: Vec<Mutex<Summary>> = (0..units.len())
+        .map(|_| Mutex::new(Summary::default()))
+        .collect();
     let next = AtomicUsize::new(0);
-    // (unit, symbol, part, label_part, summary); symbol/part are None for
-    // serial units, whose write_serial already produced the unit's output.
-    type Done = (
-        usize,
-        Option<String>,
-        Option<PathBuf>,
-        Option<PathBuf>,
-        Summary,
-    );
-    let completed = std::thread::scope(|scope| -> Result<Vec<Done>> {
-        let mut handles = Vec::new();
+    let done = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    std::thread::scope(|scope| {
         for _ in 0..threads.min(jobs.len()) {
             let jobs = &jobs;
             let next = &next;
-            handles.push(scope.spawn(move || -> Result<Vec<Done>> {
-                let mut completed = Vec::new();
+            let done = &done;
+            let abort = &abort;
+            let remaining = &remaining;
+            let parts = &parts;
+            let summaries = &summaries;
+            let first_error = &first_error;
+            scope.spawn(move || {
+                let fail = |e: anyhow::Error| {
+                    let mut guard = first_error.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                    abort.store(true, Ordering::Relaxed);
+                };
                 loop {
+                    if abort.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = jobs.get(i) else {
-                        break;
+                        return;
                     };
                     let unit = &units[job.unit];
-                    match &job.symbol {
+                    let started = Instant::now();
+                    let result = match &job.symbol {
                         Some(symbol) => {
                             let part = unit
                                 .path
@@ -148,103 +175,132 @@ fn execute(
                                 unit.path
                                     .with_file_name(format!("labels-{}-{i}.parquet", job.unit))
                             });
-                            let summary = write_serial(
+                            write_serial(
                                 unit.config,
                                 unit.files,
                                 &part,
                                 plan,
                                 label_part.as_deref(),
                                 Some(symbol),
-                            )?;
-                            completed.push((
-                                job.unit,
-                                Some(symbol.clone()),
-                                Some(part),
-                                label_part,
-                                summary,
-                            ));
+                            )
+                            .map(|s| (Some((symbol.clone(), part, label_part)), s))
                         }
-                        None => {
-                            let summary = write_serial(
-                                unit.config,
-                                unit.files,
-                                unit.path,
-                                plan,
-                                unit.label_path,
-                                None,
-                            )?;
-                            completed.push((job.unit, None, None, None, summary));
+                        None => write_serial(
+                            unit.config,
+                            unit.files,
+                            unit.path,
+                            plan,
+                            unit.label_path,
+                            None,
+                        )
+                        .map(|s| (None, s)),
+                    };
+                    let (bundle, summary) = match result {
+                        Ok(ok) => ok,
+                        Err(e) => {
+                            fail(e);
+                            return;
                         }
+                    };
+                    let events = summary.events;
+                    match bundle {
+                        Some((symbol, part, label_part)) => {
+                            parts[job.unit]
+                                .lock()
+                                .unwrap()
+                                .push((symbol, part, label_part));
+                            let mut acc = summaries[job.unit].lock().unwrap();
+                            acc.events += summary.events;
+                            acc.rows += summary.rows;
+                            acc.rules.extend(summary.rules);
+                        }
+                        None => *summaries[job.unit].lock().unwrap() = summary,
+                    }
+                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    eprintln!(
+                        "features job {} {} rows={} events={} {:.0}s [{}/{} jobs]",
+                        unit.config.date,
+                        job.symbol.as_deref().unwrap_or("-"),
+                        job.rows,
+                        events,
+                        started.elapsed().as_secs_f64(),
+                        d,
+                        jobs.len()
+                    );
+                    if remaining[job.unit].fetch_sub(1, Ordering::AcqRel) == 1
+                        && let Err(e) = finish_unit(
+                            units,
+                            job.unit,
+                            &parts[job.unit],
+                            &summaries[job.unit],
+                            on_unit_done,
+                        )
+                    {
+                        fail(e);
+                        return;
                     }
                 }
-                Ok(completed)
-            }));
+            });
         }
-        let mut completed = Vec::new();
-        let mut error = None;
-        for handle in handles {
-            match handle
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("feature worker panicked")))
-            {
-                Ok(parts) => completed.extend(parts),
-                Err(e) => {
-                    error.get_or_insert(e);
-                }
-            }
-        }
-        if let Some(e) = error {
-            return Err(e);
-        }
-        Ok(completed)
-    })?;
-    let mut completed = completed;
-    completed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut parts: Vec<Vec<(PathBuf, Option<PathBuf>)>> =
-        (0..units.len()).map(|_| Vec::new()).collect();
-    let mut summaries: Vec<Option<Summary>> = (0..units.len()).map(|_| None).collect();
-    for (unit, symbol, part, label_part, result) in completed {
-        if symbol.is_none() {
-            summaries[unit] = Some(result);
-            continue;
-        }
-        let summary = summaries[unit].get_or_insert_with(Summary::default);
-        summary.events += result.events;
-        summary.rows += result.rows;
-        summary.rules.extend(result.rules.clone());
-        parts[unit].push((part.unwrap(), label_part));
+    });
+    if let Some(e) = first_error.lock().unwrap().take() {
+        return Err(e);
     }
-    for (u, parts) in parts.into_iter().enumerate() {
-        if parts.is_empty() {
-            continue;
-        }
+    Ok(summaries
+        .into_iter()
+        .map(|s| s.into_inner().unwrap())
+        .collect())
+}
+
+/// Merges one finished unit's part files (symbol order, same as the old
+/// end-of-run merge) and runs the unit's publish callback.
+type UnitParts = Vec<(String, PathBuf, Option<PathBuf>)>;
+
+fn finish_unit(
+    units: &[Unit<'_>],
+    u: usize,
+    parts: &Mutex<UnitParts>,
+    summary: &Mutex<Summary>,
+    on_unit_done: &(dyn Fn(usize, &mut Summary) -> Result<()> + Sync),
+) -> Result<()> {
+    let unit = &units[u];
+    let mut parts = std::mem::take(&mut *parts.lock().unwrap());
+    if !parts.is_empty() {
+        parts.sort();
         merge_files(
-            units[u].path,
-            &parts.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+            unit.path,
+            &parts.iter().map(|(_, p, _)| p.clone()).collect::<Vec<_>>(),
         )?;
-        let label_parts: Vec<PathBuf> = parts.iter().filter_map(|(_, l)| l.clone()).collect();
+        let label_parts: Vec<PathBuf> = parts.iter().filter_map(|(_, _, l)| l.clone()).collect();
         if !label_parts.is_empty() {
-            let label_out = units[u].label_path.map_or_else(
-                || units[u].path.with_file_name("labels.parquet"),
+            let label_out = unit.label_path.map_or_else(
+                || unit.path.with_file_name("labels.parquet"),
                 Path::to_path_buf,
             );
             merge_files(&label_out, &label_parts)?;
         }
+        // free disk right away: long multi-day runs must not accumulate parts
+        for (_, part, label) in &parts {
+            let _ = std::fs::remove_file(part);
+            if let Some(label) = label {
+                let _ = std::fs::remove_file(label);
+            }
+        }
     }
-    Ok(summaries
-        .into_iter()
-        .map(|s| s.unwrap_or_default())
-        .collect())
+    on_unit_done(u, &mut summary.lock().unwrap())
 }
 
 /// Parallel write over several days/units sharing one job pool.
+/// `on_unit_done` runs (inside the worker that finished the unit) right after
+/// the unit's parts are merged — the caller publishes the day there.
 pub(super) fn write_many(
     units: &[Unit<'_>],
     plan: &Arc<FeaturePlan>,
     threads: usize,
+    on_unit_done: &(dyn Fn(usize, &mut Summary) -> Result<()> + Sync),
 ) -> Result<Vec<Summary>> {
     let scanned = units.iter().map(scan).collect::<Result<Vec<_>>>()?;
-    execute(units, scanned, plan, threads)
+    execute(units, scanned, plan, threads, on_unit_done)
 }
 
 /// Single-day parallel write; returns None when the raw files lack usable
@@ -267,7 +323,7 @@ pub(super) fn write(
     if matches!(split, Split::Serial) {
         return Ok(None);
     }
-    let mut summaries = execute(&[unit], vec![(split, total)], plan, threads)?;
+    let mut summaries = execute(&[unit], vec![(split, total)], plan, threads, &|_, _| Ok(()))?;
     Ok(summaries.pop())
 }
 fn merge_files(path: &Path, parts: &[PathBuf]) -> Result<()> {
@@ -546,5 +602,67 @@ mod tests {
         for (summary, bytes) in summaries.iter().zip(&baseline) {
             assert_eq!(*bytes, std::fs::read(&summary.path).unwrap());
         }
+    }
+
+    fn published(root: &Path, date: &str) -> PathBuf {
+        root.join(format!(
+            "features/bar=event/market=futures/date={date}/part-0.parquet"
+        ))
+    }
+
+    /// Serial multi-day run: a failure on day two must not roll back the day
+    /// one partition that was already published.
+    #[test]
+    fn serial_failure_keeps_published_day() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = FeatureSpec {
+            windows: ["10ms".into(), "100ms".into()].into(),
+            ..FeatureSpec::default()
+        };
+        let configs = [
+            fixture_at(root.path(), "2025-01-03", false),
+            fixture_at(root.path(), "2025-01-04", true),
+        ];
+        let err = run_many(&configs, &spec, 1, false).unwrap_err();
+        assert!(err.to_string().contains("nonmonotone"), "{err}");
+        assert!(published(root.path(), "2025-01-03").exists());
+        assert!(!published(root.path(), "2025-01-04").exists());
+    }
+
+    /// Parallel multi-day run: every day is published and no symbol-*/labels-*
+    /// part files are left behind.
+    #[test]
+    fn parallel_publishes_each_day_without_leftover_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = FeatureSpec {
+            windows: ["10ms".into(), "100ms".into()].into(),
+            ..FeatureSpec::default()
+        };
+        let configs = [
+            fixture_at(root.path(), "2025-01-03", false),
+            fixture_at(root.path(), "2025-01-04", false),
+        ];
+        let summaries = run_many(&configs, &spec, 8, false).unwrap();
+        assert_eq!(summaries.len(), 2);
+        for date in ["2025-01-03", "2025-01-04"] {
+            assert!(published(root.path(), date).exists());
+        }
+        let mut leftovers = Vec::new();
+        let mut stack = vec![root.path().to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with("symbol-") || name.starts_with("labels-") {
+                        leftovers.push(entry.path());
+                    }
+                }
+            }
+        }
+        assert!(leftovers.is_empty(), "leftover parts: {leftovers:?}");
     }
 }

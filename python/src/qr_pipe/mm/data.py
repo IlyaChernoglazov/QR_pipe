@@ -87,6 +87,30 @@ def _features_cmd(cfg: MMConfig, symbols: list[str]) -> list[str]:
     ]
 
 
+def _run_streaming(cmd: list[str], what: str) -> None:
+    """Run ``qr`` with stdout+stderr merged and printed line by line as they
+    arrive (long builds stay observable); raise RuntimeError with the
+    collected tail on non-zero exit."""
+    tail: list[str] = []
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        tail.append(line)
+        if len(tail) > 200:
+            tail.pop(0)
+    if proc.wait() != 0:
+        raise RuntimeError(f"qr features failed for {what}:\n{''.join(tail)}")
+
+
 def _plan_builds(cfg: MMConfig, days: list[str], force: bool = False) -> dict[str, list[str]]:
     """Days needing a rebuild mapped to their full --symbols build list:
     (raw ∩ cfg.symbols) ∪ symbols already in the day's features partition
@@ -123,10 +147,8 @@ def ensure_features(cfg: MMConfig, day: str, force: bool = False) -> bool:
     build = builds[day]
     cmd = _features_cmd(cfg, build) + ["--date", day]
     t0 = time.monotonic()
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    _run_streaming(cmd, day)
     wall = time.monotonic() - t0
-    if result.returncode != 0:
-        raise RuntimeError(f"qr features failed for {day} ({wall:.0f}s):\n{result.stdout}\n{result.stderr}")
     print(f"[ensure_features] {day}: built {','.join(build)} in {wall:.0f}s")
     return True
 
@@ -147,10 +169,8 @@ def ensure_features_days(cfg: MMConfig, days: list[str], force: bool = False) ->
     union = sorted(set().union(*(set(b) for b in builds.values())))
     cmd = _features_cmd(cfg, union) + ["--dates", ",".join(todo)]
     t0 = time.monotonic()
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    _run_streaming(cmd, ",".join(todo))
     wall = time.monotonic() - t0
-    if result.returncode != 0:
-        raise RuntimeError(f"qr features failed for {','.join(todo)} ({wall:.0f}s):\n{result.stdout}\n{result.stderr}")
     print(f"[ensure_features_days] {','.join(todo)}: built {','.join(union)} in {wall:.0f}s")
     return todo
 

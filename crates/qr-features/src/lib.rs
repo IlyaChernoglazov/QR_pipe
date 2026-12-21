@@ -16,7 +16,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
 };
 
 mod families;
@@ -973,27 +977,62 @@ pub fn run_many(
             label_path: prep.label_path.as_deref(),
         })
         .collect();
-    let mut summaries = if threads > 1 {
-        parallel::write_many(&units, &plan, threads)?
-    } else {
-        units
-            .iter()
-            .map(|unit| {
-                write_serial(
-                    unit.config,
-                    unit.files,
-                    unit.path,
-                    &plan,
-                    unit.label_path,
-                    None,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?
+    let days = configs.len();
+    let days_done = AtomicUsize::new(0);
+    let started = Instant::now();
+    let publish_unit = |u: usize, summary: &mut Summary| -> Result<()> {
+        publish(&preps[u], summary, labels_only)?;
+        let done = days_done.fetch_add(1, Ordering::Relaxed) + 1;
+        let elapsed = started.elapsed().as_secs();
+        let eta = elapsed / done.max(1) as u64 * (days - done) as u64;
+        eprintln!(
+            "features day {} published rows={} [{}/{}] elapsed={} eta={}",
+            configs[u].date,
+            summary.rows,
+            done,
+            days,
+            fmt_hms(elapsed),
+            fmt_hms(eta)
+        );
+        Ok(())
     };
-    for (prep, summary) in preps.iter().zip(&mut summaries) {
-        publish(prep, summary, labels_only)?;
-    }
+    let summaries = if threads > 1 {
+        parallel::write_many(&units, &plan, threads, &publish_unit)?
+    } else {
+        let mut out = Vec::with_capacity(units.len());
+        for (u, unit) in units.iter().enumerate() {
+            let job_started = Instant::now();
+            let mut summary = write_serial(
+                unit.config,
+                unit.files,
+                unit.path,
+                &plan,
+                unit.label_path,
+                None,
+            )?;
+            eprintln!(
+                "features job {} - rows=- events={} {:.0}s [{}/{} jobs]",
+                configs[u].date,
+                summary.events,
+                job_started.elapsed().as_secs_f64(),
+                u + 1,
+                units.len()
+            );
+            publish_unit(u, &mut summary)?;
+            out.push(summary);
+        }
+        out
+    };
     Ok(summaries)
+}
+
+fn fmt_hms(secs: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
 }
 fn write_serial(
     config: &Config,

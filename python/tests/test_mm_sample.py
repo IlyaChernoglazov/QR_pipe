@@ -4,7 +4,6 @@ session windows."""
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -194,9 +193,8 @@ def test_ensure_features_unions_existing(tmp_path, monkeypatch):
 
     calls = []
     monkeypatch.setattr(
-        data.subprocess, "run",
-        lambda cmd, **kw: calls.append(cmd)
-        or SimpleNamespace(returncode=0, stdout="", stderr=""))
+        data, "_run_streaming",
+        lambda cmd, what: calls.append(cmd))
     assert data.ensure_features(cfg, day)
     cmd = calls[0]
     assert cmd[cmd.index("--symbols") + 1] == "XX,YY"
