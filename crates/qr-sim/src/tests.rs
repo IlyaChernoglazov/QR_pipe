@@ -2027,3 +2027,304 @@ fn synth_informed_takers_show_adverse_selection() {
         "5s={m4_5} 20s={m4_20} se20={se4_20}"
     );
 }
+fn es(ts: i64, symbol: u32, id: u64, side: char, action: i32, price: i64, qty: i64) -> Event {
+    Event {
+        symbol,
+        ..e(ts, id, side, action, price, qty)
+    }
+}
+fn mm_state_multi(root: &Path, c: &Config) -> State {
+    let mut s = state(root, c.clone());
+    s.markets.remove("X");
+    for symbol in &c.symbols {
+        s.markets.insert(
+            symbol.clone(),
+            Market {
+                book: Book::new(Options::default()).unwrap(),
+                phase: Phase::Continuous("test".into()),
+            },
+        );
+    }
+    s.day = "1970-01-01".parse().unwrap();
+    s
+}
+fn own_orders_full(s: &State) -> Vec<(u64, &str, char, i64, i64)> {
+    let mut v: Vec<_> = s
+        .orders
+        .values()
+        .filter(|o| o.cancel_at.is_none())
+        .map(|o| {
+            (
+                o.id,
+                o.symbol.as_str(),
+                o.side.as_char(),
+                o.price.unwrap_or(0),
+                o.remaining,
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+#[test]
+fn mm_levels_places_two_levels_per_side() {
+    let root = tempfile::tempdir().unwrap();
+    let c = mm_config(&[("levels", toml::Value::Integer(2))]);
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_seed(&mut s, &mut m);
+    let mut px: Vec<_> = own_orders(&s)
+        .iter()
+        .map(|&(_, side, px)| (side, px))
+        .collect();
+    px.sort();
+    assert_eq!(
+        px,
+        vec![
+            ('B', 99 * P),
+            ('B', 100 * P),
+            ('S', 102 * P),
+            ('S', 103 * P),
+        ]
+    );
+}
+#[test]
+fn mm_levels_keeps_backup_when_top_becomes_best() {
+    let root = tempfile::tempdir().unwrap();
+    let c = mm_config(&[("levels", toml::Value::Integer(2))]);
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    // market bids at 100 and 99, ask at 102
+    mm_packet(
+        &mut s,
+        &mut m,
+        &[
+            e(0, 1, 'B', 1, 100, 10),
+            e(0, 8, 'B', 1, 99, 10),
+            e(0, 2, 'S', 1, 102, 10),
+        ],
+    );
+    let before = own_orders(&s);
+    let bid_99 = before
+        .iter()
+        .find(|&&(_, side, px)| side == 'B' && px == 99 * P)
+        .unwrap()
+        .0;
+    // best bid 100 removed: our 99 order keeps its queue priority and a
+    // new backup appears at 98
+    mm_packet(&mut s, &mut m, &[e(1, 1, 'B', 0, 100, 10)]);
+    let orders = own_orders(&s);
+    assert!(
+        orders
+            .iter()
+            .any(|&(id, side, px)| id == bid_99 && side == 'B' && px == 99 * P)
+    );
+    assert!(
+        !orders
+            .iter()
+            .any(|&(_, side, px)| side == 'B' && px == 100 * P)
+    );
+    assert!(
+        orders
+            .iter()
+            .any(|&(_, side, px)| side == 'B' && px == 98 * P)
+    );
+    // ask side untouched: still 102 and 103
+    assert!(
+        orders
+            .iter()
+            .any(|&(_, side, px)| side == 'S' && px == 102 * P)
+    );
+    assert!(
+        orders
+            .iter()
+            .any(|&(_, side, px)| side == 'S' && px == 103 * P)
+    );
+}
+#[test]
+fn mm_levels_inventory_caps_deeper_levels() {
+    for (max_inv, want) in [(15i64, vec![10i64, 5]), (10, vec![10])] {
+        let root = tempfile::tempdir().unwrap();
+        let c = mm_config(&[
+            ("levels", toml::Value::Integer(2)),
+            ("size", toml::Value::Integer(10)),
+            ("max_inventory", toml::Value::Integer(max_inv)),
+        ]);
+        let mut s = mm_state(root.path(), &c);
+        let mut m = mm(&c);
+        mm_seed(&mut s, &mut m);
+        let mut bids: Vec<i64> = own_orders_full(&s)
+            .iter()
+            .filter(|o| o.2 == 'B')
+            .map(|o| o.4)
+            .collect();
+        bids.sort_by(|a, b| b.cmp(a));
+        assert_eq!(bids, want, "max_inventory={max_inv}");
+    }
+}
+#[test]
+fn mm_lead_trigger_pulls_adverse_side() {
+    let root = tempfile::tempdir().unwrap();
+    let mut lead = toml::map::Map::new();
+    lead.insert("1970-01-01".into(), toml::Value::String("L".into()));
+    let c = mm_config(&[
+        (
+            "quote_symbols",
+            toml::Value::Array(vec![toml::Value::String("Q".into())]),
+        ),
+        ("lead_symbols", toml::Value::Table(lead)),
+        ("lead_move_half_ticks", toml::Value::Integer(1)),
+        ("lead_hold_ms", toml::Value::Integer(200)),
+    ]);
+    let mut c = c;
+    c.symbols = vec!["Q".into(), "L".into()];
+    let mut s = mm_state_multi(root.path(), &c);
+    let mut m = mm(&c);
+    // seed Q (100/102) and L (200/202); sets L ref2 = 402*P
+    complete_packet(
+        &mut s,
+        &mut m,
+        &[es(1, 0, 1, 'B', 1, 100, 10), es(1, 0, 2, 'S', 1, 102, 10)],
+    )
+    .unwrap();
+    complete_packet(
+        &mut s,
+        &mut m,
+        &[es(2, 1, 3, 'B', 1, 200, 10), es(2, 1, 4, 'S', 1, 202, 10)],
+    )
+    .unwrap();
+    let orders = own_orders_full(&s);
+    assert_eq!(orders.len(), 2);
+    assert!(orders.iter().all(|o| o.1 == "Q"));
+    let q_bid = orders.iter().find(|o| o.2 == 'B').unwrap().0;
+    let q_ask = orders.iter().find(|o| o.2 == 'S').unwrap().0;
+    // L mid down half a tick (200->199 bid): Q bid pulled for 200ms
+    complete_packet(
+        &mut s,
+        &mut m,
+        &[es(3, 1, 3, 'B', 0, 200, 10), es(3, 1, 5, 'B', 1, 199, 10)],
+    )
+    .unwrap();
+    let orders = own_orders_full(&s);
+    assert!(orders.iter().all(|o| o.1 == "Q"));
+    assert!(!orders.iter().any(|o| o.2 == 'B'));
+    assert!(orders.iter().any(|o| o.0 == q_ask));
+    // a Q packet inside the hold keeps the bid pulled
+    complete_packet(&mut s, &mut m, &[es(4, 0, 6, 'B', 1, 99, 5)]).unwrap();
+    assert!(!own_orders_full(&s).iter().any(|o| o.2 == 'B'));
+    // after the hold expires the bid re-posts at the best
+    complete_packet(
+        &mut s,
+        &mut m,
+        &[es(3 + 300 * 1_000_000, 0, 7, 'B', 1, 99, 5)],
+    )
+    .unwrap();
+    let orders = own_orders_full(&s);
+    assert!(
+        orders
+            .iter()
+            .any(|o| o.2 == 'B' && o.3 == 100 * P && o.0 != q_bid)
+    );
+    // L mid up half a tick: ask pulled, bid stays
+    complete_packet(
+        &mut s,
+        &mut m,
+        &[
+            es(3 + 400 * 1_000_000, 1, 5, 'B', 0, 199, 10),
+            es(3 + 400 * 1_000_000, 1, 8, 'B', 1, 201, 10),
+        ],
+    )
+    .unwrap();
+    let orders = own_orders_full(&s);
+    assert!(orders.iter().any(|o| o.2 == 'B' && o.3 == 100 * P));
+    assert!(!orders.iter().any(|o| o.2 == 'S'));
+}
+#[test]
+fn mm_lead_levels2_backup_survives_hold() {
+    let root = tempfile::tempdir().unwrap();
+    let mut lead = toml::map::Map::new();
+    lead.insert("1970-01-01".into(), toml::Value::String("L".into()));
+    let mut c = mm_config(&[
+        ("levels", toml::Value::Integer(2)),
+        (
+            "quote_symbols",
+            toml::Value::Array(vec![toml::Value::String("Q".into())]),
+        ),
+        ("lead_symbols", toml::Value::Table(lead)),
+        ("lead_move_half_ticks", toml::Value::Integer(1)),
+        ("lead_hold_ms", toml::Value::Integer(200)),
+    ]);
+    c.symbols = vec!["Q".into(), "L".into()];
+    let mut s = mm_state_multi(root.path(), &c);
+    let mut m = mm(&c);
+    complete_packet(
+        &mut s,
+        &mut m,
+        &[es(1, 0, 1, 'B', 1, 100, 10), es(1, 0, 2, 'S', 1, 102, 10)],
+    )
+    .unwrap();
+    complete_packet(
+        &mut s,
+        &mut m,
+        &[es(2, 1, 3, 'B', 1, 200, 10), es(2, 1, 4, 'S', 1, 202, 10)],
+    )
+    .unwrap();
+    // L mid down: only the top bid (100) is pulled; backup 99 survives
+    complete_packet(
+        &mut s,
+        &mut m,
+        &[es(3, 1, 3, 'B', 0, 200, 10), es(3, 1, 5, 'B', 1, 199, 10)],
+    )
+    .unwrap();
+    let orders = own_orders_full(&s);
+    assert!(orders.iter().all(|o| o.1 == "Q"));
+    let bids: Vec<i64> = orders.iter().filter(|o| o.2 == 'B').map(|o| o.3).collect();
+    assert_eq!(bids, vec![99 * P]);
+}
+#[test]
+fn mm_levels_lead_param_validation() {
+    let check = |pairs: &[(&str, toml::Value)], symbols: &[&str]| {
+        let mut c = mm_config(pairs);
+        c.symbols = symbols.iter().map(|s| s.to_string()).collect();
+        mmbase::MmBaseline::new(&c)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let lead = |sym: &str| {
+        let mut t = toml::map::Map::new();
+        t.insert("1970-01-01".into(), toml::Value::String(sym.into()));
+        toml::Value::Table(t)
+    };
+    // lead symbol outside the universe
+    assert!(check(&[("lead_symbols", lead("L"))], &["Q"]).is_err());
+    // lead also quoted
+    assert!(
+        check(
+            &[
+                ("lead_symbols", lead("L")),
+                (
+                    "quote_symbols",
+                    toml::Value::Array(vec![
+                        toml::Value::String("Q".into()),
+                        toml::Value::String("L".into()),
+                    ]),
+                ),
+            ],
+            &["Q", "L"],
+        )
+        .is_err()
+    );
+    // quote_symbols outside the universe
+    assert!(
+        check(
+            &[(
+                "quote_symbols",
+                toml::Value::Array(vec![toml::Value::String("ZZZ".into())]),
+            )],
+            &["Q"],
+        )
+        .is_err()
+    );
+    // levels = 0
+    assert!(check(&[("levels", toml::Value::Integer(0))], &["Q"]).is_err());
+}

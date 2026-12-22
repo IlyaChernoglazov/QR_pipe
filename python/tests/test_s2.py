@@ -194,3 +194,135 @@ def test_markout_table_clusters_by_day(tmp_path):
     assert row["n"] == 6
     assert row["mean"] == pytest.approx((3 * 1 + 3 * -1) / 6)
     assert "se" in t.columns and "mean_qw" in t.columns
+
+
+def test_toxic_contexts():
+    rows = []
+    for d in range(10):
+        for i in range(30):
+            rows.append({"day": f"d{d}", "bkt": "good", "mo_5000ms": 0.0, "qty": 1})
+            rows.append({"day": f"d{d}", "bkt": "toxic", "mo_5000ms": -1.0, "qty": 1})
+            rows.append({"day": f"d{d}", "bkt": "mild", "mo_5000ms": -0.05, "qty": 1})
+    mk = pl.DataFrame(rows)
+    tox = s2.toxic_contexts(mk, ["bkt"], 5000, delta=0.1, t_min=3.0, n_min=100)
+    assert tox.height == 1
+    r = tox.row(0, named=True)
+    assert r["context"] == "bkt" and r["bucket"] == "toxic"
+    assert r["n"] == 300
+    assert r["mo_ticks"] == pytest.approx(-1.0)
+    assert r["diff_vs_all"] == pytest.approx(-0.65)
+    # mildly bad bucket is not flagged; high n_min flags nothing
+    assert s2.toxic_contexts(mk, ["bkt"], 5000, n_min=1000).is_empty()
+
+
+TOB_DAY = "2025-10-21"
+T0 = 1_761_072_000_000_000_000  # 2025-10-21 09:00:00 UTC = 12:00 MSK
+
+
+def _tob_store(tmp_path, rows, market="futures"):
+    p = tmp_path / "store" / "top_of_book" / f"market={market}" / f"date={TOB_DAY}"
+    p.mkdir(parents=True)
+    pl.DataFrame(
+        rows,
+        schema={"symbol": pl.Utf8, "ts_ns": pl.Datetime("ns", "UTC"),
+                "bid_px": pl.Int64, "ask_px": pl.Int64},
+    ).write_parquet(p / "part-0.parquet")
+    return tmp_path / "store"
+
+
+def test_fill_contexts(tmp_path):
+    b0, a0 = int(100.0 * SCALE), int(100.002 * SCALE)
+    mk_rows = [
+        # fill 150ms after activation -> "100ms-1s"; buy at best bid -> depth 0
+        {"order_id": 1, "ts_ns": T0 + 150_000_000, "side": "B",
+         "price": b0, "qty": 5, "mid_pre": 100.001, "mid_5000ms": 100.001},
+        # sell one tick above best ask -> depth 1
+        {"order_id": 2, "ts_ns": T0 + 2_000_000_000, "side": "S",
+         "price": a0 + TICK, "qty": 5, "mid_pre": 100.001, "mid_5000ms": 100.001},
+    ]
+    order_rows = [
+        {"id": 1, "ts_ns": T0, "symbol": "X", "side": "B", "price": b0,
+         "qty": 5, "remaining": 5, "status": "active", "reason": "",
+         "phase": "c", "queue_ahead": 0, "level_qty": 300},
+        {"id": 2, "ts_ns": T0, "symbol": "X", "side": "S", "price": a0 + TICK,
+         "qty": 5, "remaining": 5, "status": "active", "reason": "",
+         "phase": "c", "queue_ahead": 0, "level_qty": 150},
+    ]
+    run = _write_run(tmp_path, mk_rows, order_rows=order_rows)
+    # TOB: X best 100.0/100.002 just before activation; lead L mid falls
+    # 2 ticks between t-1s and t-1ns for the buy fill -> adverse -2 ticks
+    lb0, la0 = int(200.0 * SCALE), int(200.004 * SCALE)  # mid 200.002
+    lb1, la1 = int(199.998 * SCALE), int(200.002 * SCALE)  # mid 200.000
+    store = _tob_store(tmp_path, [
+        {"symbol": "X", "ts_ns": T0 - 1, "bid_px": b0, "ask_px": a0},
+        {"symbol": "L", "ts_ns": T0 - 10, "bid_px": lb0, "ask_px": la0},
+        {"symbol": "L", "ts_ns": T0 + 150_000_000 - 2, "bid_px": lb1, "ask_px": la1},
+    ])
+    mk = s2.load_markouts(run, TICK, LOT)
+    df = s2.fill_contexts(mk, run, store, "futures",
+                          lead_by_day={TOB_DAY: "L"},
+                          lead_windows_ms=(100,)).sort("order_id")
+    assert df["age_ms"].to_list() == pytest.approx([150.0, 2000.0])
+    assert df["age_bucket"].to_list() == ["100ms-1s", "1-10s"]
+    assert df["level0_bucket"].to_list() == ["201-1000", "51-200"]
+    assert df["entry_depth"].to_list() == [0, 1]
+    # buy fill: lead mid 200.002 -> 200.000 over 1s => s=+1, -2 ticks adverse
+    assert df["lead_w100"][0] == pytest.approx(-2.0)
+    assert df["lead_w100_b"].to_list()[0] == "adverse"
+
+
+def test_lead_symbols_by_day(monkeypatch):
+    from qr_pipe.mm import data, sample
+
+    monkeypatch.setattr(data, "trading_days",
+                        lambda cfg: ["2025-10-21", "2025-10-22", "2025-10-23"])
+    idx = {
+        "2025-10-21": pl.DataFrame(
+            {"symbol": ["CRZ5", "CRM6"], "msk_date": ["2025-10-21"] * 2,
+             "n_trades": [50, 100]}),
+        "2025-10-22": pl.DataFrame(
+            {"symbol": ["CRM6"], "msk_date": ["2025-10-22"],
+             "n_trades": [200]}),
+        # no own-date trades -> skipped
+        "2025-10-23": pl.DataFrame(
+            {"symbol": ["CRM6"], "msk_date": ["2025-10-22"],
+             "n_trades": [300]}),
+    }
+    monkeypatch.setattr(sample, "day_index",
+                        lambda cfg, day, names=(): idx[day])
+    out = s2.lead_symbols_by_day("2025-10-21", "2025-10-23", "CR", "futures")
+    assert out == {"2025-10-21": "CRM6", "2025-10-22": "CRM6"}
+
+
+def test_baseline_config_levels_lead(monkeypatch):
+    monkeypatch.setattr(
+        s2, "lead_symbols_by_day",
+        lambda start, end, family, market, cfg=None: {"2025-10-21": "CRZ5"})
+    c = s2.baseline_config("CNYRUBF", "2025-10-21", "2025-10-22",
+                           levels=2, lead_family="CR", lead_move_half_ticks=1)
+    assert c["symbols"] == ["CNYRUBF", "CRZ5"]
+    p = c["params"]
+    assert p["levels"] == 2
+    assert p["quote_symbols"] == ["CNYRUBF"]
+    assert p["lead_symbols"] == {"2025-10-21": "CRZ5"}
+    assert p["lead_move_half_ticks"] == 1 and p["lead_hold_ms"] == 200
+    assert p["lead_tick_size"] == p["tick_size"]
+    assert c["lot_sizes"]["CRZ5"] == c["lot_sizes"]["CNYRUBF"]
+    assert "CRZ5" in c["symbol_max_position"] and "CRZ5" in c["symbol_max_order_qty"]
+    json.dumps(c)
+    # defaults unchanged: no levels/lead keys, single symbol
+    d = s2.baseline_config("CNYRUBF", "2025-10-21", "2025-10-22")
+    assert d["symbols"] == ["CNYRUBF"]
+    assert "levels" not in d["params"]
+    assert not any(k.startswith("lead") or k == "quote_symbols" for k in d["params"])
+
+
+def test_markout_table_se_uses_group_mean():
+    # two buckets with constant per-day means far apart: within-bucket
+    # cluster variance is zero, so se must be 0 for both buckets
+    rows = []
+    for d in ("2026-01-01", "2026-01-02", "2026-01-03"):
+        rows += [{"day": d, "k": "a", "qty": 1, "mo_100ms": 1.0}] * 4
+        rows += [{"day": d, "k": "b", "qty": 1, "mo_100ms": -1.0}] * 4
+    t = s2.markout_table(pl.DataFrame(rows), by=("k",), kind="mo")
+    assert t["se"].to_list() == [0.0, 0.0]

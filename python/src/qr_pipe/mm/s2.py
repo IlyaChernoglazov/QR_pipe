@@ -45,6 +45,11 @@ def baseline_config(
     sigma_file=None,
     sigma_backoff=None,
     sigma_pull=None,
+    levels: int = 1,
+    lead_family=None,
+    lead_move_half_ticks: int = 1,
+    lead_hold_ms: int = 200,
+    lead_tick=None,
     tick: int = 100_000,
     lot: int = 1000,
     fees=None,
@@ -59,6 +64,15 @@ def baseline_config(
     md_latency = order_latency = latency_us/2 (decision sees the book
     half a trip stale, order arrives half a trip late) and
     cancel_latency = fill_latency = latency_us/2.
+
+    `levels` quotes that many price levels per side (backup quotes one
+    tick behind the top). `lead_family` (e.g. "CR") arms the lead
+    trigger: per day the family's most-traded contract is added to the
+    universe as a non-quoted lead; a >= `lead_move_half_ticks` half-tick
+    lead mid move pulls the adverse-side top level for `lead_hold_ms`.
+    With all defaults the emitted config is identical to before
+    (levels/lead params only appear when enabled), so run hashes are
+    unchanged.
     """
     cfg = MMConfig()
     params = {
@@ -76,6 +90,21 @@ def baseline_config(
         params["sigma_backoff"] = float(sigma_backoff)
     if sigma_pull is not None:
         params["sigma_pull"] = float(sigma_pull)
+    if int(levels) != 1:
+        params["levels"] = int(levels)
+    symbols = [symbol]
+    if lead_family and int(lead_move_half_ticks) > 0:
+        leads = lead_symbols_by_day(start or cfg.start or "",
+                                    end or cfg.end or "",
+                                    lead_family, market, cfg)
+        if leads:
+            lead_syms = sorted(set(leads.values()))
+            symbols += lead_syms
+            params["quote_symbols"] = [symbol]
+            params["lead_symbols"] = leads
+            params["lead_move_half_ticks"] = int(lead_move_half_ticks)
+            params["lead_hold_ms"] = int(lead_hold_ms)
+            params["lead_tick_size"] = int(lead_tick or tick)
     half = int(round(latency_us * 500))  # us -> ns, half of round trip
     if fees is None:
         fees = {"maker_bps": 0.0, "taker_bps": 0.45 if market == "fx" else 0.44}
@@ -85,12 +114,12 @@ def baseline_config(
         "market": market,
         "start": start or cfg.start or "",
         "end": end or cfg.end or "",
-        "symbols": [symbol],
+        "symbols": symbols,
         "strategy": "mm_baseline",
         "params": params,
         "calendar": str(calendar or cfg.calendar),
         "section_map": str(cfg.section_map),
-        "lot_sizes": {symbol: int(lot)},
+        "lot_sizes": {s: int(lot) for s in symbols},
         "fees": {market: dict(fees)},
         "md_latency_ns": half,
         "order_latency_ns": half,
@@ -101,10 +130,34 @@ def baseline_config(
         "queue_position": float(queue_position),
         "max_position": 4 * int(max_inventory),
         "max_order_qty": 10**6,
-        "symbol_max_position": {symbol: 4 * int(max_inventory)},
-        "symbol_max_order_qty": {symbol: max(int(size), 100)},
+        "symbol_max_position": {s: 4 * int(max_inventory) for s in symbols},
+        "symbol_max_order_qty": {s: max(int(size), 100) for s in symbols},
         "markout_horizons_ns": [int(h) * 1_000_000 for h in horizons_ms],
     }
+
+
+def lead_symbols_by_day(start: str, end: str, family: str = "CR",
+                        market: str = "futures", cfg=None) -> dict:
+    """Per trading day in [start, end], the ``family`` contract with the
+    most own-date trades (msk_date == partition day; ties lexicographic).
+    Days without a matching symbol are skipped."""
+    from . import data, sample
+    base = cfg or MMConfig()
+    c = MMConfig(root=Path(base.root))
+    c.market = market
+    c.symbols = (family,)
+    c.start, c.end, c.dates = start, end, None
+    out = {}
+    for day in data.trading_days(c):
+        idx = sample.day_index(c, day, names=(family,))
+        if idx.is_empty():
+            continue
+        own = idx.filter((pl.col("msk_date") == day) & (pl.col("n_trades") > 0))
+        if own.is_empty():
+            continue
+        row = own.sort("n_trades", "symbol", descending=[True, False]).row(0, named=True)
+        out[day] = row["symbol"]
+    return out
 
 
 def synth_store(out_dir, **params) -> Path:
@@ -215,11 +268,17 @@ def load_markouts(run_dir, tick: int = 100_000, lot: int = 1000) -> pl.DataFrame
         .then(None)
         .when(pl.col("q_frac0") == 0)
         .then(pl.lit("0"))
+        .when(pl.col("q_frac0") <= 0.25)
+        .then(pl.lit("≤25%"))
         .when(pl.col("q_frac0") <= 0.5)
-        .then(pl.lit("1-50%"))
+        .then(pl.lit("≤50%"))
+        .when(pl.col("q_frac0") <= 0.75)
+        .then(pl.lit("≤75%"))
         .when(pl.col("q_frac0") <= 0.9)
-        .then(pl.lit("50-90%"))
-        .otherwise(pl.lit(">90%"))
+        .then(pl.lit("≤90%"))
+        .when(pl.col("q_frac0") <= 0.99)
+        .then(pl.lit("≤99%"))
+        .otherwise(pl.lit(">99%"))
         .alias("qa_bucket"),
     )
     for col in horizon_columns(mk, "mid"):
@@ -236,7 +295,8 @@ def load_markouts(run_dir, tick: int = 100_000, lot: int = 1000) -> pl.DataFrame
 
 def markout_table(mk: pl.DataFrame, by=(), kind: str = "adv") -> pl.DataFrame:
     """Long table group x horizon_ms: n, mean, day-clustered se,
-    qty-weighted mean. Cluster se = sqrt(sum_d (sum_i x_i - n_d*mean)^2)/n."""
+    qty-weighted mean. Cluster se = sqrt(sum_d (sum_i x_i - n_d*mean_g)^2)/n,
+    mean_g = the group's own mean."""
     cols = horizon_columns(mk, kind)
     keys = list(by)
     day_col = pl.col("day") if "day" in mk.columns else pl.lit("all").alias("day")
@@ -255,15 +315,17 @@ def markout_table(mk: pl.DataFrame, by=(), kind: str = "adv") -> pl.DataFrame:
             (pl.col(col) * pl.col("qty")).sum().alias("day_xq"),
             pl.col("qty").sum().alias("day_q"),
         )
-        n = stats["day_n"].sum()
-        if n == 0:
+        if stats["day_n"].sum() == 0:
             continue
-        mean = stats["day_sum"].sum() / n
+        # cluster residuals around each GROUP's own mean (not the pooled one)
+        stats = stats.with_columns(
+            (pl.col("day_sum").sum().over(gkeys) / pl.col("day_n").sum().over(gkeys)).alias("_gmean")
+        )
         agg = stats.group_by(gkeys).agg(
             pl.len().alias("n_days"),
             pl.col("day_n").sum().alias("n"),
             pl.col("day_sum").sum().alias("x_sum"),
-            ((pl.col("day_sum") - pl.col("day_n") * mean) ** 2).sum().alias("ss"),
+            ((pl.col("day_sum") - pl.col("day_n") * pl.col("_gmean")) ** 2).sum().alias("ss"),
             pl.col("day_xq").sum().alias("xq"),
             pl.col("day_q").sum().alias("q"),
         )
@@ -438,3 +500,217 @@ def ts_resolution(store, market: str, day: str, symbol: str) -> dict:
             "sql_datetime_grid": float(np.mean(np.isin((t // 1_000_000) % 10, (0, 3, 7))))
             if len(t) else np.nan,
             "min_gap_ms": float(d.min() / 1e6) if len(d) else np.nan}
+
+
+def _tob_day(store: Path, market: str, day: str) -> pl.DataFrame:
+    """top_of_book part-0 for one day: symbol, ts (Int64 ns), bid/ask px."""
+    p = Path(store) / "top_of_book" / f"market={market}" / f"date={day}" / "part-0.parquet"
+    empty = pl.DataFrame(schema={"symbol": pl.Utf8, "ts": pl.Int64,
+                                 "bid_px": pl.Int64, "ask_px": pl.Int64})
+    if not p.exists():
+        return empty
+    return (
+        pl.read_parquet(p)
+        .select("symbol", pl.col("ts_ns").cast(pl.Int64).alias("ts"),
+                "bid_px", "ask_px")
+        .sort("ts")
+    )
+
+
+def fill_contexts(mk: pl.DataFrame, run_dir, store, market: str,
+                  lead_by_day=None, tick: int = 100_000,
+                  lead_windows_ms=(10, 100, 1000)) -> pl.DataFrame:
+    """Enrich a load_markouts frame with fill contexts.
+
+    Adds: age_ms / age_bucket (fill vs order activation ts), level0_bucket
+    (level qty at entry, lots), entry_depth (ticks between our order price
+    and the same-side top_of_book best at activation-1ns; 0 = at best,
+    1 = one behind), and for each w in lead_windows_ms the lead move
+    lead_w{w} = s*(lead_mid(t-1ns) - lead_mid(t-w ms))/tick with bucket
+    lead_w{w}_b in {"adverse","flat","favorable"} (negative = the lead
+    moved against our fill). Lead columns need lead_by_day from
+    lead_symbols_by_day; skipped when None.
+    """
+    run_dir, store = Path(run_dir), Path(store)
+    orders = (
+        pl.read_parquet(run_dir / "orders.parquet")
+        .filter(pl.col("status") == "active")
+        .unique(subset=["id"], keep="first")
+        .select(
+            pl.col("id").alias("order_id"),
+            pl.col("ts_ns").alias("active_ts"),
+            pl.col("symbol").alias("o_symbol"),
+            pl.col("side").alias("o_side"),
+            pl.col("price").alias("o_price"),
+        )
+    )
+    out = mk.join(orders, on="order_id", how="left").with_columns(
+        pl.int_range(0, pl.len()).alias("_i")
+    )
+    out = out.with_columns(
+        (pl.col("ts_ns") - pl.col("active_ts")).alias("age_ns")
+    ).with_columns(
+        (pl.col("age_ns") / 1e6).alias("age_ms"),
+        pl.when(pl.col("age_ns").is_null())
+        .then(None)
+        .when(pl.col("age_ns") < 100_000_000)
+        .then(pl.lit("<100ms"))
+        .when(pl.col("age_ns") < 1_000_000_000)
+        .then(pl.lit("100ms-1s"))
+        .when(pl.col("age_ns") < 10_000_000_000)
+        .then(pl.lit("1-10s"))
+        .otherwise(pl.lit(">10s"))
+        .alias("age_bucket"),
+        pl.when(pl.col("level0").is_null())
+        .then(None)
+        .when(pl.col("level0") <= 0)
+        .then(pl.lit("0"))
+        .when(pl.col("level0") <= 50)
+        .then(pl.lit("1-50"))
+        .when(pl.col("level0") <= 200)
+        .then(pl.lit("51-200"))
+        .when(pl.col("level0") <= 1000)
+        .then(pl.lit("201-1000"))
+        .otherwise(pl.lit(">1000"))
+        .alias("level0_bucket"),
+    )
+    days = sorted(str(d) for d in out.get_column("day").unique().to_list())
+    tob = {d: _tob_day(store, market, d) for d in days}
+    tob = {d: f for d, f in tob.items() if f.height}
+    # ---- entry depth: same-side TOB best at activation-1ns ----
+    left = (
+        out.filter(pl.col("active_ts").is_not_null())
+        .select(
+            "_i",
+            pl.col("o_symbol").alias("sym"),
+            pl.col("o_side").alias("oside"),
+            pl.col("o_price"),
+            (pl.col("active_ts") - 1).alias("ts"),
+            pl.col("day").cast(pl.Utf8).alias("_day"),
+        )
+        .sort("ts")
+    )
+    parts = []
+    for day, f in tob.items():
+        sub = left.filter(pl.col("_day") == day)
+        if sub.is_empty():
+            continue
+        parts.append(
+            sub.join_asof(f, left_on="ts", right_on="ts",
+                          by_left="sym", by_right="symbol",
+                          check_sortedness=False)
+        )
+    if parts:
+        depth = pl.concat(parts).select(
+            "_i",
+            pl.when(pl.col("oside") == "B")
+            .then((pl.col("bid_px") - pl.col("o_price")) / tick)
+            .otherwise((pl.col("o_price") - pl.col("ask_px")) / tick)
+            .cast(pl.Int64)
+            .alias("entry_depth"),
+        )
+        out = out.join(depth, on="_i", how="left")
+    else:
+        out = out.with_columns(pl.lit(None).cast(pl.Int64).alias("entry_depth"))
+    # ---- lead moves per window ----
+    if lead_by_day:
+        left = out.select(
+            "_i", pl.col("ts_ns").alias("ts"), "s",
+            pl.col("day").cast(pl.Utf8).alias("_day"),
+        ).sort("ts")
+        lead_tob = {}
+        for day, lead_sym in lead_by_day.items():
+            f = tob.get(day)
+            if f is None:
+                continue
+            lf = f.filter(pl.col("symbol") == lead_sym).select(
+                "ts", ((pl.col("bid_px") + pl.col("ask_px")) / 2.0).alias("mid")
+            )
+            if lf.height:
+                lead_tob[day] = lf
+        # mid strictly before the fill
+        now_parts = []
+        for day, lf in lead_tob.items():
+            sub = left.filter(pl.col("_day") == day).with_columns(
+                (pl.col("ts") - 1).alias("tkey")
+            ).sort("tkey")
+            if sub.is_empty():
+                continue
+            now_parts.append(
+                sub.join_asof(lf, left_on="tkey", right_on="ts")
+                .select("_i", pl.col("mid").alias("mid_now"))
+            )
+        if now_parts:
+            out = out.join(pl.concat(now_parts), on="_i", how="left")
+        else:
+            out = out.with_columns(pl.lit(None).cast(pl.Float64).alias("mid_now"))
+        for w in lead_windows_ms:
+            wcol, bcol = f"lead_w{w}", f"lead_w{w}_b"
+            wparts = []
+            for day, lf in lead_tob.items():
+                sub = left.filter(pl.col("_day") == day).with_columns(
+                    (pl.col("ts") - int(w) * 1_000_000).alias("tkey")
+                ).sort("tkey")
+                if sub.is_empty():
+                    continue
+                wparts.append(
+                    sub.join_asof(lf, left_on="tkey", right_on="ts")
+                    .select("_i", pl.col("mid").alias("mid_past"))
+                )
+            if wparts:
+                out = out.join(pl.concat(wparts), on="_i", how="left")
+                out = out.with_columns(
+                    pl.when(pl.col("mid_now").is_null() | pl.col("mid_past").is_null())
+                    .then(None)
+                    .otherwise(
+                        (pl.col("s") * (pl.col("mid_now") - pl.col("mid_past")) / tick)
+                    )
+                    .alias(wcol)
+                ).with_columns(
+                    pl.when(pl.col(wcol).is_null())
+                    .then(None)
+                    .when(pl.col(wcol) < 0)
+                    .then(pl.lit("adverse"))
+                    .when(pl.col(wcol) > 0)
+                    .then(pl.lit("favorable"))
+                    .otherwise(pl.lit("flat"))
+                    .alias(bcol)
+                ).drop("mid_past")
+            else:
+                out = out.with_columns(
+                    pl.lit(None).cast(pl.Float64).alias(wcol),
+                    pl.lit(None).cast(pl.Utf8).alias(bcol),
+                )
+        out = out.drop("mid_now")
+    return out.drop("_i").sort("order_id")
+
+
+_TOX_SCHEMA = {"context": pl.Utf8, "bucket": pl.Utf8, "n": pl.UInt32,
+               "mo_ticks": pl.Float64, "diff_vs_all": pl.Float64, "t": pl.Float64}
+
+
+def toxic_contexts(mk: pl.DataFrame, keys, h_ms: int, delta: float = 0.1,
+                   t_min: float = 3.0, n_min: int = 500) -> pl.DataFrame:
+    """Buckets whose day-clustered mean mo(h) is significantly worse than
+    the overall mean: n >= n_min, mean - overall <= -delta ticks and
+    (mean - overall)/se <= -t_min. Returns context/bucket/n/mo_ticks/
+    diff_vs_all/t."""
+    overall = markout_table(mk, kind="mo").filter(pl.col("horizon_ms") == h_ms)
+    if overall.is_empty():
+        return pl.DataFrame(schema=_TOX_SCHEMA)
+    om = overall["mean"][0]
+    rows = []
+    for key in keys:
+        t = markout_table(mk, by=(key,), kind="mo").filter(
+            pl.col("horizon_ms") == h_ms)
+        for r in t.iter_rows(named=True):
+            diff = r["mean"] - om
+            se = r["se"] or 0.0
+            tstat = diff / se if se > 0 else (float("-inf") if diff < 0 else 0.0)
+            if r["n"] >= n_min and diff <= -delta and tstat <= -t_min:
+                rows.append({"context": key, "bucket": str(r[key]), "n": int(r["n"]),
+                             "mo_ticks": float(r["mean"]), "diff_vs_all": float(diff),
+                             "t": float(tstat)})
+    if not rows:
+        return pl.DataFrame(schema=_TOX_SCHEMA)
+    return pl.DataFrame(rows).sort("diff_vs_all")
