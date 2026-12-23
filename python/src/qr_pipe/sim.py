@@ -29,12 +29,14 @@ class Run:
 def _binary(value: str | Path | None) -> str:
     if value is not None:
         return str(Path(value).expanduser())
-    if candidate := os.environ.get("QR_BIN") or shutil.which("qr"):
+    if candidate := os.environ.get("QR_BIN"):
         return candidate
-    repo = Path(__file__).resolve().parents[3]
-    candidate = repo / "target/release" / ("qr.exe" if os.name == "nt" else "qr")
-    if candidate.is_file():
+    from .mm.config import newest_qr_bin
+
+    if candidate := newest_qr_bin(Path(__file__).resolve().parents[3]):
         return str(candidate)
+    if candidate := shutil.which("qr"):
+        return candidate
     raise FileNotFoundError("qr binary not found; set QR_BIN or build cargo build --release")
 
 

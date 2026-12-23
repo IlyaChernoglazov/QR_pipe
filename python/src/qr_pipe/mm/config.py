@@ -68,7 +68,8 @@ class MMConfig:
 
     @property
     def qr_bin(self) -> Path:
-        return Path(_env("QR_BIN") or self.repo / "target" / "release" / "qr.exe")
+        return Path(_env("QR_BIN") or newest_qr_bin(self.repo)
+                    or self.repo / "target" / "release" / "qr.exe")
 
     @property
     def calendar(self) -> Path:
@@ -117,3 +118,15 @@ class MMConfig:
         """Futures code prefix ('SiH6' -> 'Si'), else the symbol itself ('USDRUBF')."""
         m = _FUT_CODE.match(symbol)
         return m.group(1) if m else symbol
+
+
+def newest_qr_bin(repo: Path) -> Path | None:
+    """Newest existing of the local cargo build and the committed static
+    dist binary. A PC that never runs cargo gets the git-pulled dist
+    binary instead of a stale target/release one."""
+    exe = "qr.exe" if os.name == "nt" else "qr"
+    cands = [Path(repo) / "target" / "release" / exe]
+    if os.name == "nt":
+        cands.append(Path(repo) / "dist" / "windows-x64" / "qr.exe")
+    cands = [p for p in cands if p.is_file()]
+    return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
