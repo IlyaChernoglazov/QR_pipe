@@ -859,6 +859,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "qr-alpha"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-schema",
+ "chrono",
+ "parquet",
+ "qr-calendar",
+ "qr-core",
+ "qr-features",
+ "qr-lob",
+ "qr-store",
+ "tempfile",
+]
+
+[[package]]
 name = "qr-calendar"
 version = "0.1.0"
 dependencies = [
@@ -883,6 +900,7 @@ dependencies = [
  "flate2",
  "fs2",
  "parquet",
+ "qr-alpha",
  "qr-calendar",
  "qr-core",
  "qr-features",

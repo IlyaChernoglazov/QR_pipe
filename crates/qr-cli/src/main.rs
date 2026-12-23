@@ -16,6 +16,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod alpha;
 mod feature_profile;
 mod mm;
 mod sync;
@@ -169,6 +170,7 @@ enum Command {
         report: PathBuf,
     },
     Mm(mm::MmArgs),
+    Alpha(alpha::AlphaArgs),
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum Market {
@@ -605,6 +607,7 @@ fn main() -> Result<()> {
         }
         Command::Report { report } => summary(&qr_store::read_report(&report)?),
         Command::Mm(args) => args.command.run()?,
+        Command::Alpha(args) => args.command.run()?,
         Command::Ingest {
             input,
             out,

@@ -1,0 +1,11 @@
+{
+  "experiment": "EXP-20261222-002",
+  "command": "",
+  "started_at": "", "finished_at": "", "exit_code": null,
+  "env": {"python": "", "rustc": "", "git_sha": ""},
+  "datasets": {"universe_key": "", "partitions": []},
+  "notebooks": "python/notebooks/alphas/rub_flow/",
+  "artifacts": "C:/QR_pipe/store/research/alpha/rub_flow/",
+  "mode": "exploration",
+  "created": "2026-12-22"
+}

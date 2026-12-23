@@ -172,7 +172,12 @@ struct Trade {
     last_index: u64,
     first_priced: Option<(i64, i64)>,
 }
-pub fn trade_aggressor(rows: &[(u64, char, bool)]) -> Option<char> {
+/// Aggressor leg of one matched trade: `(side, order_id)` of the non-resting
+/// leg, or of the leg with the larger (newer) order id when the resting flags
+/// agree. Row order is not aggressor-first on every market (MOEX fx writes the
+/// buy leg first), so the side comes only from this rule. Shared by qr-alpha
+/// (`qr alpha events`) so both agree by construction.
+pub fn trade_aggressor_order(rows: &[(u64, char, bool)]) -> Option<(char, u64)> {
     if rows.len() != 2
         || rows[0].0 == rows[1].0
         || !matches!((rows[0].1, rows[1].1), ('B', 'S') | ('S', 'B'))
@@ -180,13 +185,17 @@ pub fn trade_aggressor(rows: &[(u64, char, bool)]) -> Option<char> {
         return None;
     }
     let (a, b) = (rows[0], rows[1]);
-    Some(if a.2 != b.2 {
-        if a.2 { b.1 } else { a.1 }
+    let win = if a.2 != b.2 {
+        if a.2 { b } else { a }
     } else if a.0 > b.0 {
-        a.1
+        a
     } else {
-        b.1
-    })
+        b
+    };
+    Some((win.1, win.0))
+}
+pub fn trade_aggressor(rows: &[(u64, char, bool)]) -> Option<char> {
+    trade_aggressor_order(rows).map(|(side, _)| side)
 }
 struct Accumulator {
     book: Book,

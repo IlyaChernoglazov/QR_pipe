@@ -1,0 +1,80 @@
+# EXP-20261222-001 — rub_flow idea 1: traps for uninformed sweeps
+
+Mode: Exploration (P0-P2) -> Validation (P4-P5).
+Notebooks: `python/notebooks/alphas/rub_flow/` (00 data check, 01 events, 1x_* trap).
+Shared data with EXP-20261222-002 (same universe, same event table).
+
+## Hypothesis
+A forced/uninformed aggressor sweeps >= k levels in ONE instrument of the
+ruble complex. Fair value does not change, the swept side refills, price
+reverts. A resting limit order placed in advance at depth d (a "trap") gets
+filled at the extreme and has positive net markout on 1-60 s.
+
+Traps stand in EVERY instrument (TOM, TOD, CR, CNYRUBF, Si, USDRUBF); only
+their size differs. No cross-instrument lead-lag is assumed anywhere.
+
+Provenance: forced trading (client hedges, stops, rebalances).
+Crowding: hard to execute (needs queue priority on deep levels, L3),
+unpleasant to hold (gets run over by informed sweeps).
+
+## Information classifier (no lead-lag)
+- hedge window [0, 5 ms] after the sweep: reactions of other instruments
+  (arb/MM hedges, FORTS 3.33 ms ts grid) — NOT counted as participation;
+  hedge size vs swept maker qty is a separate diagnostic.
+- participation window (5 ms, w], w in {0.25, 1} s: I_excess = Vertox
+  normalized-volume entropy on volume ABOVE the expected-volume model
+  (expected volume of j given a sweep in i, fitted on dev days, causal).
+- other signals: number of traps filled simultaneously, swept-side refill
+  speed, price continuation beyond k * sigma_tau.
+
+## Hypotheses and falsifiers
+- H1.0 unconditional net trap markout at T* > 0. (expected to fail)
+- H1.1 MAIN: markout | low I_excess > markout | high I_excess and > 0 after
+  costs. Falsifier: difference not significant after K_eff and day-block
+  bootstrap, or reversed sign.
+- H1.2 single-trap fill beats simultaneous multi-trap fills.
+- H1.3 fast refill of the swept side predicts reversion.
+- H1.4 single large order reverts, a series of same-side orders does not.
+- H1.5 heterogeneity across instruments estimated, no prior sign.
+- H1.6 two-branch exit beats passive-only exit on the CVaR frontier.
+
+## Units, target, horizon
+- Holding horizon 1-60 s; markouts at {1, 2, 5, 10, 30, 60} s,
+  diagnostics 0.1-1 s.
+- Standardized target s = dmid_tau / sigma_tau, sigma from frozen vol
+  (sigma2_trade * lambda * tau); market vol = CNYRUB_TOM vol.
+- Notional in CNY-equivalent / RUB via config/alpha/rub_flow.toml.
+
+## Trap parameters (small grid, K_eff logged)
+depth d = k_d * sigma_tau (ticks), exit T*, k_stop, window w.
+Exits: uninformed -> passive limit to pre-event price / reversion share,
+else time exit T* <= 60 s; informed -> limit near entry + taker stop at
+k_stop * sigma_tau.
+
+## Calibration: CVaR
+max E[PnL] s.t. CVaR_5% >= -B. B in RUB, for now very large ->
+report the efficient frontier E[PnL] vs CVaR_5% (per fill and portfolio of
+synchronous fills, day-block bootstrap CI, EVT if tail heavy) for every
+grid point; user picks B later. Base size = one CNY-equivalent unit per
+instrument, liquidity-capped (share of level depth / typical sweep).
+
+## Data scope and OOS
+Dates 2026-04-13..2026-05-29 (data PC, frozen vol v1/v2 coverage),
+split by date order ~15 dev / 8 val / 8 test, fixed once in the 00
+universe manifest. Test untouched until P5. Local PC: smoke only
+(2025-10-21/22, no vol coverage).
+
+## Baselines
+do-nothing; trap without classifier (H1.0); random-time passive fill at
+the same depth (placebo).
+
+## Robustness / tails / confounds
+>= 2 of {day-block bootstrap, per-instrument split, parameter perturbation,
+leave-one-day-out}; worst 1%/5% fill, worst day, top-day concentration;
+confounds: CBR budget-rule TWAP in TOM (intraday profile only), tax
+period days, CBR rate/news windows, session open/close.
+
+## Phases
+P0 data check + aggressor event table (Rust `qr alpha events`) -> P1 sweep
+atlas + expected-volume model -> P2 event study -> P4 qr-sim trap
+portfolio + CVaR frontier -> P5 test.

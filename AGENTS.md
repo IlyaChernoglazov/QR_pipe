@@ -164,6 +164,21 @@ metrics `swap_carry_metrics`; validated days persist to
   (or set QR_BIN=dist/windows-x64/qr.exe): a stale binary fails new sim
   params with `unknown strategy parameter`.
 
+- rub_flow alpha (EXP-20261222-001/002): notebooks
+  `python/notebooks/alphas/rub_flow/` — 00_data_check must run first (it is
+  the ONLY place checks run; 01+ call `qr_pipe.alpha.rub_flow.load_universe`
+  and never recompute). Envs: `QR_ALPHA_INSTRUMENTS` (default all six),
+  `QR_ALPHA_SPLIT` (dev,val,test; "0.5,0.25,0.25"), `QR_ALPHA_OUT`
+  (default `{root}/store/research/alpha/rub_flow`), `QR_VOL_FROZEN`,
+  `QR_ALPHA_TOML`, `QR_ALPHA_FORCE`, dates via `QR_MM_DATES` or
+  `QR_START`/`QR_END`. Event table is built by
+  `qr alpha events --store S --market M --date D --symbols A,B --out O
+  [--calendar C --section-map I --force]` -> `{O}/events/` +
+  `{O}/events_summary/market=M/date=D/part-0.parquet`. Strict common-day
+  rule: a day is dropped when ANY instrument fails quick_check. Local smoke:
+  `QR_MM_DATES=2025-10-21,2025-10-22` (USDRUBF 10-22 fails quick_check
+  bad_book_share -> only 10-21 is common).
+
 ## Devin agent setup
 
 - Project agent config lives in `.devin/` (skills, rules, hooks, subagents).

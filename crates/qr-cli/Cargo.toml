@@ -16,6 +16,7 @@ qr-store.workspace = true
 qr-lob.workspace = true
 qr-calendar.workspace = true
 qr-features = { path = "../qr-features" }
+qr-alpha = { path = "../qr-alpha" }
 qr-mm = { path = "../qr-mm" }
 qr-sim = { path = "../qr-sim" }
 serde_json.workspace = true

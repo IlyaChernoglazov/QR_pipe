@@ -1,0 +1,63 @@
+# rub_flow instrument universe: unit conversions + fees.
+# notional_rub  = qty * qty_base * price / price_div   (price in RUB per price_div base units)
+# notional_cny  = qty * qty_base                       (CNY instruments)
+#               = qty * qty_base * usdcny_day          (USD instruments:
+#                 usdcny_day = median_mid(USDRUBF) / median_mid(CNYRUB_TOM)).
+# vol_inst = instrument name in the frozen-vol store
+# (store/research/vol/frozen/vN/{vol_inst}.parquet); market vol = CNYRUB_TOM.
+# Fees = fraction of notional (source: config/fees/cny.toml, CNY universe).
+# Si/USDRUBF: maker 0, taker 0.0044% (source: user 2026-12-22).
+
+[CNYRUB_TOM]
+market = "fx"
+base = "CNY"
+qty_base = 1
+price_div = 1
+vol_inst = "CNYRUB_TOM"
+maker = 0.0
+taker = 0.000045
+
+[CNY000000TOD]
+market = "fx"
+base = "CNY"
+qty_base = 1
+price_div = 1
+vol_inst = "CNY000000TOD"
+maker = 0.0
+taker = 0.000045
+
+[CNYRUBF]
+market = "futures"
+base = "CNY"
+qty_base = 1000
+price_div = 1
+vol_inst = "CNYRUBF"
+maker = 0.0
+taker = 0.000044
+
+[CR]            # family: CRZ5, CRH6, ... front contract resolved per day
+market = "futures"
+base = "CNY"
+qty_base = 1000
+price_div = 1
+vol_inst = "CR"
+maker = 0.0
+taker = 0.000044
+
+[Si]            # family: SiZ5, SiH6, ... price in RUB per 1000 USD
+market = "futures"
+base = "USD"
+qty_base = 1000
+price_div = 1000
+vol_inst = "CNYRUB_TOM"   # market vol proxy (no own frozen vol)
+maker = 0.0
+taker = 0.000044
+
+[USDRUBF]       # USD/RUB perpetual
+market = "futures"
+base = "USD"
+qty_base = 1000
+price_div = 1
+vol_inst = "CNYRUB_TOM"
+maker = 0.0
+taker = 0.000044
