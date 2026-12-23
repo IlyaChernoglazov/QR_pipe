@@ -155,6 +155,14 @@ metrics `swap_carry_metrics`; validated days persist to
   calendar-free via `fallback_continuous`). Rust strategy `mm_baseline`
   (queue-keeping MM; params documented in `docs/SIM.md`).
 - Never build features for 2025-01-03/06/08/22 on the local store (other data).
+- Feature diet (user requirement): the full fx rebuild took ~30 h on the data
+  PC (703 columns/day, L3 + wide families dominate). Remove feature families
+  that are expensive and unused downstream: keep the feature spec (QR_SPEC /
+  config/features-*.toml) limited to columns some stage actually reads, and
+  prune when adding new consumers. Never add a family without a consumer.
+- After `git pull` on the data PC ALWAYS rebuild `target/release/qr.exe`
+  (or set QR_BIN=dist/windows-x64/qr.exe): a stale binary fails new sim
+  params with `unknown strategy parameter`.
 
 ## Devin agent setup
 
