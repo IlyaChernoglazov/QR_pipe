@@ -249,7 +249,7 @@ outflow/deplete_s/cancel_fill считаются по aggressor split.
 **Реализация (v1).** Rust: стратегия `mm_baseline`
 (`crates/qr-sim/src/mmbase.rs`, по одной заявке на сторону, держит
 очередь; size/max_inventory/tick_size/skew_step/
-improve_min_spread_ticks/windows/unwind_s/sigma_*), engine-маркауты
+improve_min_spread_ticks/windows/unwind_s/levels/lead_*/vol_*/deep_*), engine-маркауты
 филлов (`Config.markout_horizons_ns` → `markouts.parquet`: mid_pre +
 `mid_{h}ms`, цензура на конце фазы/дня, `docs/SIM.md` «Fill markouts»),
 `qr synth` (`crates/qr-sim/src/synth.rs`) — синтетический raw_events
@@ -257,7 +257,7 @@ improve_min_spread_ticks/windows/unwind_s/sigma_*), engine-маркауты
 тейкеры с долей информированных θ, `spread_ticks`). Python:
 `qr_pipe.mm.s2` (baseline_config / synth_store / synth_config /
 load_markouts — edge/adv/mo в тиках, markout_table с day-clustered se,
-pnl_decomposition, plateau_h, sigma_signal) + `mm/20_baseline.ipynb`
+pnl_decomposition, plateau_h, fill_contexts, toxic_contexts, vol_signal) + `volq` (EWMA lambda, sweep-атлас, fill_vol_table, calibrate) + `mm/20_baseline.ipynb` + `mm/21_vol_quotes.ipynb`
 → `QR_S2_OUT` (`s2_summary.json`, `s2_markouts.parquet`). Smoke (2 дня
 2025-10-21/22, CNYRUBF, 500 us round-trip (= 0 на сетке 3.3 мс), back of queue): 5418
 maker-филлов, pnl_net −14 980; декомпозиция: спред +34 735 против
@@ -289,6 +289,27 @@ Back of queue (реалистичная постановка новой заяв
 заявки): +0.29 тика на филл. Значит, ценность в S5/S6 — решение «держать
 место в очереди / сниматься перед выбиванием уровня» и fair value от
 лидера, а не ширина котировки.
+
+**Результаты probes на 50 днях (data-ПК).** lv1_lead0 −189.5k;
+lead1 −129.0k; lead2 −122.1k; lv2 −131.1k; lv2_lead1 −68.8k;
+lv2_lead2 −62.5k. Остаток убытка — trade-through филлы: mo_tt ≈ −0.44
+тика во всех вариантах. Решение по латентности: реальный round trip
+< 1 мс, sweep-сетка латентности 0–1 мс (`QR_S2_LAT_GRID` =
+'0,250,500,1000').
+
+**Vol-политика (заменила rank-sigma слой).** `vol_file` — frozen
+NGBoost в абсолютных единицах (score = sigma2_trade bp²/трейд,
+hi = rv_hi/n, width = RAW_hi−RAW_lo; `s2.vol_signal`, режим `tod` =
+контроль на время-суток). Сим считает sigma_τ = sqrt(σ²_trade·λ̂·τ) в
+тиках: λ̂ — EWMA частоты трейдов (halflife `vol_lambda_halflife_s`),
+τ = `vol_tau_ms` (= h*). Ручки: presence с гистерезисом
+(vol_l1_off/on — снять топ-уровень, vol_all_off/on — снять всё),
+размер vol_size_ref, А-С скью vol_gamma (n = floor(|q|·γ·σ²_τ) тиков),
+риск-кэп vol_risk_ticks по sigma_hi, nowcast (RV за окном против
+прогноза, только вверх, cap `vol_nowcast_cap`), deep-catcher
+(deep_z/deep_tau_ms/deep_max_k/deep_size) — заявка на k тиков за топом
+под свипы. Калибровка — `mm/21_vol_quotes.ipynb` →
+`vol_policy_v1.json`.
 
 - Gate: синтетический стенд проходит; на реальных днях есть таблица
   «markout(h) по контекстам». Отсюда выбираем горизонт h* для fair value

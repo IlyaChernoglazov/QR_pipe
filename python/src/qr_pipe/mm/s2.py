@@ -29,6 +29,14 @@ def _qr() -> str:
     return str(MMConfig().qr_bin)
 
 
+VOL_PARAM_KEYS = frozenset({
+    "vol_lambda_halflife_s", "vol_tau_ms", "vol_nowcast_ms",
+    "vol_nowcast_cap", "vol_l1_off", "vol_l1_on", "vol_all_off",
+    "vol_all_on", "vol_size_ref", "vol_gamma", "vol_risk_ticks",
+    "deep_z", "deep_tau_ms", "deep_max_k", "deep_size",
+})
+
+
 def baseline_config(
     symbol: str = "CNYRUBF",
     start: str = "",
@@ -42,9 +50,8 @@ def baseline_config(
     horizons_ms=DEFAULT_HORIZONS_MS,
     windows=None,
     improve_min_spread_ticks: int = 0,
-    sigma_file=None,
-    sigma_backoff=None,
-    sigma_pull=None,
+    vol_file=None,
+    vol=None,
     levels: int = 1,
     lead_family=None,
     lead_move_half_ticks: int = 1,
@@ -66,7 +73,10 @@ def baseline_config(
     cancel_latency = fill_latency = latency_us/2.
 
     `levels` quotes that many price levels per side (backup quotes one
-    tick behind the top). `lead_family` (e.g. "CR") arms the lead
+    tick behind the top). `vol_file` points at the frozen-vol parquet
+    written by `vol_signal`; `vol` is a dict of optional vol-policy
+    knobs (see VOL_PARAM_KEYS), each emitted only when provided.
+    `lead_family` (e.g. "CR") arms the lead
     trigger: per day the family's most-traded contract is added to the
     universe as a non-quoted lead; a >= `lead_move_half_ticks` half-tick
     lead mid move pulls the adverse-side top level for `lead_hold_ms`.
@@ -84,12 +94,14 @@ def baseline_config(
     }
     if windows is not None:
         params["windows"] = list(windows)
-    if sigma_file is not None:
-        params["sigma_file"] = str(sigma_file)
-    if sigma_backoff is not None:
-        params["sigma_backoff"] = float(sigma_backoff)
-    if sigma_pull is not None:
-        params["sigma_pull"] = float(sigma_pull)
+    if vol_file is not None:
+        params["vol_file"] = str(vol_file)
+    if vol:
+        unknown = set(vol) - VOL_PARAM_KEYS
+        if unknown:
+            raise ValueError(f"unknown vol params: {sorted(unknown)}")
+        for k, v in vol.items():
+            params[k] = v
     if int(levels) != 1:
         params["levels"] = int(levels)
     symbols = [symbol]
@@ -375,6 +387,8 @@ def pnl_decomposition(run_dir, h_ms: int, tick: int = 100_000, lot: int = 1000) 
     )
     fees = fills.group_by("day").agg(pl.col("fee").sum().alias("fees"))
     pos = pl.read_parquet(run_dir / "positions.parquet").sort("ts_ns")
+    if "symbol" in mk.columns and "symbol" in pos.columns:
+        pos = pos.filter(pl.col("symbol") == mk["symbol"][0])
     last_per_day = (
         pos.with_columns(
             pl.col("ts_ns").cast(pl.Datetime("ns", "UTC")).dt.convert_time_zone(MSK).dt.date().alias("day")
@@ -428,50 +442,77 @@ def plateau_h(table: pl.DataFrame) -> int | None:
     return int(last["horizon_ms"])
 
 
-def sigma_signal(frozen_dir, inst: str, symbol: str, out, col: str = "sigma2_trade",
-                 lookback_days: int = 10) -> Path:
-    """Causal score parquet for the mm_baseline sigma layer.
+def vol_signal(frozen_dir, inst: str, symbol: str, out, mode: str = "ngb") -> Path:
+    """Vol parquet for the mm_baseline vol policy.
 
-    score = percentile of each row's `col` within the pooled values of the
-    previous `lookback_days` days (strictly earlier days only). Rows in the
-    first `lookback_days` days are dropped. Output: symbol, known_at_ns
-    (=t, strictly increasing, last-wins dedupe), score.
+    Reads the frozen NGBoost export {inst}.parquet (columns day, t,
+    sigma2_trade, rv_hi, n_trades, RAW_lo/RAW_hi) and writes
+    symbol/known_at_ns(=t)/score/hi/width where score = sigma2_trade
+    (bp^2/trade), hi = rv_hi/n_trades, width = RAW_hi-RAW_lo.
+
+    mode="tod" is the time-of-day CONTROL: score/hi are replaced by the
+    expanding mean of sigma2_trade / (rv_hi/n) over rows in the same
+    5-minute MSK bucket on STRICTLY EARLIER days (rows whose bucket has
+    no earlier-day history are dropped); width is kept as-is.
     """
+    if mode not in ("ngb", "tod"):
+        raise ValueError(f"unknown vol mode {mode!r}")
     df = pl.read_parquet(Path(frozen_dir) / f"{inst}.parquet").sort("t")
-    days = df.get_column("day").unique().sort().to_list()
-    pos = {d: i for i, d in enumerate(days)}
-    eligible = set(days[lookback_days:])
-    rows = []
-    pools: dict[int, list[float]] = {}
-    for d in eligible:
-        i = pos[d]
-        pools[d] = df.filter(
-            pl.col("day").is_in(days[max(0, i - lookback_days) : i])
-        )[col].to_list()
-    sub = df.filter(pl.col("day").is_in(eligible)).sort("t")
-    day_vals = sub["day"].to_list()
-    t_vals = sub["t"].cast(pl.Int64).to_list()
-    x_vals = sub[col].to_list()
-    last_t = None
-    for d, t, x in zip(day_vals, t_vals, x_vals):
-        pool = pools[d]
-        if not pool:
-            continue
-        score = sum(v <= x for v in pool) / len(pool)
-        if t == last_t:
-            rows[-1] = (t, score)  # last wins on equal t
-        else:
-            rows.append((t, score))
-            last_t = t
+    df = df.select(
+        pl.col("t").cast(pl.Int64).alias("known_at_ns"),
+        pl.col("day"),
+        pl.col("sigma2_trade").alias("score"),
+        (pl.col("rv_hi") / pl.col("n_trades")).alias("hi"),
+        (pl.col("RAW_hi") - pl.col("RAW_lo")).alias("width"),
+    ).drop_nulls()
+    if mode == "tod":
+        df = df.with_columns(
+            (((pl.col("known_at_ns") + 3 * 3600 * 1_000_000_000)
+              // (300 * 1_000_000_000)) % 288).alias("bucket")
+        )
+        per_day = (
+            df.group_by("bucket", "day")
+            .agg(
+                pl.len().alias("n"),
+                pl.col("score").mean().alias("ms"),
+                pl.col("hi").mean().alias("mh"),
+            )
+            .sort("bucket", "day")
+            .with_columns(
+                (pl.col("ms") * pl.col("n")).alias("ws"),
+                (pl.col("mh") * pl.col("n")).alias("wh"),
+            )
+            .with_columns(
+                (pl.col("ws").cum_sum().over("bucket") - pl.col("ws")).alias("cs"),
+                (pl.col("wh").cum_sum().over("bucket") - pl.col("wh")).alias("ch"),
+                (pl.col("n").cum_sum().over("bucket") - pl.col("n")).alias("cn"),
+            )
+        )
+        df = df.join(
+            per_day.select(
+                "bucket", "day", "cn",
+                (pl.col("cs") / pl.col("cn")).alias("score_tod"),
+                (pl.col("ch") / pl.col("cn")).alias("hi_tod"),
+            ),
+            on=["bucket", "day"],
+        ).filter(pl.col("cn") > 0)
+        df = df.with_columns(
+            pl.col("score_tod").alias("score"),
+            pl.col("hi_tod").alias("hi"),
+        ).drop("bucket", "cn", "score_tod", "hi_tod")
+    df = df.sort("known_at_ns").unique("known_at_ns", keep="last")
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     pl.DataFrame(
         {
-            "symbol": [symbol] * len(rows),
-            "known_at_ns": [r[0] for r in rows],
-            "score": [r[1] for r in rows],
+            "symbol": [symbol] * df.height,
+            "known_at_ns": df["known_at_ns"].to_list(),
+            "score": df["score"].to_list(),
+            "hi": df["hi"].to_list(),
+            "width": df["width"].to_list(),
         },
-        schema={"symbol": pl.Utf8, "known_at_ns": pl.Int64, "score": pl.Float64},
+        schema={"symbol": pl.Utf8, "known_at_ns": pl.Int64,
+                "score": pl.Float64, "hi": pl.Float64, "width": pl.Float64},
     ).write_parquet(out)
     return out
 

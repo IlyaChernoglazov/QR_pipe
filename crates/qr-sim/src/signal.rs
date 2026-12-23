@@ -21,14 +21,22 @@ pub(crate) struct Source {
     reader: ParquetRecordBatchReader,
     batch: Option<arrow_array::RecordBatch>,
     row: usize,
+    cols: Vec<String>,
     last: Option<i64>,
 }
 impl Source {
     /// Streaming cursor over a `symbol,known_at_ns,score` parquet restricted
     /// to `symbol` (row-group min/max statistics skip foreign groups).
     pub(crate) fn open(path: &Path, symbol: &str) -> Result<Self> {
+        Self::open_cols(path, symbol, &["score"])
+    }
+    /// Same cursor reading several named Float64 columns per row.
+    pub(crate) fn open_cols(path: &Path, symbol: &str, cols: &[&str]) -> Result<Self> {
         let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
-        for name in ["symbol", "known_at_ns", "score"] {
+        for name in ["symbol", "known_at_ns"]
+            .into_iter()
+            .chain(cols.iter().copied())
+        {
             builder.schema().index_of(name)?;
         }
         let index = builder.schema().index_of("symbol")?;
@@ -53,10 +61,11 @@ impl Source {
             reader,
             batch: None,
             row: 0,
+            cols: cols.iter().map(|c| c.to_string()).collect(),
             last: None,
         })
     }
-    pub(crate) fn next(&mut self, symbol: &str, latency: i64) -> Result<Option<(i64, f64)>> {
+    pub(crate) fn next(&mut self, symbol: &str, latency: i64) -> Result<Option<(i64, Vec<f64>)>> {
         loop {
             if let Some(b) = &self.batch {
                 while self.row < b.num_rows() {
@@ -80,14 +89,19 @@ impl Source {
                         .column_by_name("known_at_ns")
                         .and_then(|a| a.as_any().downcast_ref::<Int64Array>())
                         .context("known_at_ns must be Int64")?;
-                    let scores = b
-                        .column_by_name("score")
-                        .and_then(|a| a.as_any().downcast_ref::<Float64Array>())
-                        .context("score must be Float64")?;
-                    ensure!(
-                        !times.is_null(i) && !scores.is_null(i) && scores.value(i).is_finite(),
-                        "null/nonfinite signal"
-                    );
+                    let mut vals = Vec::with_capacity(self.cols.len());
+                    for col in &self.cols {
+                        let a = b
+                            .column_by_name(col)
+                            .and_then(|a| a.as_any().downcast_ref::<Float64Array>())
+                            .with_context(|| format!("{col} must be Float64"))?;
+                        ensure!(
+                            !a.is_null(i) && a.value(i).is_finite(),
+                            "null/nonfinite signal"
+                        );
+                        vals.push(a.value(i));
+                    }
+                    ensure!(!times.is_null(i), "null/nonfinite signal");
                     let ready = times
                         .value(i)
                         .checked_add(latency)
@@ -97,7 +111,7 @@ impl Source {
                         "signals must be unique and increasing per symbol"
                     );
                     self.last = Some(ready);
-                    return Ok(Some((ready, scores.value(i))));
+                    return Ok(Some((ready, vals)));
                 }
             }
             self.batch = self.reader.next().transpose()?;
@@ -180,12 +194,12 @@ impl Signal {
             if rows.is_empty()
                 && let Some(row) = source.next(symbol, self.latency)?
             {
-                rows.push_back(row);
+                rows.push_back((row.0, row.1[0]));
             }
             while rows.front().is_some_and(|(ts, _)| *ts <= now) {
                 self.latest.insert(symbol.into(), rows.pop_front().unwrap());
                 if let Some(row) = source.next(symbol, self.latency)? {
-                    rows.push_back(row);
+                    rows.push_back((row.0, row.1[0]));
                 }
             }
         }

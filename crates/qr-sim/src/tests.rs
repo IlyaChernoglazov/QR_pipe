@@ -1848,14 +1848,313 @@ fn mm_baseline_windows_unwind_and_flatten() {
             .any(|o| o.side == Side::Sell && o.price.is_none() && o.qty == 3)
     );
 }
-#[test]
-fn mm_baseline_sigma_pull_cancels() {
-    let root = tempfile::tempdir().unwrap();
-    let day: NaiveDate = "2024-01-08".parse().unwrap();
-    let t0 = midnight(day);
-    let sigma = root.path().join("sigma.parquet");
+fn vol_parquet(root: &Path, rows: &[(i64, f64, f64, f64)]) -> PathBuf {
+    let path = root.join("vol.parquet");
     let mut table = output::Table::new(
-        &sigma,
+        &path,
+        &[
+            ("symbol", arrow_schema::DataType::Utf8),
+            ("known_at_ns", arrow_schema::DataType::Int64),
+            ("score", arrow_schema::DataType::Float64),
+            ("hi", arrow_schema::DataType::Float64),
+            ("width", arrow_schema::DataType::Float64),
+        ],
+    )
+    .unwrap();
+    for (t, score, hi, width) in rows {
+        table
+            .push(json!({"symbol": "X", "known_at_ns": t, "score": score,
+                         "hi": hi, "width": width}))
+            .unwrap();
+    }
+    table.close().unwrap();
+    path
+}
+fn mm_vol_config(vol: &Path, pairs: &[(&str, toml::Value)]) -> Config {
+    let mut pairs = pairs.to_vec();
+    pairs.push((
+        "vol_file",
+        toml::Value::String(vol.to_string_lossy().into()),
+    ));
+    mm_config(&pairs)
+}
+fn mm_trade(s: &mut State, m: &mut dyn Strategy, ts: i64) {
+    m.on_trade(
+        &mut Ctx { state: s },
+        &TradePrint {
+            symbol: "X".into(),
+            ts_ns: ts,
+            trade_id: 1,
+            price: 101 * P,
+            qty: 1,
+            aggressor: None,
+        },
+    )
+    .unwrap();
+}
+// one trade at ts=0 with the default 30 s halflife gives
+// lambda = ln2/30 = 0.023105; sigma_tau^2 = score*lambda*tau_s*101^2*1e-8
+// with tau=100ms and mid=101 (bid 100 / ask 102)
+const L0: f64 = 0.02310490601866484;
+fn sig2(score: f64) -> f64 {
+    score * L0 * 0.1 * 101.0 * 101.0 * 1e-8
+}
+#[test]
+fn mm_vol_lambda_ewma() {
+    let root = tempfile::tempdir().unwrap();
+    let vol = vol_parquet(root.path(), &[]);
+    let c = mm_vol_config(&vol, &[]);
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_trade(&mut s, &mut m, 0);
+    let v = &m.vol["X"];
+    assert!((v.lambda - L0).abs() < 1e-12);
+    mm_trade(&mut s, &mut m, 10 * SECOND);
+    let v = &m.vol["X"];
+    let want = L0 * (-10.0 * std::f64::consts::LN_2 / 30.0).exp() + L0;
+    assert!((v.lambda - want).abs() < 1e-12);
+}
+#[test]
+fn mm_vol_lambda_counts_aggressor_events() {
+    // prints of one aggressor event share ts_ns: a 3-counterparty sweep
+    // must bump lambda once, not three times
+    let root = tempfile::tempdir().unwrap();
+    let vol = vol_parquet(root.path(), &[]);
+    let c = mm_vol_config(&vol, &[]);
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    for id in 1..=3 {
+        m.on_trade(
+            &mut Ctx { state: &mut s },
+            &TradePrint {
+                symbol: "X".into(),
+                ts_ns: 0,
+                trade_id: id,
+                price: 101 * P,
+                qty: 1,
+                aggressor: None,
+            },
+        )
+        .unwrap();
+    }
+    assert!((m.vol["X"].lambda - L0).abs() < 1e-12);
+    // a distinct later ts does count (and decays the first kick)
+    mm_trade(&mut s, &mut m, 10 * SECOND);
+    let want = L0 * (-10.0 * std::f64::consts::LN_2 / 30.0).exp() + L0;
+    assert!((m.vol["X"].lambda - want).abs() < 1e-12);
+}
+#[test]
+fn mm_vol_presence_hysteresis() {
+    let root = tempfile::tempdir().unwrap();
+    // scores: sigma 0.97 > off 0.9 (hot), 0.43 in-band (stays hot),
+    // 0.15 < on 0.2 (cold)
+    let vol = vol_parquet(
+        root.path(),
+        &[
+            (0, 4.0e6, 4.0e6, 1.0),
+            (5 * SECOND, 8.0e5, 8.0e5, 1.0),
+            (10 * SECOND, 1.0e5, 1.0e5, 1.0),
+        ],
+    );
+    let c = mm_vol_config(
+        &vol,
+        &[
+            ("levels", toml::Value::Integer(2)),
+            ("vol_l1_off", toml::Value::Float(0.9)),
+            ("vol_l1_on", toml::Value::Float(0.2)),
+        ],
+    );
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_trade(&mut s, &mut m, 0);
+    mm_seed(&mut s, &mut m);
+    // hot: top level pulled on both sides, backups survive
+    let mut px: Vec<i64> = own_orders(&s).iter().map(|o| o.2).collect();
+    px.sort();
+    assert_eq!(px, vec![99 * P, 103 * P]);
+    // in-band score at t=5s: hysteresis keeps the hot state
+    mm_packet(&mut s, &mut m, &[e(5 * SECOND + 1, 3, 'B', 1, 100, 5)]);
+    let mut px: Vec<i64> = own_orders(&s).iter().map(|o| o.2).collect();
+    px.sort();
+    assert_eq!(px, vec![99 * P, 103 * P]);
+    // low score at t=10s: cold -> full 2-level book restored
+    mm_packet(&mut s, &mut m, &[e(10 * SECOND + 1, 4, 'B', 1, 100, 5)]);
+    let mut px: Vec<i64> = own_orders(&s).iter().map(|o| o.2).collect();
+    px.sort();
+    assert_eq!(px, vec![99 * P, 100 * P, 102 * P, 103 * P]);
+    // sanity: sigma_tau of the first row ~0.971 ticks
+    assert!((sig2(4.0e6).sqrt() - 0.9706).abs() < 1e-3);
+}
+#[test]
+fn mm_vol_all_off_cancels_everything() {
+    let root = tempfile::tempdir().unwrap();
+    let vol = vol_parquet(root.path(), &[(0, 4.0e6, 4.0e6, 1.0)]);
+    let c = mm_vol_config(
+        &vol,
+        &[
+            ("vol_all_off", toml::Value::Float(0.9)),
+            ("vol_all_on", toml::Value::Float(0.2)),
+        ],
+    );
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_trade(&mut s, &mut m, 0);
+    mm_seed(&mut s, &mut m);
+    assert!(own_orders(&s).is_empty());
+}
+#[test]
+fn mm_vol_size_ref_scales_qty() {
+    let root = tempfile::tempdir().unwrap();
+    // sigma_tau = 0.485; ref = sigma/2 -> qty = round(10 * 0.5) = 5
+    let vol = vol_parquet(root.path(), &[(0, 1.0e6, 1.0e6, 1.0)]);
+    let c = mm_vol_config(
+        &vol,
+        &[
+            ("size", toml::Value::Integer(10)),
+            ("vol_size_ref", toml::Value::Float(0.243)),
+        ],
+    );
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_trade(&mut s, &mut m, 0);
+    mm_seed(&mut s, &mut m);
+    let qtys: Vec<i64> = own_orders_full(&s).iter().map(|o| o.4).collect();
+    assert_eq!(qtys, vec![5, 5]);
+}
+#[test]
+fn mm_vol_gamma_skew() {
+    let root = tempfile::tempdir().unwrap();
+    // sig2(1e6) = 0.2356; gamma=1, pos=5 -> n = floor(5*0.2356) = 1 tick
+    let vol = vol_parquet(root.path(), &[(0, 1.0e6, 1.0e6, 1.0)]);
+    let c = mm_vol_config(&vol, &[("vol_gamma", toml::Value::Float(1.0))]);
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_trade(&mut s, &mut m, 0);
+    mm_seed(&mut s, &mut m);
+    s.assets.get_mut("X").unwrap().position = 5;
+    mm_packet(&mut s, &mut m, &[e(1, 3, 'B', 1, 100, 5)]);
+    let orders = own_orders(&s);
+    assert!(
+        orders
+            .iter()
+            .any(|&(_, side, px)| side == 'B' && px == 99 * P)
+    );
+    assert!(
+        orders
+            .iter()
+            .any(|&(_, side, px)| side == 'S' && px == 102 * P)
+    );
+}
+#[test]
+fn mm_vol_risk_cap_limits_inventory() {
+    let root = tempfile::tempdir().unwrap();
+    // sigma_hi = sig2(4e6)^0.5 = 0.971; L=4 -> cap = floor(4/0.971) = 4
+    let vol = vol_parquet(root.path(), &[(0, 1.0e6, 4.0e6, 1.0)]);
+    let c = mm_vol_config(
+        &vol,
+        &[
+            ("size", toml::Value::Integer(10)),
+            ("vol_risk_ticks", toml::Value::Float(4.0)),
+        ],
+    );
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_trade(&mut s, &mut m, 0);
+    mm_seed(&mut s, &mut m);
+    let qtys: Vec<i64> = own_orders_full(&s).iter().map(|o| o.4).collect();
+    assert_eq!(qtys, vec![4, 4]);
+}
+#[test]
+fn mm_vol_nowcast_boosts_sigma() {
+    let root = tempfile::tempdir().unwrap();
+    // base sigma 0.485 < off 0.6; a huge mid move in the nowcast window
+    // pushes m to the cap -> sigma doubles past the threshold
+    let vol = vol_parquet(root.path(), &[(0, 1.0e6, 1.0e6, 1.0)]);
+    let c = mm_vol_config(
+        &vol,
+        &[
+            ("vol_nowcast_ms", toml::Value::Integer(1000)),
+            ("vol_l1_off", toml::Value::Float(0.6)),
+            ("vol_l1_on", toml::Value::Float(0.2)),
+        ],
+    );
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_trade(&mut s, &mut m, 0);
+    mm_seed(&mut s, &mut m);
+    assert!(!own_orders(&s).is_empty());
+    // violent mid repricing inside the 1 s window -> breakout nowcast
+    mm_packet(
+        &mut s,
+        &mut m,
+        &[
+            e(1, 1, 'B', 0, 100, 10),
+            e(1, 2, 'S', 0, 102, 10),
+            e(1, 5, 'B', 1, 150, 10),
+            e(1, 6, 'S', 1, 152, 10),
+        ],
+    );
+    assert!(own_orders(&s).is_empty());
+}
+#[test]
+fn mm_vol_deep_catcher() {
+    let root = tempfile::tempdir().unwrap();
+    // sigma_hi at deep_tau=5s: 1e6*L0*5*101^2*1e-8 = 11.78 -> sig 3.43;
+    // deep_z=3 -> k = ceil(10.3) = 11 clamped to [2, 6] = 6
+    let vol = vol_parquet(root.path(), &[(0, 1.0e6, 1.0e6, 1.0)]);
+    let c = mm_vol_config(
+        &vol,
+        &[
+            ("deep_z", toml::Value::Float(3.0)),
+            ("deep_max_k", toml::Value::Integer(6)),
+        ],
+    );
+    let mut s = mm_state(root.path(), &c);
+    let mut m = mm(&c);
+    mm_trade(&mut s, &mut m, 0);
+    mm_seed(&mut s, &mut m);
+    let orders = own_orders(&s);
+    assert!(
+        orders
+            .iter()
+            .any(|&(_, side, px)| side == 'B' && px == 94 * P)
+    );
+    assert!(
+        orders
+            .iter()
+            .any(|&(_, side, px)| side == 'S' && px == 108 * P)
+    );
+    let deep_bid = orders
+        .iter()
+        .find(|&&(_, side, px)| side == 'B' && px == 94 * P)
+        .unwrap()
+        .0;
+    // hysteresis: another packet keeps the deep order id (price in band)
+    mm_packet(&mut s, &mut m, &[e(1, 7, 'B', 1, 99, 1)]);
+    let orders = own_orders(&s);
+    assert!(orders.iter().any(|&(id, _, _)| id == deep_bid));
+    // deep counts against inventory: max_inventory = size -> nothing deep
+    let c2 = mm_vol_config(
+        &vol,
+        &[
+            ("deep_z", toml::Value::Float(3.0)),
+            ("size", toml::Value::Integer(10)),
+            ("max_inventory", toml::Value::Integer(10)),
+        ],
+    );
+    let mut s2 = mm_state(root.path(), &c2);
+    let mut m2 = mm(&c2);
+    mm_trade(&mut s2, &mut m2, 0);
+    mm_seed(&mut s2, &mut m2);
+    assert_eq!(own_orders(&s2).len(), 2);
+}
+#[test]
+fn mm_vol_param_errors() {
+    // missing hi/width columns -> open_cols error
+    let root = tempfile::tempdir().unwrap();
+    let bad = root.path().join("bad.parquet");
+    let mut t = output::Table::new(
+        &bad,
         &[
             ("symbol", arrow_schema::DataType::Utf8),
             ("known_at_ns", arrow_schema::DataType::Int64),
@@ -1863,25 +2162,26 @@ fn mm_baseline_sigma_pull_cancels() {
         ],
     )
     .unwrap();
-    table
-        .push(json!({"symbol": "X", "known_at_ns": t0 + 3 * SECOND, "score": 10.0}))
+    t.push(json!({"symbol": "X", "known_at_ns": 0, "score": 1.0}))
         .unwrap();
-    table.close().unwrap();
-    let c = mm_config(&[
-        (
-            "sigma_file",
-            toml::Value::String(sigma.to_string_lossy().into()),
-        ),
-        ("sigma_pull", toml::Value::Float(5.0)),
-    ]);
-    let mut s = mm_state(root.path(), &c);
-    s.day = day;
-    let mut m = mm(&c);
-    mm_seed_at(&mut s, &mut m, t0 + SECOND);
-    assert_eq!(own_orders(&s).len(), 2);
-    // once the score is known and above sigma_pull the book is pulled
-    mm_packet(&mut s, &mut m, &[e(t0 + 4 * SECOND, 5, 'B', 1, 99, 1)]);
-    assert!(own_orders(&s).is_empty());
+    t.close().unwrap();
+    let c = mm_vol_config(&bad, &[]);
+    assert!(mmbase::MmBaseline::new(&c).is_err());
+    // old rank params are rejected
+    let vol = vol_parquet(root.path(), &[]);
+    let c = mm_vol_config(&vol, &[("sigma_pull", toml::Value::Float(5.0))]);
+    assert!(mmbase::MmBaseline::new(&c).is_err());
+    // hysteresis needs on < off and both set
+    let c = mm_vol_config(&vol, &[("vol_l1_off", toml::Value::Float(0.5))]);
+    assert!(mmbase::MmBaseline::new(&c).is_err());
+    let c = mm_vol_config(
+        &vol,
+        &[
+            ("vol_l1_off", toml::Value::Float(0.1)),
+            ("vol_l1_on", toml::Value::Float(0.5)),
+        ],
+    );
+    assert!(mmbase::MmBaseline::new(&c).is_err());
 }
 
 // ---------- synth stand ----------

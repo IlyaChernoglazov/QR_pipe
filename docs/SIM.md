@@ -532,10 +532,26 @@ the spread is at least this wide, quote one tick inside on both sides),
 (300; in the last `unwind_s` of the LAST window only the reducing side is
 quoted, and a market order flattens any residual at the window end — keep
 config `flatten` on "none" so interim phase ends like the 14:00 clearing do
-not flatten). Optional sigma layer: `sigma_file` (parquet with
-symbol/known_at_ns/score, same format as `signal`), `sigma_backoff` (+inf;
-score above it backs both sides off `sigma_backoff_ticks` = 1 ticks) and
-`sigma_pull` (+inf; score above it pulls all quotes). Empty, locked,
+not flatten), `levels` (1; quote that many price levels per side, one tick
+apart), `quote_symbols` (default all symbols minus leads; only these are
+quoted), `lead_symbols` (date -> symbol table) + `lead_move_half_ticks` (0
+= off), `lead_hold_ms` (200), `lead_tick_size` (= tick_size): a >= N
+half-tick mid move of the day's lead drops the adverse side's TOP level
+for the hold window. Vol policy (`vol_file` = parquet
+symbol/known_at_ns/score/hi/width from `s2.vol_signal`, score/hi in
+bp^2/trade): sigma_tau = sqrt(score * lambda_hat * tau) in ticks, where
+lambda_hat is a causal EWMA trade rate (`vol_lambda_halflife_s` = 30 s)
+over `on_trade` prints, tau = `vol_tau_ms` (100). Knobs (all off by
+default): `vol_l1_off`/`vol_l1_on` and `vol_all_off`/`vol_all_on` — tick
+thresholds with hysteresis that drop the TOP level / all quotes;
+`vol_size_ref` — per-level qty = size * min(1, ref/sigma_tau);
+`vol_gamma` — Avellaneda-Stoikov skew floor(|q|*gamma*sigma_tau^2) ticks;
+`vol_risk_ticks` — max_inventory = min(max_inv, floor(L/sigma_hi_tau));
+`vol_nowcast_ms`/`vol_nowcast_cap` (4) — upward-only RV multiplier from
+mid moves over the window; `deep_z`, `deep_tau_ms` (5000), `deep_max_k`
+(6), `deep_size` (= size) — a sweep-catcher order k =
+clamp(ceil(deep_z*sigma_hi@deep_tau), levels+1, deep_max_k) ticks behind
+the top quote. Empty, locked,
 crossed or non-tradable books are skipped; partially filled orders keep
 their queue slot.
 

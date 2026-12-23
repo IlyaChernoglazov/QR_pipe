@@ -129,6 +129,7 @@ def test_baseline_config_latency_split():
     assert c["flatten"] == "none"
     assert c["markout_horizons_ns"][0] == 0
     assert "sigma_file" not in c["params"]
+    assert "vol_file" not in c["params"]
     json.dumps(c)  # serializable
 
 
@@ -138,46 +139,75 @@ def _frozen(tmp_path):
     rows = []
     for d, day in enumerate(["2026-04-13", "2026-04-14", "2026-04-15", "2026-04-16"]):
         for i in range(4):
+            sig = [0.1, 0.2, 0.3, 0.4][i] + d
             rows.append({"inst": "X", "day": day, "t": base + d * 86_400e9 + i * 1e9,
-                         "sigma2_trade": [0.1, 0.2, 0.3, 0.4][i] + d})
+                         "sigma2_trade": sig, "rv_hi": 10 * sig, "n_trades": 10,
+                         "RAW_lo": -1.0 - d, "RAW_hi": 1.0 + d})
     p = tmp_path / "frozen" / "v1"
     p.mkdir(parents=True)
     pl.DataFrame(rows).write_parquet(p / "X.parquet")
     return p
 
 
-def test_sigma_signal_causality(tmp_path):
+def test_vol_signal_ngb_units(tmp_path):
     frozen = _frozen(tmp_path)
-    out = tmp_path / "sig.parquet"
-    s2.sigma_signal(frozen, "X", "SYN", out, lookback_days=2)
+    out = tmp_path / "vol.parquet"
+    s2.vol_signal(frozen, "X", "SYN", out)
     df = pl.read_parquet(out)
-    # first 2 days dropped -> only days 3 and 4 remain
-    t0 = df["known_at_ns"].min()
-    base = 1_760_000_000_000_000_000
-    assert t0 >= base + 2 * 86_400e9
-    # strictly increasing known_at_ns
     assert (df["known_at_ns"].diff().drop_nulls() > 0).all()
-    assert df["score"].is_between(0, 1).all()
-    # day-3 row scores are percentiles within days 1+2 pooled values
-    # change day 3 values -> day-3 scores unchanged, day-4 scores change
-    fr = pl.read_parquet(frozen / "X.parquet")
-    fr2 = fr.with_columns(
-        pl.when(pl.col("day") == "2026-04-15").then(999.0).otherwise(pl.col("sigma2_trade")).alias("sigma2_trade")
+    assert df.columns == ["symbol", "known_at_ns", "score", "hi", "width"]
+    # score = sigma2_trade passthrough, hi = rv_hi/n = sigma2_trade,
+    # width = RAW_hi - RAW_lo = 2+2d
+    assert (df["score"] - df["hi"]).abs().max() < 1e-12
+    base = 1_760_000_000_000_000_000
+    row0 = df.filter(pl.col("known_at_ns") == base).row(0, named=True)
+    assert abs(row0["score"] - 0.1) < 1e-12
+    assert abs(row0["width"] - 2.0) < 1e-12
+
+
+def test_vol_signal_tod_causality(tmp_path):
+    frozen = _frozen(tmp_path)
+    out = tmp_path / "vol_tod.parquet"
+    s2.vol_signal(frozen, "X", "SYN", out, mode="tod")
+    df = pl.read_parquet(out)
+    base = 1_760_000_000_000_000_000
+    # first day has no earlier-day bucket -> dropped
+    assert df["known_at_ns"].min() >= base + 86_400e9
+    # same 1e9-spaced rows all land in one 5-min bucket per day -> day2
+    # score = mean of day1 sigma2 = 0.25, day3 = mean(day1,day2) = 0.75
+    d2 = df.filter((pl.col("known_at_ns") >= base + 86_400e9)
+                 & (pl.col("known_at_ns") < base + 2 * 86_400e9))
+    assert (d2["score"] - 0.25).abs().max() < 1e-12
+    d3 = df.filter((pl.col("known_at_ns") >= base + 2 * 86_400e9)
+                 & (pl.col("known_at_ns") < base + 3 * 86_400e9))
+    assert (d3["score"] - 0.75).abs().max() < 1e-12
+    # changing day3 values must not change day3's own tod score
+    fr = pl.read_parquet(frozen / "X.parquet").with_columns(
+        pl.when(pl.col("day") == "2026-04-15").then(999.0)
+        .otherwise(pl.col("sigma2_trade")).alias("sigma2_trade")
     )
-    frozen2 = tmp_path / "frozen2"
-    frozen2.mkdir()
-    fr2.write_parquet(frozen2 / "X.parquet")
-    out2 = tmp_path / "sig2.parquet"
-    s2.sigma_signal(frozen2, "X", "SYN", out2, lookback_days=2)
+    f2 = tmp_path / "frozen2"
+    f2.mkdir()
+    fr.write_parquet(f2 / "X.parquet")
+    out2 = tmp_path / "vol_tod2.parquet"
+    s2.vol_signal(f2, "X", "SYN", out2, mode="tod")
     df2 = pl.read_parquet(out2)
-    day3_t = [base + 2 * 86_400e9 + i * 1e9 for i in range(4)]
-    d3_a = df.filter(pl.col("known_at_ns").is_in(day3_t))["score"].to_list()
-    d3_b = df2.filter(pl.col("known_at_ns").is_in(day3_t))["score"].to_list()
-    assert d3_a == d3_b  # day-3 scores unaffected by day-3 values
-    day4_t = [base + 3 * 86_400e9 + i * 1e9 for i in range(4)]
-    d4_a = df.filter(pl.col("known_at_ns").is_in(day4_t))["score"].to_list()
-    d4_b = df2.filter(pl.col("known_at_ns").is_in(day4_t))["score"].to_list()
-    assert d4_a != d4_b  # day-4 scores change (pool includes day 3)
+    d3_b = df2.filter(pl.col("known_at_ns").is_in(d3["known_at_ns"].implode()))
+    assert d3["score"].to_list() == d3_b["score"].to_list()
+
+
+def test_baseline_config_vol_kwargs():
+    c = s2.baseline_config("CNYRUBF", "2025-10-21", "2025-10-22",
+                           vol_file="v.parquet",
+                           vol={"vol_l1_off": 1.5, "vol_l1_on": 0.8,
+                                "deep_z": 3.0})
+    p = c["params"]
+    assert p["vol_file"] == "v.parquet"
+    assert p["vol_l1_off"] == 1.5 and p["deep_z"] == 3.0
+    import pytest
+    with pytest.raises(ValueError):
+        s2.baseline_config("CNYRUBF", "2025-10-21", "2025-10-22",
+                           vol={"sigma_pull": 5.0})
 
 
 def test_markout_table_clusters_by_day(tmp_path):
