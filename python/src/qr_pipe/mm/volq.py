@@ -331,7 +331,12 @@ def calibrate(fill_tab: dict, sweep_levels: pl.DataFrame, base_params: dict,
     lv = sweep_levels
     min_k = int(base_params.get("levels", 1)) + 1
     if lv is not None and lv.height:
-        n_ev = lv["ev"].n_unique() if "ev" in lv.columns else lv.height
+        # `ev` is a within-day index: the event count is unique (day, ev)
+        n_ev = (
+            lv.unique(subset=["day", "ev"]).height
+            if "ev" in lv.columns and "day" in lv.columns
+            else (lv["ev"].n_unique() if "ev" in lv.columns else lv.height)
+        )
         ktab = (
             lv.group_by("k")
             .agg(pl.len().alias("n"), pl.col("mo_1000ms").mean().alias("mo1s"))
