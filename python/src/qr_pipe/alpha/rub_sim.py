@@ -438,9 +438,10 @@ def trap_price_and_fill(depth_ticks: int, tick: pl.Expr | int) -> list[pl.Expr]:
     fill_opt : the sweep reached P (px_last at or beyond P).
     Needs events columns side, bid_px, ask_px, px_last, levels,
     levels_cleared, rest_qty."""
-    touch = pl.when(pl.col("side") == 1).then(pl.col("ask_px")).otherwise(pl.col("bid_px"))
-    P = touch + pl.col("side") * depth_ticks * tick
-    beyond = pl.col("side") * (pl.col("px_last") - P)
+    side = pl.col("side").cast(pl.Int64)   # Int8 side * ticks * scaled tick overflows
+    touch = pl.when(side == 1).then(pl.col("ask_px")).otherwise(pl.col("bid_px"))
+    P = touch + side * pl.lit(int(depth_ticks), pl.Int64) * pl.lit(int(tick), pl.Int64)
+    beyond = side * (pl.col("px_last") - P)
     return [
         touch.alias("touch_pre"),
         P.alias("trap_px"),
@@ -450,16 +451,48 @@ def trap_price_and_fill(depth_ticks: int, tick: pl.Expr | int) -> list[pl.Expr]:
     ]
 
 
+def rub_per_qty(ev: pl.DataFrame, units: dict) -> dict[str, float]:
+    """RUB notional of ONE qty unit (lot / CNY for spot) per instrument for the
+    day: median mid * qty_base / price_div. ``ev`` = one day of events."""
+    m = (ev.filter(pl.col("bid_px").is_not_null() & pl.col("ask_px").is_not_null())
+         .group_by("instrument")
+         .agg(((pl.col("bid_px") + pl.col("ask_px")) / 2e8).median().alias("mid")))
+    return {i: float(mid) * units[i]["qty_base"] / units[i]["price_div"]
+            for i, mid in m.iter_rows() if i in units}
+
+
+def tick_table(ev: pl.DataFrame, units: dict, ticks_scaled: dict[str, int],
+               base_rub: float) -> pl.DataFrame:
+    """Per instrument: tick, tick in bp, RUB per tick per contract (lot),
+    contract notional in RUB, contracts per ``base_rub``, RUB per tick per
+    ``base_rub`` of notional."""
+    m = (ev.filter(pl.col("bid_px").is_not_null() & pl.col("ask_px").is_not_null())
+         .group_by("instrument")
+         .agg(((pl.col("bid_px") + pl.col("ask_px")) / 2e8).median().alias("mid")))
+    rows = []
+    for inst, mid in m.iter_rows():
+        if inst not in units or inst not in ticks_scaled:
+            continue
+        u = units[inst]
+        tick = ticks_scaled[inst] / SCALE
+        lot_rub = mid * u["qty_base"] / u["price_div"]
+        tick_rub = tick * u["qty_base"] / u["price_div"]
+        rows.append({"instrument": inst, "tick": tick, "median_px": mid,
+                     "tick_bp": tick / mid * 1e4, "rub_per_tick_lot": tick_rub,
+                     "lot_notional_rub": lot_rub, "lots_per_base": base_rub / lot_rub,
+                     "rub_per_tick_per_base": tick_rub * base_rub / lot_rub})
+    return pl.DataFrame(rows).sort("tick_bp")
+
+
 def participation(ctx: pl.DataFrame, inst_syms: dict[str, list[str]],
-                  units: dict, usdcny: dict[str, float], w: str) -> pl.DataFrame:
-    """Per event: |participation| of every instrument j in (5ms, w] in CNY
-    (``part_{j}``) and its 5 ms echo (``echo_{j}``). The swept instrument's
-    own stream excludes its own packet (context convention)."""
-    fx = pl.col("date").replace_strict(usdcny, default=None, return_dtype=pl.Float64)
+                  rub_qty: dict[str, float], w: str) -> pl.DataFrame:
+    """Per event: |participation| of every instrument j in (5ms, w] in RUB
+    (``part_{j}``) and its 5 ms echo (``echo_{j}``); ``rub_qty[j]`` = RUB per
+    qty unit (``rub_per_qty``). The swept instrument's own stream excludes its
+    own packet (context convention)."""
     exprs = []
     for j, syms in inst_syms.items():
-        u = units[j]
-        f = u["qty_base"] * (fx if u["base"] == "USD" else pl.lit(1.0))
+        f = pl.lit(rub_qty.get(j, float("nan")))
         cw = [pl.col(f"xvol_{s}_{w}") for s in syms if f"xvol_{s}_{w}" in ctx.columns]
         c5 = [pl.col(f"xvol_{s}_5ms") for s in syms if f"xvol_{s}_5ms" in ctx.columns]
         if not cw:
@@ -491,11 +524,19 @@ def expected_participation(dev: pl.DataFrame, insts: list[str],
     return pl.concat(out)
 
 
-def excess_entropy(df: pl.DataFrame, insts: list[str], exp: pl.DataFrame) -> pl.DataFrame:
-    """I_excess = -sum_j p_j ln p_j / ln(#insts) over
+def excess_entropy(df: pl.DataFrame, insts: list[str], exp: pl.DataFrame | None,
+                   exclude_own: bool = False) -> pl.DataFrame:
+    """I_excess = -sum_j p_j ln p_j / ln(#insts used) over
     excess_j = max(0, part_j - E[part_j | swept instrument, tod]);
-    null when there is no excess flow anywhere (exv_tot = 0)."""
-    d = df.with_columns(tod_bucket(pl.col("ts_ns")).alias("tod"))
+    ``exp=None`` -> raw participation (no expectation subtracted);
+    ``exclude_own`` -> the swept instrument's own stream is left out.
+    Null when there is no (excess) flow anywhere (exv_tot = 0).
+    Also own_share = own excess / total (0 when exclude_own)."""
+    # joins below must not reorder rows: callers align results positionally
+    d = df.with_row_index("_ri").with_columns(tod_bucket(pl.col("ts_ns")).alias("tod"))
+    if exp is None:
+        exp = pl.DataFrame(schema={"instrument": pl.String, "tod": pl.Int32,
+                                   "inst": pl.String, "exp_part": pl.Float64})
     for j in insts:
         e = exp.filter(pl.col("inst") == j)
         cell = e.filter(pl.col("tod") >= 0).select("instrument", "tod",
@@ -507,15 +548,22 @@ def excess_entropy(df: pl.DataFrame, insts: list[str], exp: pl.DataFrame) -> pl.
                             - pl.coalesce("_ec", "_eb", pl.lit(0.0))).clip(lower_bound=0.0)
                            .alias(f"exv_{j}"))
              .drop("_ec", "_eb"))
+    if exclude_own:
+        d = d.with_columns([pl.when(pl.col("instrument") == j).then(0.0)
+                            .otherwise(pl.col(f"exv_{j}")).alias(f"exv_{j}") for j in insts])
+    n_eff = len(insts) - (1 if exclude_own else 0)
     tot = pl.sum_horizontal([pl.col(f"exv_{j}") for j in insts])
+    own = pl.sum_horizontal([pl.when(pl.col("instrument") == j).then(pl.col(f"exv_{j}"))
+                             .otherwise(0.0) for j in insts])
     terms = []
     for j in insts:
         p = pl.col(f"exv_{j}") / tot
         terms.append(pl.when(p > 0).then(p * p.log()).otherwise(0.0))
     return d.with_columns(
         tot.alias("exv_tot"),
-        pl.when(tot > 0).then(-pl.sum_horizontal(terms) / np.log(len(insts)))
-        .otherwise(None).alias("I_excess"))
+        pl.when(tot > 0).then(own / tot).otherwise(None).alias("own_share"),
+        pl.when(tot > 0).then(-pl.sum_horizontal(terms) / np.log(max(n_eff, 2)))
+        .otherwise(None).alias("I_excess")).sort("_ri").drop("_ri")
 
 
 def echo_count(df: pl.DataFrame, insts: list[str]) -> pl.Expr:

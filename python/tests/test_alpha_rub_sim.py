@@ -155,24 +155,44 @@ def test_causal_sigma_rate_and_tolerance():
 
 
 def test_participation_excess_entropy_echo():
-    units = {"A": {"qty_base": 1, "base": "CNY"}, "B": {"qty_base": 1, "base": "CNY"}}
     df = pl.DataFrame({"instrument": ["A", "A", "A"], "date": ["d"] * 3,
                        "ts_ns": [0, 0, 0],
                        "xvol_A_1s": [10, 0, 0], "xvol_A_5ms": [0, 0, 0],
                        "xvol_B_1s": [0, 5, 0], "xvol_B_5ms": [2, 0, 0]})
-    p = rs.participation(df, {"A": ["A"], "B": ["B"]}, units, {}, "1s")
-    assert p["part_A"].to_list() == [10, 0, 0] and p["part_B"].to_list() == [2, 5, 0]
+    # RUB per qty unit: A = 1 RUB, B = 2 RUB
+    p = rs.participation(df, {"A": ["A"], "B": ["B"]}, {"A": 1.0, "B": 2.0}, "1s")
+    assert p["part_A"].to_list() == [10, 0, 0] and p["part_B"].to_list() == [4, 10, 0]
     assert p.select(rs.echo_count(p, ["A", "B"]))["echo_n"].to_list() == [1, 0, 0]
     exp = pl.DataFrame({"instrument": ["A", "A"], "tod": [-1, -1], "inst": ["A", "B"],
-                        "exp_part": [0.0, 1.0]}).with_columns(pl.col("tod").cast(pl.Int32))
+                        "exp_part": [0.0, 2.0]}).with_columns(pl.col("tod").cast(pl.Int32))
     e = rs.excess_entropy(p, ["A", "B"], exp)
-    pa, pb = 10 / 11, 1 / 11
+    pa, pb = 10 / 12, 2 / 12
     want = -(pa * np.log(pa) + pb * np.log(pb)) / np.log(2)
     assert e["I_excess"][0] == pytest.approx(want)
+    assert e["own_share"][0] == pytest.approx(10 / 12)
     assert e["I_excess"][1] == pytest.approx(0.0)      # only B excess -> concentrated
+    assert e["own_share"][1] == pytest.approx(0.0)
     assert e["I_excess"][2] is None                    # no excess anywhere
+    raw = rs.excess_entropy(p, ["A", "B"], None)       # no expectation
+    pa, pb = 10 / 14, 4 / 14
+    assert raw["I_excess"][0] == pytest.approx(-(pa * np.log(pa) + pb * np.log(pb)) / np.log(2))
+    oth = rs.excess_entropy(p, ["A", "B"], None, exclude_own=True)
+    assert oth["I_excess"][0] == pytest.approx(0.0) and oth["exv_tot"][0] == pytest.approx(4.0)
     fit = rs.expected_participation(p, ["A", "B"], min_n=1)
-    assert fit.filter((pl.col("inst") == "B") & (pl.col("tod") == -1))["exp_part"][0] == pytest.approx(7 / 3)
+    assert fit.filter((pl.col("inst") == "B") & (pl.col("tod") == -1))["exp_part"][0] == pytest.approx(14 / 3)
+
+
+def test_tick_table_rub_units():
+    S_ = rs.SCALE
+    ev = pl.DataFrame({"instrument": ["Si", "USDRUBF"], "bid_px": [80000 * S_, 80 * S_],
+                       "ask_px": [80002 * S_, 8002 * S_ // 100]})
+    units = {"Si": {"qty_base": 1000, "price_div": 1000}, "USDRUBF": {"qty_base": 1000, "price_div": 1}}
+    t = rs.tick_table(ev, units, {"Si": S_, "USDRUBF": S_ // 100}, 1_000_000)
+    r = {x["instrument"]: x for x in t.iter_rows(named=True)}
+    assert r["Si"]["rub_per_tick_lot"] == pytest.approx(1.0)
+    assert r["USDRUBF"]["rub_per_tick_lot"] == pytest.approx(10.0)
+    assert r["USDRUBF"]["tick_bp"] / r["Si"]["tick_bp"] == pytest.approx(10.0, rel=1e-3)
+    assert r["Si"]["rub_per_tick_per_base"] == pytest.approx(1e6 / 80001, rel=1e-6)
 
 
 def test_limit_fill_book_touch_vs_through():
@@ -180,3 +200,27 @@ def test_limit_fill_book_touch_vs_through():
     args = (np.array([0]), np.array([100]), np.array([101]), np.array([1]))
     assert rs.limit_fill(b, *args, "touch")[0][0] == 10      # ask reaches 101
     assert rs.limit_fill(b, *args, "through")[0][0] == 20    # ask 100 < 101
+
+
+def test_excess_entropy_preserves_row_order():
+    n = 2000
+    rng = np.random.default_rng(0)
+    inst = rng.choice(["A", "B"], n)
+    ts = rng.integers(0, 10 ** 14, n)
+    df = pl.DataFrame({"instrument": inst, "ts_ns": ts,
+                       "part_A": rng.random(n), "part_B": rng.random(n)})
+    exp = rs.expected_participation(df, ["A", "B"], min_n=1)
+    e = rs.excess_entropy(df, ["A", "B"], exp)
+    assert e["ts_ns"].to_list() == df["ts_ns"].to_list()
+    assert e["instrument"].to_list() == df["instrument"].to_list()
+
+
+def test_trap_price_no_int8_overflow():
+    S_ = rs.SCALE
+    ev = pl.DataFrame({"side": [1, -1], "bid_px": [80000 * S_, 80000 * S_],
+                       "ask_px": [80001 * S_, 80001 * S_], "px_last": [80050 * S_, 79950 * S_],
+                       "levels": [5, 5], "levels_cleared": [5, 5], "rest_qty": [0, 0]}
+                      ).with_columns(pl.col("side").cast(pl.Int8))
+    out = ev.with_columns(rs.trap_price_and_fill(42, S_))
+    assert out["trap_px"].to_list() == [80043 * S_, 79958 * S_]
+    assert out["fill_cons"].to_list() == [True, True]
