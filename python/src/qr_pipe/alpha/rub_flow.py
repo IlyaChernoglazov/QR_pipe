@@ -511,7 +511,7 @@ def expected_volume(ctx: pl.DataFrame, tod_min: int = 30) -> pl.DataFrame:
     """
     xcols = [c for c in ctx.columns if c.startswith("xvol_")]
     tod = (((pl.col("ts_ns") + 10_800_000_000_000) // (tod_min * 60_000_000_000))
-           .cast(pl.Int32)).alias("_tod")
+           .cast(pl.Int32)).alias("tod")
     lf = ctx.lazy().select("ts_ns", tod, *xcols)
     rows = []
     for col in xcols:
@@ -521,7 +521,7 @@ def expected_volume(ctx: pl.DataFrame, tod_min: int = 30) -> pl.DataFrame:
             continue
         part = pl.col(col) - pl.col(base)
         rows.append(
-            lf.group_by("_tod").agg(
+            lf.group_by("tod").agg(
                 part.mean().alias("exp_signed"),
                 part.abs().mean().alias("exp_abs"),
                 pl.len().alias("n"),
