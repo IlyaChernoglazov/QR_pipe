@@ -456,6 +456,85 @@ def run_events(cfg: RubFlowConfig, universe: pl.DataFrame, force: bool = False) 
         data._run_streaming(cmd, f"{market}/{day}")
 
 
+def run_context(cfg: RubFlowConfig, universe: pl.DataFrame,
+                force: bool = False) -> None:
+    """``qr alpha context`` per common day (needs events + features)."""
+    u = universe.filter(pl.col("split").is_not_null())
+    for day in sorted(u["day"].unique().to_list()):
+        cmd = [str(cfg.qr_bin), "alpha", "context",
+               "--store", str(cfg.store), "--date", day,
+               "--out", str(cfg.out_root)]
+        if force:
+            cmd.append("--force")
+        print(f"[run_context] {day}", flush=True)
+        data._run_streaming(cmd, day)
+
+
+def load_context(cfg: RubFlowConfig, days: list[str] | None = None,
+                 split: str | None = None) -> pl.DataFrame:
+    """Context partitions joined with the events columns (one row/event)."""
+    base = cfg.out_root / "context"
+    parts = []
+    for date_dir in sorted(base.glob("date=*")):
+        d = date_dir.name.split("=", 1)[1]
+        if days and d not in days:
+            continue
+        fp = date_dir / "part-0.parquet"
+        if fp.exists():
+            parts.append(pl.scan_parquet(fp))
+    if not parts:
+        raise FileNotFoundError(f"no context under {base} — run run_context")
+    ctx = pl.concat(parts)
+    ev = load_events(cfg)
+    out = ctx.join(
+        ev.lazy().select(
+            "symbol", "ts_ns", "seq", "instrument", "market", "date",
+            "msk_date", "split", "side", "qty", "levels", "levels_cleared",
+            "n_trades", "n_makers", "vwap", "rest_qty", "phase", "tradable",
+            "bid_px", "ask_px", "bid_px_post", "ask_px_post",
+            "notional_rub", "notional_cny"),
+        on=["symbol", "ts_ns", "seq"], how="left")
+    if split:
+        out = out.filter(pl.col("split") == split)
+    return out.collect(engine="in-memory")
+
+
+def expected_volume(ctx: pl.DataFrame, tod_min: int = 30) -> pl.DataFrame:
+    """Baseline participation volume per (instrument, tod bucket, window).
+
+    For an event at t, participation of instrument j in (t+5ms, t+w] is
+    ``xvol_j_w - xvol_j_5ms``. The model = mean over the rows it is called
+    on (call it on the DEV split only — leakage discipline) bucketed by
+    (instrument j, tod_min-minute time-of-day, window w). Units = the
+    instrument's native qty (lots or CNY). Columns:
+    [inst, tod, w, exp_signed, exp_abs, n].
+    """
+    xcols = [c for c in ctx.columns if c.startswith("xvol_")]
+    tod = (((pl.col("ts_ns") + 10_800_000_000_000) // (tod_min * 60_000_000_000))
+           .cast(pl.Int32)).alias("_tod")
+    lf = ctx.lazy().select("ts_ns", tod, *xcols)
+    rows = []
+    for col in xcols:
+        inst, w = col[len("xvol_"):].rsplit("_", 1)
+        base = f"xvol_{inst}_5ms"
+        if w == "5ms" or base not in ctx.columns:
+            continue
+        part = pl.col(col) - pl.col(base)
+        rows.append(
+            lf.group_by("_tod").agg(
+                part.mean().alias("exp_signed"),
+                part.abs().mean().alias("exp_abs"),
+                pl.len().alias("n"),
+            ).with_columns(
+                pl.lit(inst).alias("inst"), pl.lit(w).alias("w")))
+    if not rows:
+        return pl.DataFrame(
+            schema={"inst": pl.String, "tod": pl.Int32, "w": pl.String,
+                    "exp_signed": pl.Float64, "exp_abs": pl.Float64,
+                    "n": pl.UInt32})
+    return pl.concat(rows).collect(engine="in-memory").sort("inst", "tod", "w")
+
+
 def _implied_usdcny(cfg: RubFlowConfig, ev: pl.DataFrame) -> dict:
     """Per-day USD/CNY implied by median pre-packet mids (USDRUBF / TOM)."""
     mids = (ev.filter(pl.col("bid_px").is_not_null() & pl.col("ask_px").is_not_null())

@@ -39,6 +39,19 @@ pub enum AlphaCommand {
         #[arg(long, default_value_t = 0)]
         threads: usize,
     },
+    /// Per-event market context for one date: cross-instrument flow windows,
+    /// forward mids and swept-side recovery, over both markets' events.
+    Context {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        date: NaiveDate,
+        /// Alpha output root holding `events/`; `context/` lands there.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 impl AlphaCommand {
@@ -83,6 +96,28 @@ impl AlphaCommand {
                         summary.n_trades,
                         summary.n_trades_unknown,
                         summary.events_path.display()
+                    );
+                }
+                Ok(())
+            }
+            Self::Context {
+                store,
+                date,
+                out,
+                force,
+            } => {
+                let summary = qr_alpha::context(&qr_alpha::ContextArgs {
+                    store,
+                    date,
+                    out,
+                    force,
+                })?;
+                if !summary.skipped {
+                    println!(
+                        "alpha context done rows={} instruments={} path={}",
+                        summary.n_rows,
+                        summary.n_instruments,
+                        summary.path.display()
                     );
                 }
                 Ok(())

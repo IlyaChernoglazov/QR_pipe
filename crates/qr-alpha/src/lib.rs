@@ -539,7 +539,7 @@ fn summary_batch(rows: &[SummaryRow], market: &str, date: &str) -> Result<Record
     Ok(RecordBatch::try_new(summary_schema(), columns)?)
 }
 
-fn arrow_writer(path: &Path, schema: Arc<Schema>) -> Result<ArrowWriter<File>> {
+pub(crate) fn arrow_writer(path: &Path, schema: Arc<Schema>) -> Result<ArrowWriter<File>> {
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(Default::default()))
         .set_max_row_group_size(65_536)
@@ -741,3 +741,6 @@ pub(crate) fn ev(
 
 #[cfg(test)]
 mod tests;
+
+mod context;
+pub use context::{ContextArgs, ContextSummary, context};

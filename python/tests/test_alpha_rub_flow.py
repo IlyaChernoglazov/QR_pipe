@@ -1,14 +1,16 @@
 """Pure-function tests for qr_pipe.alpha.rub_flow (no store/qr needed)."""
-import os
 
 import polars as pl
 import pytest
 
-os.environ.setdefault("QR_ALPHA_INSTRUMENTS",
-                      "fx:CNYRUB_TOM,futures:CNYRUBF,futures:CR")
-os.environ.setdefault("QR_MM_DATES", "2025-10-21,2025-10-22")
-
 from qr_pipe.alpha import rub_flow as rf
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    monkeypatch.setenv("QR_ALPHA_INSTRUMENTS",
+                       "fx:CNYRUB_TOM,futures:CNYRUBF,futures:CR")
+    monkeypatch.setenv("QR_MM_DATES", "2025-10-21,2025-10-22")
 
 
 @pytest.fixture()
@@ -60,9 +62,9 @@ def test_notional_units(cfg):
     assert u["CNYRUB_TOM"]["qty_base"] == 1 and u["CNYRUB_TOM"]["price_div"] == 1
     # CNYRUBF: 1 lot = 1000 CNY
     assert u["CNYRUBF"]["qty_base"] == 1000
-    # Si: RUB per 1000 USD, no fees
-    assert u["Si"]["price_div"] == 1000 and "taker" not in u["Si"]
-    assert "taker" not in u["USDRUBF"]
+    # Si: RUB per 1000 USD; fees maker=0 / taker=0.0044% (user 2026-12-22)
+    assert u["Si"]["price_div"] == 1000 and u["Si"]["taker"] == 0.000044
+    assert u["USDRUBF"]["taker"] == 0.000044 and u["USDRUBF"]["maker"] == 0.0
     # notional_rub = qty * qty_base * px / price_div
     qty, px = 5, 11.5
     assert qty * u["CNYRUBF"]["qty_base"] * px / u["CNYRUBF"]["price_div"] == 57500.0
@@ -109,12 +111,19 @@ def test_table_verdict():
     assert rf._table_verdict(df) == "PASS"
 
 
-def test_check_fees_warns(cfg):
+def test_check_fees_warns(cfg, monkeypatch, tmp_path):
+    # with fees present everything passes
     cfg = rf.RubFlowConfig(instruments_text=rf.DEFAULT_INSTRUMENTS)
     t = rf.check_fees(cfg)
     v = {r["instrument"]: r["verdict"] for r in t.iter_rows(named=True)}
-    assert v["Si"] == "WARN" and v["USDRUBF"] == "WARN"
-    assert v["CNYRUB_TOM"] == "PASS" and v["CR"] == "PASS"
+    assert all(x == "PASS" for x in v.values())
+    # a toml missing fees for an instrument -> WARN
+    p = tmp_path / "no_fees.toml"
+    p.write_text("[X]\nmarket='fx'\nbase='CNY'\n", encoding="utf-8")
+    monkeypatch.setenv("QR_ALPHA_TOML", str(p))
+    cfg2 = rf.RubFlowConfig(instruments_text="fx:X")
+    t2 = rf.check_fees(cfg2)
+    assert t2["verdict"].to_list() == ["WARN"]
 
 
 def test_load_universe_missing(cfg, monkeypatch, tmp_path):
