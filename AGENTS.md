@@ -178,6 +178,17 @@ metrics `swap_carry_metrics`; validated days persist to
   rule: a day is dropped when ANY instrument fails quick_check. Local smoke:
   `QR_MM_DATES=2025-10-21,2025-10-22` (USDRUBF 10-22 fails quick_check
   bad_book_share -> only 10-21 is common).
+- rub_flow strategies: `04_trap_strategy.ipynb` (passive traps fading sweeps)
+  and `05_twap_strategy.ipynb` (following detected meta-orders) share the
+  event-level simulator `qr_pipe.alpha.rub_sim` (book path from features,
+  passive fills `through|touch`, taker exits, stops, greedy one-position,
+  causal sigma = frozen sigma2_trade x trailing 30-min rate of vol_inst,
+  day-block summaries / CVaR / pareto). Decisions are evaluated from the
+  decision time t_d (03's conditioned markouts from mid_post were partly
+  look-ahead). Grid on dev, single val pass, test untouched. Caches:
+  `{QR_ALPHA_OUT}/strategies/{trap,twap}/...` keyed by params hash.
+  Smoke: `QR_MM_DATES=2025-10-21,2025-10-22` (~2 min each, no frozen vol
+  locally -> stops inactive).
 
 ## Devin agent setup
 
