@@ -140,6 +140,15 @@ def ewma_sigma(ts: np.ndarray, mid: np.ndarray, t: np.ndarray, halflife_s: int =
     return np.maximum(out, floor_bp / np.sqrt(halflife_s))
 
 
+def floor_sigma(sig: np.ndarray, group: np.ndarray, ref: dict[str, float],
+                frac: float = 0.5) -> np.ndarray:
+    """sigma >= frac * ref[group] (ref = the group's median sigma on dev).
+    Without it a few quiet half-hours (sigma ~ 0) turn a 0.2 bp move into
+    "12 sigma" and take over every standardized mean."""
+    lo = frac * np.array([ref.get(g, np.nan) for g in group], float)
+    return np.where(np.isfinite(lo), np.maximum(sig, lo), sig)
+
+
 # ---------------------------------------------------------------- inference
 
 
@@ -268,7 +277,7 @@ class MidPath:
     gap_ns: int
 
     @classmethod
-    def of(cls, book, max_gap_s: float = 600.0) -> "MidPath":
+    def of(cls, book, max_gap_s: float = 600.0) -> MidPath:
         gap = int(max_gap_s * SEC)
         return cls(book.ts, np.log((book.bid + book.ask) / 2.0),
                    np.r_[0, np.cumsum(np.diff(book.ts) > gap)], gap)

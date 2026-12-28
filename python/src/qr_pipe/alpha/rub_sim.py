@@ -1,6 +1,6 @@
 """Event-level execution simulator for the rub_flow strategies.
 
-Shared by ``04_trap_strategy`` (passive traps that fade sweeps) and
+Shared by ``04_trap_final`` (passive traps that fade sweeps) and
 ``05_twap_strategy`` (following detected meta-orders / TWAP slicing).
 
 Conventions

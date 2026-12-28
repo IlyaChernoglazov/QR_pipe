@@ -106,3 +106,24 @@ entry, exit or grid (`06_sweep_path.ipynb`), not picked by PnL.
   on val. Falsifier of the idea: no `rev` confirmed above the cost floor.
 - Only if P2 holds above costs: simulate ONE rule (passive entry at t+1s, exit
   by time h). No new grid.
+
+## Amendment 2026-12-28 (final test, notebook 04_trap_final)
+Validation. Written before any test day of 2026 was opened. `04_trap_strategy`
+and `06_sweep_path` are removed; their executed versions are in commit 4a6248c.
+- Outcome of 04/06: entropy and classifiers FAIL; no tradable reversal from
+  t+1s; vol stops added nothing; traps at 1-3 bp lose. Closed.
+- Departure from the previous amendment: its falsifier (no confirmed reversal
+  from t+1s) fired. It covers entries at t+1s only. The deep Si trap earns its
+  edge in the first 10 ms, so it is kept as a separate hypothesis; this was
+  decided after dev/val, hence the untouched test decides.
+- Known defects fixed: size is capped by the volume traded beyond our price;
+  sigma is floored at half of the dev median; portfolio = passed rules only.
+- Primary hypothesis (one test, no correction): Si trap 7 bp, take-profit 1
+  tick, up to 120 s, no other condition. Five other rules: secondary, Holm.
+- Dev 2026-04-13..05-06 and val 05-07..05-19 stay as they were. Test = every
+  other day: 2026-03-19..04-12 (added, never looked at, earlier than the
+  selection window) and 05-20..05-29. Re-splitting the longer period by date
+  order would have put already seen val days into the test.
+- Gates: dev, val, test, stress, tail, days, money (table in the notebook).
+  Under 20 test trades = MORE DATA. The rule is not changed after the test.
+- Seen before: local 2025 days (Si +1.9 bp, 38 trades, t 3.4).
