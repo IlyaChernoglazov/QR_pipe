@@ -126,3 +126,52 @@ def test_alpha_gates_verdicts():
     assert st.alpha_gates(m | {"ic_partial": 0.0}, -1)[1] == "WEAK"
     assert st.alpha_gates(m | {"p_adj": 0.2}, -1)[1] == "FAIL"
     assert st.alpha_gates(m, 1)[1] == "FAIL"
+
+
+def _path(ts_s, px):
+    px = np.asarray(px, float)
+    return st.MidPath(np.asarray(ts_s, np.int64) * SEC, np.log(px),
+                      np.r_[0, np.cumsum(np.diff(ts_s) > 600)], 600 * SEC)
+
+
+def test_mid_path_masks_pauses_and_stale_quotes():
+    p = _path([0, 10, 2000, 2010], [100, 101, 102, 103])
+    a = np.array([0, 5, 5, 700, 2000, 2005]) * SEC
+    b = np.array([10, 10, 2000, 710, 2010, 2020]) * SEC
+    m = p.move(a, b)
+    assert m[0] == pytest.approx(np.log(1.01) * 1e4) and m[1] == pytest.approx(m[0])
+    assert np.isnan(m[[2, 3, 5]]).all()          # over the pause, stale, after the last quote
+    assert m[4] == pytest.approx(np.log(103 / 102) * 1e4)
+
+
+def test_first_reach_is_strictly_after_t0():
+    p = _path([0, 1, 2, 3], [100, 102, 101, 99])
+    lv = np.log(np.array([102.0, 102.0, 99.0]))
+    out = p.first_reach(np.array([0, 1, 0]) * SEC, np.full(3, 10 * SEC), lv, np.array([1, 1, -1]))
+    assert out[0] == SEC and out[1] == st.NO_HIT and out[2] == 3 * SEC
+
+
+def test_level_drift_sign_for_buy_and_sell_sweeps():
+    # sweep +10 at t=10, full retrace at 12, then 5 further in the reversal direction by 14
+    for s in (1, -1):
+        p = _path([0, 10, 12, 14, 30], np.exp(np.log(100) + s * np.array([0, 1e-3, 0, -5e-4, -5e-4])))
+        y = st.level_drift(p, np.array([10 * SEC]), np.array([s]), np.array([1.0]), 1.0, 4.0, 60)
+        assert y[0] == pytest.approx(5 / 2, rel=1e-6)
+        z = st.level_drift(p, np.array([10 * SEC]), np.array([s]), np.array([1.0]), 2.0, 4.0, 60)
+        assert np.isnan(z[0])
+
+
+def test_level_drift_is_zero_on_a_random_walk():
+    rng = np.random.default_rng(1)
+    n = 200_000
+    p = _path(np.arange(n), np.exp(np.cumsum(rng.normal(0, 1e-5, n))))
+    t = np.arange(1000, n - 1000, 50) * SEC
+    sd = np.sign(p.move(t - 1, t)).astype(np.int64)
+    for f in (0.5, 1.0, 3.0, -2.0):
+        r = st.mean_t(st.level_drift(p, t, sd, np.full(len(t), 0.1), f, 20.0, 300, 0), st.clusters(t))
+        assert r["n"] > 1000 and abs(r["t"]) < 3
+
+
+def test_ratio_se():
+    r, se = st.ratio_se(np.array([1.0, 2.0]), np.array([2.0, 4.0]), np.array([0, 1]))
+    assert r == 0.5 and se == pytest.approx(0)

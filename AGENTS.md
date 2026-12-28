@@ -197,6 +197,13 @@ metrics `swap_carry_metrics`; validated days persist to
   volume. Targets start at t_d = t + w, clusters = 30 min across instruments,
   p-values = wild-bootstrap max|t| over every tried variant.
 
+- `06_sweep_path.ipynb` = path of the price after a sweep with no trading in it
+  (`rub_stats.MidPath`, `level_drift`, `ratio_se`). Decide entry/take/stop from
+  it before touching the 04 grid. Needs only events + features (no context, no
+  frozen vol), so any instrument subset works: Si/USDRUBF has 9 local days
+  (2025-01-13..23 without 01-22, 2025-10-21); build with `rf.build_universe` +
+  `rf.run_events` and a separate `QR_ALPHA_OUT`.
+
 ## Devin agent setup
 
 - Project agent config lives in `.devin/` (skills, rules, hooks, subagents).

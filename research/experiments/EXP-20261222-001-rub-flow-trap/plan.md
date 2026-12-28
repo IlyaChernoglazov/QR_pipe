@@ -91,3 +91,18 @@ evidence than a clean one; the final claim needs test.
   horizon, stability, delay, novelty, val).
 - Trap configs are ranked by cluster t of net bp, family-wise corrected over
   the whole grid. Take-profit is placed LAT ms after the fill.
+
+## Amendment 2026-12-28 (price path first, notebook 06)
+Exploration. Trading rules are derived from path statistics that contain no
+entry, exit or grid (`06_sweep_path.ipynb`), not picked by PnL.
+- Seen before writing this: v1 results, plus local Si/USDRUBF 2025-01-13..23,
+  2025-10-21 and CNY 2025-10-21/22 (all local days, local test split included).
+  The 2026 test days are untouched.
+- P1 the sweep goes on from t+10ms to t+1s (`go` < 0) in every instrument.
+- P2 the price reverts from t+1s (`rev` > 0, h in 5/30/120 s). Open.
+- P3 the drift after any retrace level is zero, so a take-profit or a stop adds
+  no expected value; exit by time. Open.
+- Confirmed = family-wise p < 0.05 on dev and Holm p < 0.05 with the same sign
+  on val. Falsifier of the idea: no `rev` confirmed above the cost floor.
+- Only if P2 holds above costs: simulate ONE rule (passive entry at t+1s, exit
+  by time h). No new grid.

@@ -15,12 +15,14 @@ Strategies").
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import polars as pl
 from scipy.optimize import brentq
 from scipy.stats import chi2, norm, spearmanr
 
-from qr_pipe.alpha.rub_sim import tod_bucket
+from qr_pipe.alpha.rub_sim import NO_HIT, _first_hit, _hit_ts, tod_bucket
 
 SEC = 1_000_000_000
 TOD_S = 1800.0
@@ -249,6 +251,89 @@ def monotonicity(b: pl.DataFrame) -> float:
 
 def one_sided_p(t: float, sign: int) -> float:
     return float(norm.sf(t * sign)) if np.isfinite(t) else np.nan
+
+
+# ------------------------------------------------- price path after a sweep
+
+
+@dataclass
+class MidPath:
+    """Log mid of one symbol-day. ``seg`` numbers the stretches between pauses
+    longer than ``max_gap_s``; a move across a pause or from a stale quote is
+    NaN (nobody can hold a 1-300 s horizon through a clearing)."""
+
+    ts: np.ndarray
+    lm: np.ndarray
+    seg: np.ndarray
+    gap_ns: int
+
+    @classmethod
+    def of(cls, book, max_gap_s: float = 600.0) -> "MidPath":
+        gap = int(max_gap_s * SEC)
+        return cls(book.ts, np.log((book.bid + book.ask) / 2.0),
+                   np.r_[0, np.cumsum(np.diff(book.ts) > gap)], gap)
+
+    def at(self, t):
+        """(log mid, segment) of the last quote with ts <= t; segment -1 = stale."""
+        i = np.searchsorted(self.ts, t, "right") - 1
+        k = np.maximum(i, 0)
+        ok = (i >= 0) & (t <= self.ts[-1]) & (t - self.ts[k] <= self.gap_ns)
+        return np.where(ok, self.lm[k], np.nan), np.where(ok, self.seg[k], -1)
+
+    def move(self, a, b) -> np.ndarray:
+        """Log-mid change from a to b, bp."""
+        (x, i), (y, j) = self.at(a), self.at(b)
+        return np.where((i == j) & (i >= 0), (y - x) * 1e4, np.nan)
+
+    def first_reach(self, t0, t1, level, sign) -> np.ndarray:
+        """First ts in (t0, t1] with sign * (log mid - level) >= 0, NO_HIT if none."""
+        out = np.full(len(t0), NO_HIT, np.int64)
+        for s in (1, -1):
+            m = (sign == s) & np.isfinite(level)
+            if m.any():
+                out[m] = _hit_ts(self.ts, _first_hit(
+                    self.ts, self.lm, t0[m], t1[m], level[m] - s * 1e-12, s == 1, False))
+        return out
+
+
+def level_drift(path: MidPath, t, side, sig, frac: float, h: float, t_max_s: float,
+                lat_ns: int = 10_000_000) -> np.ndarray:
+    """What the price does AFTER it has retraced ``frac`` of the sweep.
+
+    Displacement D = side * (mid(t) - mid(t-)). The level is reached at
+    tau = first time the mid is back by frac * D (frac < 0: the sweep went on
+    by |frac| * D). Returns the further reversal over [tau + lat, tau + lat + h]
+    in sigma units, NaN when the level is not reached within ``t_max_s``.
+    Zero mean -> a take-profit (stop) at this level neither adds nor costs
+    anything before fees; > 0 -> leaving there is too early; < 0 -> right."""
+    (m0, i0), (mp, i1) = path.at(t - 1), path.at(t)
+    D = np.where((i0 == i1) & (i0 >= 0), side * (mp - m0), np.nan)
+    ok = D > 0
+    level = np.where(ok, mp - side * frac * D, np.nan)
+    tau = path.first_reach(t, t + int(t_max_s * SEC), level,
+                           (-side if frac > 0 else side).astype(np.int64))
+    hit = tau != NO_HIT
+    a = np.where(hit, tau, t) + lat_ns
+    y = -side * path.move(a, a + int(h * SEC)) / (sig * np.sqrt(h))
+    return np.where(hit, y, np.nan)
+
+
+def mean_t(y: np.ndarray, cl: np.ndarray) -> dict:
+    """Mean with the cluster t of H0: mean = 0 (cluster sums kept for max|t|)."""
+    ok = np.isfinite(y)
+    S = cluster_sums(np.where(ok, y, np.nan), cl)
+    return {"n": int(ok.sum()), "mean": float(y[ok].mean()) if ok.any() else np.nan,
+            "t": float(t_from_sums(S[:, None])[0]), "S": S}
+
+
+def ratio_se(num: np.ndarray, den: np.ndarray, cl: np.ndarray) -> tuple[float, float]:
+    """sum(num) / sum(den) with a linearized cluster SE."""
+    ok = np.isfinite(num) & np.isfinite(den)
+    if not ok.any() or den[ok].sum() == 0:
+        return np.nan, np.nan
+    r = num[ok].sum() / den[ok].sum()
+    S = cluster_sums(num[ok] - r * den[ok], cl[ok])
+    return float(r), float(np.sqrt((S ** 2).sum()) / abs(den[ok].sum()))
 
 
 # -------------------------------------------------------------------- gates
