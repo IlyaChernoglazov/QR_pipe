@@ -78,3 +78,16 @@ period days, CBR rate/news windows, session open/close.
 P0 data check + aggressor event table (Rust `qr alpha events`) -> P1 sweep
 atlas + expected-volume model -> P2 event study -> P4 qr-sim trap
 portfolio + CVaR frontier -> P5 test.
+
+## Amendment 2026-12-27 (statistics first)
+Written after dev/val results of the v1 notebook (dc73d61) were seen; test is
+still untouched. v1 val was used once already, so a val pass of v2 is weaker
+evidence than a clean one; the final claim needs test.
+- Measure: Vertox entropy on gross volume / usual volume (past days, same
+  time of day), sweep included. Replaces excess-over-expected net flow.
+- Primary: I, w = 1 s, target = standardized reversal from t_d = t + w,
+  expected IC < 0. Other windows, the no-echo variant and v1 count as tests.
+- Gates: `rub_stats.alpha_gates` (sign, strength, multiple testing, shape,
+  horizon, stability, delay, novelty, val).
+- Trap configs are ranked by cluster t of net bp, family-wise corrected over
+  the whole grid. Take-profit is placed LAT ms after the fill.

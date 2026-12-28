@@ -190,6 +190,13 @@ metrics `swap_carry_metrics`; validated days persist to
   Smoke: `QR_MM_DATES=2025-10-21,2025-10-22` (~2 min each, no frozen vol
   locally -> stops inactive).
 
+- rub_flow statistics (`qr_pipe.alpha.rub_stats`): 04 judges alphas by
+  statistics first (`alpha_gates`, sections 2-3), RUB is informational.
+  Information measure = Vertox entropy on GROSS volume / usual volume, sweep
+  included. `xvol_*` in the context is SIGNED net flow - never use it as
+  volume. Targets start at t_d = t + w, clusters = 30 min across instruments,
+  p-values = wild-bootstrap max|t| over every tried variant.
+
 ## Devin agent setup
 
 - Project agent config lives in `.devin/` (skills, rules, hooks, subagents).
