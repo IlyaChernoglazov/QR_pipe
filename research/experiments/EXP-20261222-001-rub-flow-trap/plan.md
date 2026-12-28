@@ -127,3 +127,18 @@ and `06_sweep_path` are removed; their executed versions are in commit 4a6248c.
 - Gates: dev, val, test, stress, tail, days, money (table in the notebook).
   Under 20 test trades = MORE DATA. The rule is not changed after the test.
 - Seen before: local 2025 days (Si +1.9 bp, 38 trades, t 3.4).
+
+## Amendment 2026-12-28 (order size, after the test was opened)
+Test result of the frozen rules at 1 mln RUB (commit 5e578a2): Si PASS (+1.64
+bp, 130 trades, t 4.9), CNYRUBF WEAK (tail), CR/TOD/TOM/USDRUBF FAIL.
+- Question now: 1000 Si contracts (~80 mln RUB) and the same notional in
+  CNYRUBF, TOD, USDRUBF (user choice, made after seeing the test). Rules are
+  unchanged, only the size and the volume-aware exit are new.
+- The order size is chosen on dev only (best lower bound of RUB/day). Days
+  after dev check the size, not the choice of instruments.
+- The 18-variant scan (depth, take, hold) is exploration on seen days with a
+  family-wise p; a survivor is a candidate for new days only.
+- Clean evidence = days after 2026-05-29. Gates: money (Holm p < 0.05 on RUB),
+  low, at_once (pessimistic exit), days; under 20 trades = MORE DATA.
+- Seen locally (2025, 9 days Si/USDRUBF, 2 days CNY): Si earns up to ~5-10 mln
+  RUB and loses from ~25; USDRUBF loses at every size; CNYRUBF scales.
