@@ -63,6 +63,16 @@ def test_reach_counts_only_volume_strictly_beyond_until_the_cancel():
     assert tp.trap_fills(EV, _book(B0), tape, 19.9, S, 1_000_000)["reach"][0] == 2 + 1 + 5
 
 
+def test_prints_keep_only_the_aggressor_leg(tmp_path):
+    d = tmp_path / "raw_events/market=m/date=d"
+    d.mkdir(parents=True)
+    # order 7 sweeps order 5, its remainder is hit by order 9 at the same timestamp
+    pl.DataFrame({"symbol": ["X"] * 5, "trade_id": [1, 1, 2, 2, 0], "order_id": [5, 7, 7, 9, 3], "ts_ns": [1] * 5,
+                  "trade_price": [10] * 5, "volume": [4, 4, 6, 6, 1]}).write_parquet(d / "part-0.parquet")
+    p = tp.load_prints(tmp_path, "m", "d", "X").sort("order_id")
+    assert p.select("order_id", "volume").rows() == [(7, 4), (9, 6)]
+
+
 def test_trap_not_resting_is_dropped():
     b = _book([(0, 9_990, 9_995), (9.995, 9_999, 10_001), (100, 9_998, 10_001)])
     assert tp.trap_fills(EV.head(1), b, tp.aggressor_tape(EV, PRINTS), 20, S, LAT).height == 0

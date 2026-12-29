@@ -142,3 +142,20 @@ bp, 130 trades, t 4.9), CNYRUBF WEAK (tail), CR/TOD/TOM/USDRUBF FAIL.
   low, at_once (pessimistic exit), days; under 20 trades = MORE DATA.
 - Seen locally (2025, 9 days Si/USDRUBF, 2 days CNY): Si earns up to ~5-10 mln
   RUB and loses from ~25; USDRUBF loses at every size; CNYRUBF scales.
+
+## Amendment 2026-12-28 (large sweeps, notebook 07_big_sweeps)
+Exploration on seen days (2026-03-19..05-29). Result of 04 (commit 16788e8):
+the full order loses in all four instruments; Si passes at 100 contracts only.
+- Unit = burst: same-side aggressive orders with pauses <= 10 ms, >= 10 mln RUB.
+  Described by MSK time x volume x depth; sensitivity to the pause is shown.
+- Volume and depth are known only after the sweep, so they are never a filter.
+  Filters are tested on ALL trap fills (small ones too), 5-minute markout
+  weighted by the filled volume, fills at least 5 min apart.
+- Candidates: 7 fixed time slots, 5 states before the sweep. A slot is a
+  candidate if wbp > exit cost, positive in both halves of the days, p_adj <
+  0.05 over all cells, >= 20 fills on >= 10 days. Then one frozen rule on days
+  after 2026-05-29.
+- Defect fixed in `rub_trap.load_prints`: passive legs of a sweep's own
+  remainder, hit within the same timestamp, were counted as sweep volume. Aggressor
+  volume now equals the events table exactly. 04 on local days: the full CNYRUBF
+  order earns 20% less, Si/USDRUBF/TOD move little, no verdict changes.

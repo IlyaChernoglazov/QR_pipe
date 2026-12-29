@@ -203,6 +203,10 @@ metrics `swap_carry_metrics`; validated days persist to
 - Local days for traps: Si/USDRUBF 9 days (2025-01-13..23 without 01-22,
   2025-10-21), CNY 2025-10-21/22; build with `rf.build_universe` +
   `rf.run_events` and a separate `QR_ALPHA_OUT`.
+- rub_flow large sweeps: `07_big_sweeps.ipynb` + `qr_pipe.alpha.rub_burst`
+  (bursts >= `QR_BIG_MRUB`, default 10 mln RUB; needs 00/01 for the period).
+  Raw prints carry both legs of a trade: use `rub_trap.load_prints` (aggressor
+  legs only), its volume must equal `qty` of the events table.
 
 ## Devin agent setup
 

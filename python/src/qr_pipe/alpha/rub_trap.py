@@ -33,9 +33,12 @@ SEC = st.SEC
 
 
 def load_prints(store, market: str, day: str, symbol: str) -> pl.DataFrame:
-    """Raw trade legs [ts_ns, order_id, price, volume] of one symbol-day."""
+    """Aggressor legs [ts_ns, order_id, price, volume] of one symbol-day: the newer
+    order of each trade. The other leg must go: the remainder of a sweep that
+    rests and is hit within the same timestamp is not sweep volume."""
     return (pl.scan_parquet(f"{store}/raw_events/market={market}/date={day}/part-*.parquet")
             .filter((pl.col("symbol").cast(pl.String) == symbol) & (pl.col("trade_id") > 0))
+            .filter(pl.col("order_id") == pl.col("order_id").max().over("trade_id"))
             .select(pl.col("ts_ns").cast(pl.Int64), pl.col("order_id").cast(pl.Int64),
                     pl.col("trade_price").alias("price"), "volume").collect())
 
