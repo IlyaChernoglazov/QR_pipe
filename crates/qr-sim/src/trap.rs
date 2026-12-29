@@ -16,7 +16,9 @@
 //! Log rows: `order` (value = order id, key = role), `trap_fill` (value =
 //! distance in bp from the best quote standing before the packet, text = order
 //! id), `new` / `move` / `cancel` (value = transactions within one second,
-//! text = that second), `book` (tradable packets and crossed ones per day).
+//! text = that second), `book` (tradable packets and crossed ones per day),
+//! `lv` (raw bid/ask + trap and exit target prices: every re-evaluation while
+//! a position is open, otherwise once a second; for the episode charts).
 use crate::*;
 
 const PARAMS: &[&str] = &[
@@ -71,6 +73,7 @@ pub(crate) struct TrapUnload {
     /// (tradable packets with two quotes, crossed or locked ones).
     books: (u64, u64),
     second: i64,
+    q_second: i64,
     sent: BTreeMap<(&'static str, &'static str), i64>,
 }
 
@@ -131,6 +134,7 @@ impl TrapUnload {
             moved: BTreeMap::new(),
             books: (0, 0),
             second: 0,
+            q_second: -1,
             sent: BTreeMap::new(),
         };
         ensure!(
@@ -314,6 +318,21 @@ impl TrapUnload {
         if bid >= ask {
             return Ok(());
         }
+        let traps = now >= start && now < end - self.trap_stop && (self.both || position == 0);
+        let (buy, sell) = self.trap_prices(bid, ask);
+        let second = now / SECOND;
+        if position != 0 || second != self.q_second {
+            self.q_second = second;
+            ctx.record("lv", "bid", bid as f64, "")?;
+            ctx.record("lv", "ask", ask as f64, "")?;
+            if traps {
+                ctx.record("lv", "trap_buy", buy as f64, "")?;
+                ctx.record("lv", "trap_sell", sell as f64, "")?;
+            }
+            if position != 0 {
+                ctx.record("lv", "exit", (if position > 0 { ask } else { bid }) as f64, "")?;
+            }
+        }
         let (limit, chunk) = match self.size {
             Some(size) => size,
             None => {
@@ -329,8 +348,6 @@ impl TrapUnload {
                 size
             }
         };
-        let traps = now >= start && now < end - self.trap_stop && (self.both || position == 0);
-        let (buy, sell) = self.trap_prices(bid, ask);
         for (side, price) in [(Side::Buy, buy), (Side::Sell, sell)] {
             let want = if traps {
                 (limit - (side.sign() * position).max(0)).max(0)
@@ -348,6 +365,7 @@ impl Strategy for TrapUnload {
         self.size = None;
         self.top = None;
         self.dirty = true;
+        self.q_second = -1;
         Ok(())
     }
     fn on_packet(&mut self, ctx: &mut Ctx<'_>, _symbol: &str, book: &BookView) -> Result<()> {

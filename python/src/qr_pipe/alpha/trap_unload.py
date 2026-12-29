@@ -121,7 +121,15 @@ def _extract(run_dir: Path) -> dict[str, pl.DataFrame]:
                   pl.col("value").cast(pl.Int64).alias("n")))
     pos = r.positions.select("ts_ns", "position", "mid", "pnl_net")
     info = log.filter(pl.col("kind").is_in(["size", "book"])).select("key", "value")
-    return {"fills": fills.with_columns(pl.Series("depth_bp", d)), "tx": tx, "pos": pos, "info": info}
+    lv = log.filter(pl.col("kind") == "lv")
+    if lv.height:
+        lv = lv.pivot(on="key", index="ts_ns", values="value", aggregate_function="last").sort("ts_ns")
+        lv = lv.with_columns(pl.col(c) / 1e8 for c in lv.columns if c != "ts_ns")
+    else:
+        lv = pl.DataFrame(schema={"ts_ns": pl.Int64, "bid": pl.Float64, "ask": pl.Float64,
+                                  "trap_buy": pl.Float64, "trap_sell": pl.Float64, "exit": pl.Float64})
+    return {"fills": fills.with_columns(pl.Series("depth_bp", d)), "tx": tx, "pos": pos,
+            "info": info, "lv": lv}
 
 
 def run_market_day(cfg, rows: list[dict], variants: dict, out: Path, key: str) -> None:

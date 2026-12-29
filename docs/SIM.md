@@ -576,6 +576,8 @@ module docs in `crates/qr-sim/src/trap.rs`, Python side
 `tick_size`, `qty_step`, `refill_share` (0.1), `blocks` ([[start_ns, end_ns]]),
 `trap_stop_s` (300), `close_s` (30), `traps_in_position` (`both`|`none`),
 `move_gap_ms` (0). Run it with `through_fill = "volume"`, `flatten = "none"`.
+Its `lv` log rows (raw bid/ask, trap targets, exit target) feed the episode
+charts: every re-evaluation while in position, else once a second.
 
 `passive_mm`: size, inventory_limit, tick_size (fixed-point), skew_ticks.
 Requotes on BBO price/quantity/count change or own fill; shifts both quotes by
