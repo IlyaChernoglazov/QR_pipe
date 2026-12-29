@@ -124,7 +124,10 @@ def _extract(run_dir: Path) -> dict[str, pl.DataFrame]:
     lv = log.filter(pl.col("kind") == "lv")
     if lv.height:
         lv = lv.pivot(on="key", index="ts_ns", values="value", aggregate_function="last").sort("ts_ns")
-        lv = lv.with_columns(pl.col(c) / 1e8 for c in lv.columns if c != "ts_ns")
+        lv = lv.select(
+            "ts_ns",
+            *[(pl.col(c) if c in lv.columns else pl.lit(None, dtype=pl.Float64).alias(c)) / 1e8
+              for c in ("bid", "ask", "trap_buy", "trap_sell", "exit")])
     else:
         lv = pl.DataFrame(schema={"ts_ns": pl.Int64, "bid": pl.Float64, "ask": pl.Float64,
                                   "trap_buy": pl.Float64, "trap_sell": pl.Float64, "exit": pl.Float64})
@@ -201,7 +204,7 @@ def load_table(root: Path, days: pl.DataFrame, variants: dict, name: str) -> pl.
                 [json.loads((d / "done.json").read_text())])
             out.append(t.with_columns(pl.lit(v).alias("variant"), pl.lit(r["instrument"]).alias("instrument"),
                                       pl.lit(r["day"]).alias("date")))
-    return pl.concat(out, how="vertical_relaxed")
+    return pl.concat(out, how="diagonal_relaxed")
 
 
 # ------------------------------------------------------------------ episodes

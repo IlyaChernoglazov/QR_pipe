@@ -78,6 +78,22 @@ def test_crossed_books_mark_the_day_bad():
     assert r["bad"].to_list() == [False, True]
 
 
+def test_load_table_concats_lv_with_missing_columns(tmp_path):
+    """Runs differ in which `lv` keys appear (exit only exists in days with a
+    position); the cached parquets must still concatenate."""
+    days = pl.DataFrame({"instrument": ["a", "b"], "day": ["d", "d"]})
+    variants = {"v": dict(depth_bp=10.0)}
+    import hashlib
+    h = "v-" + hashlib.sha256(json.dumps(variants["v"], sort_keys=True).encode()).hexdigest()[:8]
+    for inst, t in (("a", pl.DataFrame({"ts_ns": [1, 2], "bid": [1.0, 1.1], "ask": [2.0, 2.1]})),
+                    ("b", pl.DataFrame({"ts_ns": [1], "bid": [1.0], "exit": [1.5]}))):
+        d = tmp_path / f"{inst}_d" / h
+        d.mkdir(parents=True)
+        t.write_parquet(d / "lv.parquet")
+    t = tu.load_table(tmp_path, days, variants, "lv")
+    assert t.height == 3 and t["exit"].null_count() == 2 and set(t["instrument"]) == {"a", "b"}
+
+
 def test_pnl_stats_use_every_day():
     ep = pl.DataFrame({"date": ["d1", "d1", "d3"], "start": np.array([0, 10, 20]) * 3600 * S, "net_rub": [1000.0, -400.0, 3000.0],
                        "open_rub": [1e6] * 3, "mae_rub": [0.0, -500.0, 0.0]})
