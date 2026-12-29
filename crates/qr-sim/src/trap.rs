@@ -1,0 +1,398 @@
+//! `trap_unload`: two-sided sweep traps with a passive exit.
+//!
+//! * Traps: one limit of `order_rub` on each side, `depth_bp` beyond our own
+//!   best quote (sell = best ask + depth, buy = best bid - depth). They follow
+//!   the best quote on every change of it. The side that would increase the
+//!   position keeps only `order_rub - |position|`. `traps_in_position = "none"`
+//!   pulls both traps until the position is flat.
+//! * Exit: limits of `chunk_rub` in total on the best quote (long sells at the
+//!   best ask). They follow the best quote and are topped up while a position
+//!   is open. There is no price or time stop.
+//! * `blocks` = absolute [start, end] ns ranges of uninterrupted trading.
+//!   Traps stop `trap_stop_s` before the end of a block and what is left goes
+//!   out by market orders `close_s` before it.
+//! * `move_gap_ms` limits how often one order may be moved (0 = every change).
+//!
+//! Log rows: `order` (value = order id, key = role), `trap_fill` (value =
+//! distance in bp from the best quote standing before the packet, text = order
+//! id), `new` / `move` / `cancel` (value = transactions within one second,
+//! text = that second), `book` (tradable packets and crossed ones per day).
+use crate::*;
+
+const PARAMS: &[&str] = &[
+    "depth_bp",
+    "order_rub",
+    "chunk_rub",
+    "tick_size",
+    "qty_step",
+    "refill_share",
+    "blocks",
+    "trap_stop_s",
+    "close_s",
+    "traps_in_position",
+    "move_gap_ms",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Trap,
+    Unload,
+    Close,
+}
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Trap => "trap",
+            Self::Unload => "unload",
+            Self::Close => "close",
+        }
+    }
+}
+
+pub(crate) struct TrapUnload {
+    symbol: String,
+    depth: f64,
+    order_rub: f64,
+    chunk_rub: f64,
+    tick: i64,
+    step: i64,
+    refill: f64,
+    blocks: Vec<(i64, i64)>,
+    trap_stop: i64,
+    close: i64,
+    both: bool,
+    roles: BTreeMap<u64, Role>,
+    size: Option<(i64, i64)>,
+    top: Option<(i64, i64)>,
+    dirty: bool,
+    /// Minimum time between two moves of one order and the last move sent.
+    gap: i64,
+    moved: BTreeMap<u64, i64>,
+    /// (tradable packets with two quotes, crossed or locked ones).
+    books: (u64, u64),
+    second: i64,
+    sent: BTreeMap<(&'static str, &'static str), i64>,
+}
+
+fn number(c: &Config, key: &str, default: Option<f64>) -> Result<f64> {
+    match c.params.get(key) {
+        Some(v) => v
+            .as_float()
+            .or_else(|| v.as_integer().map(|x| x as f64))
+            .with_context(|| format!("{key} must be numeric")),
+        None => default.with_context(|| format!("{key} is required")),
+    }
+}
+
+impl TrapUnload {
+    pub(crate) fn new(c: &Config) -> Result<Self> {
+        strategies::keys(c, PARAMS)?;
+        ensure!(
+            c.symbols.len() == 1,
+            "trap_unload trades one symbol per run"
+        );
+        let blocks = c
+            .params
+            .get("blocks")
+            .and_then(|v| v.as_array())
+            .context("blocks must be an array of [start_ns, end_ns]")?
+            .iter()
+            .map(|b| {
+                let pair = b.as_array().context("block must be [start_ns, end_ns]")?;
+                ensure!(pair.len() == 2, "block must be [start_ns, end_ns]");
+                Ok((
+                    pair[0].as_integer().context("block start")?,
+                    pair[1].as_integer().context("block end")?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let both = match c.params.get("traps_in_position").and_then(|v| v.as_str()) {
+            None | Some("both") => true,
+            Some("none") => false,
+            _ => anyhow::bail!("traps_in_position must be both or none"),
+        };
+        let s = Self {
+            symbol: c.symbols[0].clone(),
+            depth: number(c, "depth_bp", None)?,
+            order_rub: number(c, "order_rub", None)?,
+            chunk_rub: number(c, "chunk_rub", None)?,
+            tick: strategies::parameter(c, "tick_size", 0)?,
+            step: strategies::parameter(c, "qty_step", 1)?,
+            refill: number(c, "refill_share", Some(0.1))?,
+            blocks,
+            trap_stop: (number(c, "trap_stop_s", Some(300.0))? * SECOND as f64) as i64,
+            close: (number(c, "close_s", Some(30.0))? * SECOND as f64) as i64,
+            both,
+            roles: BTreeMap::new(),
+            size: None,
+            top: None,
+            dirty: true,
+            gap: (number(c, "move_gap_ms", Some(0.0))? * 1e6) as i64,
+            moved: BTreeMap::new(),
+            books: (0, 0),
+            second: 0,
+            sent: BTreeMap::new(),
+        };
+        ensure!(
+            s.depth > 0.0
+                && s.order_rub > 0.0
+                && s.chunk_rub > 0.0
+                && s.tick > 0
+                && s.step > 0
+                && (0.0..=1.0).contains(&s.refill)
+                && s.trap_stop >= s.close
+                && s.close >= 0
+                && s.gap >= 0
+                && !s.blocks.is_empty()
+                && s.blocks.iter().all(|b| b.0 < b.1),
+            "invalid trap_unload params"
+        );
+        Ok(s)
+    }
+    /// Trap prices (buy, sell) for the best quotes, rounded away from the market.
+    fn trap_prices(&self, bid: i64, ask: i64) -> (i64, i64) {
+        let ticks = |p: i64| (p as f64 * self.depth / 1e4 / self.tick as f64 - 1e-9).ceil() as i64;
+        (bid - ticks(bid) * self.tick, ask + ticks(ask) * self.tick)
+    }
+    fn flush(&mut self, ctx: &mut Ctx<'_>) -> Result<()> {
+        let second = ctx.now().div_euclid(SECOND);
+        if second != self.second {
+            let text = self.second.to_string();
+            for ((kind, role), n) in std::mem::take(&mut self.sent) {
+                ctx.record(kind, role, n as f64, &text)?;
+            }
+            self.second = second;
+        }
+        Ok(())
+    }
+    fn count(&mut self, kind: &'static str, role: Role) {
+        *self.sent.entry((kind, role.name())).or_default() += 1;
+    }
+    /// Sends a move unless the previous one of this order is too recent; the
+    /// next packet then tries again.
+    fn replace(&mut self, ctx: &mut Ctx<'_>, o: &Order, price: i64, add: i64) -> Result<()> {
+        let now = ctx.now();
+        if self.gap > 0 && self.moved.get(&o.id).is_some_and(|t| now < t + self.gap) {
+            self.dirty = true;
+            return Ok(());
+        }
+        ctx.replace(o.id, price, add)?;
+        self.moved.insert(o.id, now);
+        self.count("move", self.roles[&o.id]);
+        Ok(())
+    }
+    fn cancel(&mut self, ctx: &mut Ctx<'_>, o: &Order) -> Result<()> {
+        if o.cancel_at.is_none() {
+            ctx.cancel(o.id)?;
+            self.count("cancel", self.roles[&o.id]);
+        }
+        Ok(())
+    }
+    fn submit(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        role: Role,
+        side: Side,
+        price: Option<i64>,
+        qty: i64,
+    ) -> Result<()> {
+        let symbol = self.symbol.clone();
+        let id = match price {
+            Some(p) => ctx.submit_limit(&symbol, side, p, qty)?,
+            None => ctx.submit_market(&symbol, side, qty)?,
+        };
+        self.roles.insert(id, role);
+        self.count("new", role);
+        ctx.record("order", role.name(), id as f64, "")
+    }
+    fn trap(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        orders: &[Order],
+        side: Side,
+        price: i64,
+        want: i64,
+        chunk: i64,
+    ) -> Result<()> {
+        let mine = orders
+            .iter()
+            .filter(|o| o.side == side && self.roles[&o.id] == Role::Trap)
+            .collect::<Vec<_>>();
+        let Some(live) = mine.iter().find(|o| o.cancel_at.is_none()) else {
+            if mine.is_empty() && want > 0 && price > 0 {
+                self.submit(ctx, Role::Trap, side, Some(price), want)?;
+            }
+            return Ok(());
+        };
+        if want == 0 || price <= 0 {
+            return self.cancel(ctx, live);
+        }
+        let add = want - live.projected();
+        if live.target_price() != Some(price) || add < 0 || add >= chunk {
+            self.replace(ctx, live, price, add)?;
+        }
+        Ok(())
+    }
+    fn unload(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        orders: &[Order],
+        position: i64,
+        (bid, ask): (i64, i64),
+        chunk: i64,
+    ) -> Result<()> {
+        let (side, price) = if position > 0 {
+            (Side::Sell, ask)
+        } else {
+            (Side::Buy, bid)
+        };
+        let mine = orders
+            .iter()
+            .filter(|o| self.roles[&o.id] == Role::Unload)
+            .collect::<Vec<_>>();
+        let resting: i64 = mine.iter().map(|o| o.remaining).sum();
+        let want = chunk.min(position.abs());
+        if mine.iter().any(|o| o.side != side) || resting > position.abs() {
+            for o in mine {
+                self.cancel(ctx, o)?;
+            }
+            return Ok(());
+        }
+        let live = mine.iter().filter(|o| o.cancel_at.is_none());
+        if live.clone().any(|o| o.target_price() != Some(price)) {
+            // one order follows the quote, the rest is pulled and topped up later
+            let keep = live.clone().max_by_key(|o| (o.remaining, o.id)).unwrap().id;
+            for o in live {
+                if o.id != keep {
+                    self.cancel(ctx, o)?;
+                } else if o.target_price() != Some(price) {
+                    self.replace(ctx, o, price, 0)?;
+                }
+            }
+        }
+        let missing = want - resting;
+        if missing > 0 && (resting == 0 || missing as f64 >= self.refill * chunk as f64) {
+            self.submit(ctx, Role::Unload, side, Some(price), missing)?;
+        }
+        Ok(())
+    }
+    fn evaluate(&mut self, ctx: &mut Ctx<'_>) -> Result<()> {
+        self.flush(ctx)?;
+        let symbol = self.symbol.clone();
+        let Some(book) = ctx.book(&symbol) else {
+            return Ok(());
+        };
+        if !book.phase.is_tradable() {
+            return Ok(());
+        }
+        let now = ctx.now();
+        let orders = ctx.open_orders();
+        let Some(&(start, end)) = self.blocks.iter().find(|b| (b.0..b.1).contains(&now)) else {
+            for o in &orders {
+                self.cancel(ctx, o)?;
+            }
+            return Ok(());
+        };
+        let position = ctx.position(&symbol);
+        if now >= end - self.close {
+            for o in &orders {
+                if self.roles[&o.id] == Role::Close {
+                    continue;
+                }
+                self.cancel(ctx, o)?;
+            }
+            if orders.is_empty() && position != 0 {
+                let side = if position > 0 { Side::Sell } else { Side::Buy };
+                self.submit(ctx, Role::Close, side, None, position.abs())?;
+            }
+            return Ok(());
+        }
+        let (Some(bid), Some(ask)) = (book.bid, book.ask) else {
+            return Ok(());
+        };
+        let (bid, ask) = (bid.price, ask.price);
+        if bid >= ask {
+            return Ok(());
+        }
+        let (limit, chunk) = match self.size {
+            Some(size) => size,
+            None => {
+                let lot_rub =
+                    (bid + ask) as f64 / 2.0 / PRICE_SCALE as f64 * ctx.lot(&symbol) as f64;
+                let lots = |rub: f64| {
+                    ((rub / lot_rub / self.step as f64).round() as i64).max(1) * self.step
+                };
+                let size = (lots(self.order_rub), lots(self.chunk_rub));
+                self.size = Some(size);
+                ctx.record("size", "order", size.0 as f64, "")?;
+                ctx.record("size", "chunk", size.1 as f64, "")?;
+                size
+            }
+        };
+        let traps = now >= start && now < end - self.trap_stop && (self.both || position == 0);
+        let (buy, sell) = self.trap_prices(bid, ask);
+        for (side, price) in [(Side::Buy, buy), (Side::Sell, sell)] {
+            let want = if traps {
+                (limit - (side.sign() * position).max(0)).max(0)
+            } else {
+                0
+            };
+            self.trap(ctx, &orders, side, price, want, chunk)?;
+        }
+        self.unload(ctx, &orders, position, (bid, ask), chunk)
+    }
+}
+
+impl Strategy for TrapUnload {
+    fn on_start_day(&mut self, _ctx: &mut Ctx<'_>, _day: NaiveDate) -> Result<()> {
+        self.size = None;
+        self.top = None;
+        self.dirty = true;
+        Ok(())
+    }
+    fn on_packet(&mut self, ctx: &mut Ctx<'_>, _symbol: &str, book: &BookView) -> Result<()> {
+        let top = book.bid.zip(book.ask).map(|(b, a)| (b.price, a.price));
+        if let Some((bid, ask)) = top.filter(|_| book.phase.is_tradable()) {
+            self.books.0 += 1;
+            self.books.1 += u64::from(bid >= ask);
+        }
+        if self.dirty || top != self.top {
+            self.top = top.or(self.top);
+            self.dirty = false;
+            self.evaluate(ctx)?;
+        }
+        Ok(())
+    }
+    fn on_fill(&mut self, ctx: &mut Ctx<'_>, fill: &Fill) -> Result<()> {
+        self.dirty = true;
+        if self.roles.get(&fill.order_id) == Some(&Role::Trap)
+            && let Some((bid, ask)) = self.top
+        {
+            let touch = if fill.side == Side::Buy { bid } else { ask } as f64;
+            let distance = -fill.side.sign() as f64 * (fill.price as f64 - touch) / touch * 1e4;
+            ctx.record("trap_fill", "trap", distance, &fill.order_id.to_string())?;
+        }
+        Ok(())
+    }
+    fn on_order_done(
+        &mut self,
+        _ctx: &mut Ctx<'_>,
+        order_id: u64,
+        _symbol: &str,
+        _reason: &str,
+    ) -> Result<()> {
+        self.roles.remove(&order_id);
+        self.moved.remove(&order_id);
+        self.dirty = true;
+        Ok(())
+    }
+    fn on_timer(&mut self, ctx: &mut Ctx<'_>) -> Result<()> {
+        self.evaluate(ctx)
+    }
+    fn on_end_day(&mut self, ctx: &mut Ctx<'_>, _day: NaiveDate) -> Result<()> {
+        self.flush(ctx)?;
+        let (packets, crossed) = std::mem::take(&mut self.books);
+        ctx.record("book", "packets", packets as f64, "")?;
+        ctx.record("book", "crossed", crossed as f64, "")
+    }
+}

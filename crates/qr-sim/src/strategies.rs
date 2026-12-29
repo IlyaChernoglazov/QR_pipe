@@ -37,6 +37,9 @@ impl Registry {
         registry.register("mm_baseline", |c| {
             Ok(Box::new(crate::mmbase::MmBaseline::new(c)?))
         });
+        registry.register("trap_unload", |c| {
+            Ok(Box::new(crate::trap::TrapUnload::new(c)?))
+        });
         registry
     }
     pub fn create(&self, config: &Config) -> Result<Box<dyn Strategy>> {

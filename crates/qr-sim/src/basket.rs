@@ -1069,6 +1069,7 @@ style = "market"
                 ioc: false,
                 queue_position: 1.0,
                 cancel_at: None,
+                moves: vec![],
                 ahead: vec![],
             },
         );

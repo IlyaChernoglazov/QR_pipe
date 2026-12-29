@@ -254,6 +254,21 @@ whose cumulative quantity reaches the target (f=0 front, f=1 back).
 Consumption, cancels and behind-adds are unchanged. `orders.parquet` carries
 nullable `queue_ahead`/`level_qty` Int64 columns on the `active` row.
 
+## Volume-limited fills and order moves
+
+`through_fill = "volume"` (default `"full"`, omitted from `run.toml`) limits
+what a resting order gets when the market trades through its price to the
+volume that really printed beyond it: better-priced own orders are served
+first and one print is never used twice. The part of an incoming limit order
+left resting at or beyond our price is also a fill (`trade_through`, null
+`trade_id`), unless the book is crossed. Use it for any order that is large
+against the market; `"full"` gives the whole remainder for one lot.
+
+`Ctx::replace(id, price, add)` moves an order in one transaction after the
+order latency: same id, back of the new queue, quantity changed by `add`,
+fills in flight reduce it. Until then it trades at the old price. Moves are
+not written to `orders.parquet`; the strategy counts them.
+
 ## Latency model
 
 | Knob | Effect | Does NOT model |
@@ -554,6 +569,13 @@ clamp(ceil(deep_z*sigma_hi@deep_tau), levels+1, deep_max_k) ticks behind
 the top quote. Empty, locked,
 crossed or non-tradable books are skipped; partially filled orders keep
 their queue slot.
+
+`trap_unload`: two-sided sweep traps with a passive exit (one symbol per run,
+module docs in `crates/qr-sim/src/trap.rs`, Python side
+`qr_pipe.alpha.trap_unload`). Params: `depth_bp`, `order_rub`, `chunk_rub`,
+`tick_size`, `qty_step`, `refill_share` (0.1), `blocks` ([[start_ns, end_ns]]),
+`trap_stop_s` (300), `close_s` (30), `traps_in_position` (`both`|`none`),
+`move_gap_ms` (0). Run it with `through_fill = "volume"`, `flatten = "none"`.
 
 `passive_mm`: size, inventory_limit, tick_size (fixed-point), skew_ticks.
 Requotes on BBO price/quantity/count change or own fill; shifts both quotes by

@@ -173,3 +173,13 @@ state passed (0 candidates, 0 confirmed features).
   < 0.05 over all cells, >= 20 trades, best day < half of the profit. The choice
   is cross-checked by picking on one half and reading the other.
 - One frozen rule per instrument at most, then days after 2026-05-29.
+
+## Final strategy on the L3 simulator (04_trap_final, written before the 2026 run)
+
+- Rule (user, fixed): 50 mln RUB on each side, sell trap above the best ask and buy trap below the best bid, following them. CNYRUBF, CR, USDRUBF, TOD 12 bp, Si 8 bp. No TOM, no time windows.
+- Exit: 2 mln RUB in total on the best quote, following it and topped up until flat. No stop, no time limit. Forced market close 30 s before the evening clearing, the night and the end of TOD; traps stop 5 min earlier.
+- Our choices where the rule was silent: the position is capped at 50 mln RUB, the opposite trap keeps its full size while a position is open, latency 10 ms, back of the queue after every move.
+- Robustness variants, not alternatives to pick from: no traps while in position, 50 ms latency, at most one move per order in 100 ms.
+- Data: 2026-03-19..05-29 chose the depths (seen). Clean: days after 2026-05-29 and October 2025 without 21 and 22.
+- Gates: lower 90% day-bootstrap bound > 0, Holm p < 0.05 over 5 instruments, both halves > 0, all variants > 0, best day < 50% of the profit, at least 20 positions. The verdict is the `fresh` rows.
+- Falsifier: mean PnL per day <= 0 on fresh days. Not modelled: the market's reaction to our orders, exchange limits on order traffic.

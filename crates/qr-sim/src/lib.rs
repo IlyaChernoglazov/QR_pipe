@@ -25,6 +25,7 @@ mod swapcarry;
 pub mod synth;
 #[cfg(test)]
 mod tests;
+mod trap;
 pub use strategies::Registry;
 const SECOND: i64 = 1_000_000_000;
 const DAY: i64 = 86_400 * SECOND;
@@ -105,6 +106,11 @@ pub struct Config {
     /// when non-empty each fill also lands in markouts.parquet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub markout_horizons_ns: Vec<i64>,
+    /// How much a resting order gets when the market trades through its
+    /// price: "full" = its whole remainder, "volume" = only the volume that
+    /// really printed (or was left resting) beyond it.
+    #[serde(skip_serializing_if = "is_full")]
+    pub through_fill: String,
 }
 /// A physical spot group: TOD settles on the trade date, TOM on the next
 /// settlement day, the swap moves CNY between the two value dates.
@@ -131,6 +137,9 @@ impl Default for SpotGroup {
 }
 fn is_zero(v: &i64) -> bool {
     *v == 0
+}
+fn is_full(v: &str) -> bool {
+    v == "full"
 }
 fn is_one(v: &f64) -> bool {
     *v == 1.0
@@ -195,6 +204,7 @@ impl Default for Config {
             spot_groups: BTreeMap::new(),
             symbol_fees: BTreeMap::new(),
             markout_horizons_ns: Vec::new(),
+            through_fill: "full".into(),
         }
     }
 }
@@ -234,6 +244,10 @@ impl Config {
         ensure!(
             matches!(self.flatten.as_str(), "market" | "mid" | "none"),
             "invalid flatten mode"
+        );
+        ensure!(
+            matches!(self.through_fill.as_str(), "full" | "volume"),
+            "invalid through_fill"
         );
         ensure!(
             self.fees
@@ -555,7 +569,19 @@ pub struct Order {
     pub ioc: bool,
     pub queue_position: f64,
     cancel_at: Option<i64>,
+    /// Moves in flight: (effective time, new price, quantity change).
+    moves: Vec<(i64, i64, i64)>,
     ahead: Vec<(u64, i64)>,
+}
+impl Order {
+    /// Price after every move already sent.
+    pub fn target_price(&self) -> Option<i64> {
+        self.moves.last().map(|m| m.1).or(self.price)
+    }
+    /// Remaining quantity after every move already sent.
+    pub fn projected(&self) -> i64 {
+        self.remaining + self.moves.iter().map(|m| m.2).sum::<i64>()
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct Fill {
@@ -580,6 +606,7 @@ pub struct Fill {
 }
 enum Execution<'a> {
     Maker(&'a TradePrint, bool),
+    Cross,
     Taker(bool),
 }
 #[derive(Debug, Clone)]
@@ -718,6 +745,34 @@ impl Ctx<'_> {
         }
         Ok(())
     }
+    /// Moves a resting order to `price` in one transaction and changes its
+    /// quantity by `add`. The order keeps its id and joins the back of the
+    /// new queue; fills that happen in flight reduce it as usual.
+    pub fn replace(&mut self, id: u64, price: i64, add: i64) -> Result<()> {
+        let now = self.now();
+        let order = self.state.orders.get(&id).context("unknown order")?;
+        ensure!(price > 0, "invalid limit");
+        ensure!(
+            order.price.is_some() && order.cancel_at.is_none(),
+            "order cannot be moved"
+        );
+        let config = &self.state.config;
+        ensure!(
+            order.projected() + add <= config.max_order_qty_of(&order.symbol),
+            "max order qty"
+        );
+        let at = now
+            .checked_add(self.state.callback_delay)
+            .and_then(|t| t.checked_add(config.order_latency_of(&order.symbol)))
+            .context("move timestamp overflow")?;
+        self.state
+            .orders
+            .get_mut(&id)
+            .unwrap()
+            .moves
+            .push((at, price, add));
+        Ok(())
+    }
     pub fn position(&self, symbol: &str) -> i64 {
         self.state.assets.get(symbol).map_or(0, |a| a.position)
     }
@@ -745,6 +800,7 @@ impl Ctx<'_> {
                 ioc: o.ioc,
                 queue_position: o.queue_position,
                 cancel_at: o.cancel_at,
+                moves: o.moves.clone(),
                 ahead: Vec::new(),
             })
             .collect()
@@ -1331,6 +1387,7 @@ impl State {
             ioc,
             queue_position,
             cancel_at: None,
+            moves: Vec::new(),
             ahead: Vec::new(),
         };
         let Some(asset) = self.assets.get_mut(symbol) else {
@@ -1386,6 +1443,7 @@ impl State {
     ) -> Result<()> {
         let (maker, print, through, liquidation) = match execution {
             Execution::Maker(print, through) => (true, Some(print), through, false),
+            Execution::Cross => (true, None, true, false),
             Execution::Taker(liquidation) => (false, None, false, liquidation),
         };
         // mark at fill time: packets only update marks after completion, so
@@ -1593,6 +1651,65 @@ impl State {
         }
         Ok(())
     }
+    /// Queue in front of `o` if it joins `price` now: ((ahead, level), orders).
+    fn queue_snapshot(&self, o: &Order, price: i64) -> ((i64, i64), Vec<(u64, i64)>) {
+        let level = self.markets[&o.symbol]
+            .book
+            .orders_at(o.side.as_char(), price);
+        let total: i64 = level.iter().map(|(_, q)| *q).sum();
+        let target = (o.queue_position * total as f64).ceil() as i64;
+        let mut cumulative = 0;
+        let mut prefix = Vec::new();
+        for entry in level {
+            if cumulative >= target {
+                break;
+            }
+            cumulative += entry.1;
+            prefix.push(entry);
+        }
+        ((cumulative, total), prefix)
+    }
+    /// "volume" mode: the part of an incoming limit order left resting at or
+    /// beyond our price would have traded with us first.
+    fn cross_fills(&mut self, events: &[Event]) -> Result<()> {
+        for e in events.iter().filter(|e| e.action == 1) {
+            let symbol = self.config.symbols[e.symbol as usize].clone();
+            let market = &self.markets[&symbol];
+            let mut left = market.book.remaining(e.order_id).unwrap_or(0);
+            // a crossed book means broken data, not a trade
+            let crossed = market
+                .book
+                .best_bid()
+                .zip(market.book.best_ask())
+                .is_some_and(|(b, a)| b.price >= a.price);
+            if left == 0 || crossed || !market.phase.is_tradable() {
+                continue;
+            }
+            let mut ids: Vec<(i64, u64)> = self
+                .orders
+                .values()
+                .filter(|o| o.active && o.symbol == symbol && o.side.as_char() != e.side)
+                .filter_map(|o| {
+                    let priority = -o.side.sign() * o.price?;
+                    (priority <= -o.side.sign() * e.price).then_some((priority, o.id))
+                })
+                .collect();
+            ids.sort_unstable();
+            for (_, id) in ids {
+                let mut o = self.orders.remove(&id).unwrap();
+                let qty = o.remaining.min(left);
+                if qty > 0 {
+                    let price = o.price.unwrap();
+                    self.fill(&mut o, price, qty, Execution::Cross)?;
+                    left -= qty;
+                }
+                if o.remaining > 0 {
+                    self.orders.insert(id, o);
+                }
+            }
+        }
+        Ok(())
+    }
     fn activate(&mut self) -> Result<()> {
         let mut actions = Vec::new();
         for o in self.orders.values() {
@@ -1601,6 +1718,9 @@ impl State {
             }
             if let Some(t) = o.cancel_at.filter(|t| *t <= self.now) {
                 actions.push((t, 0, o.id));
+            }
+            for (t, _, _) in o.moves.iter().filter(|(t, _, _)| *t <= self.now) {
+                actions.push((*t, 2, o.id));
             }
         }
         actions.sort_unstable();
@@ -1614,6 +1734,26 @@ impl State {
                 self.emit_done(o.id, &o.symbol, "cancelled")?;
                 continue;
             }
+            if kind == 2 {
+                let (_, price, add) = o.moves.remove(0);
+                if self.markets[&o.symbol].phase.is_tradable() {
+                    o.price = Some(price);
+                    o.qty += add;
+                    o.remaining += add;
+                    if o.remaining <= 0 {
+                        self.log_order(&o, "cancelled", "moved to zero")?;
+                        self.emit_done(o.id, &o.symbol, "cancelled")?;
+                        continue;
+                    }
+                    let (_, ahead) = self.queue_snapshot(&o, price);
+                    self.walk(&mut o, &mut used, false)?;
+                    o.ahead = ahead;
+                }
+                if o.remaining > 0 {
+                    self.orders.insert(o.id, o);
+                }
+                continue;
+            }
             if !self.markets[&o.symbol].phase.is_tradable() {
                 self.log_order(&o, "rejected", "activation phase")?;
                 self.emit_done(o.id, &o.symbol, "activation phase")?;
@@ -1622,21 +1762,8 @@ impl State {
             // same-side queue is not touched by the taker walk, so the
             // FIFO prefix can be snapshotted before it
             let (queue, ahead) = if let Some(price) = o.price.filter(|_| !o.ioc) {
-                let level = self.markets[&o.symbol]
-                    .book
-                    .orders_at(o.side.as_char(), price);
-                let total: i64 = level.iter().map(|(_, q)| *q).sum();
-                let target = (o.queue_position * total as f64).ceil() as i64;
-                let mut cumulative = 0;
-                let mut prefix = Vec::new();
-                for entry in level {
-                    if cumulative >= target {
-                        break;
-                    }
-                    cumulative += entry.1;
-                    prefix.push(entry);
-                }
-                (Some((cumulative, total)), prefix)
+                let (queue, prefix) = self.queue_snapshot(&o, price);
+                (Some(queue), prefix)
             } else {
                 (None, Vec::new())
             };
@@ -1691,6 +1818,7 @@ impl State {
             ioc: true,
             queue_position: 1.0,
             cancel_at: None,
+            moves: Vec::new(),
             ahead: Vec::new(),
         };
         self.log_order(&order, "liquidation", "session end; latency/risk bypass")?;
@@ -2040,7 +2168,17 @@ fn complete_packet(state: &mut State, strategy: &mut dyn Strategy, events: &[Eve
                         .filter(|o| o.active && o.symbol == symbol && o.side.as_char() == e.side)
                         .map(|o| o.id)
                         .collect::<Vec<_>>();
-                    ids.sort_by_key(|id| (*before.get(id).unwrap_or(&0), *id));
+                    let volume = !is_full(&state.config.through_fill);
+                    ids.sort_by_key(|id| {
+                        let o = &state.orders[id];
+                        // with a shared print volume the better price is hit first
+                        let price = if volume {
+                            -o.side.sign() * o.price.unwrap()
+                        } else {
+                            0
+                        };
+                        (price, *before.get(id).unwrap_or(&0), *id)
+                    });
                     let mut prefix = 0;
                     let mut allocated = 0;
                     for id in ids {
@@ -2052,8 +2190,17 @@ fn complete_packet(state: &mut State, strategy: &mut dyn Strategy, events: &[Eve
                             t.print.price > px
                         };
                         if through {
-                            let qty = o.remaining;
-                            state.fill(&mut o, px, qty, Execution::Maker(&t.print, true))?;
+                            let qty = if volume {
+                                o.remaining.min(t.budget)
+                            } else {
+                                o.remaining
+                            };
+                            if qty > 0 {
+                                state.fill(&mut o, px, qty, Execution::Maker(&t.print, true))?;
+                            }
+                            if volume {
+                                t.budget -= qty;
+                            }
                         } else if px == t.print.price {
                             prefix = prefix.max(*before.get(&id).unwrap_or(&0));
                             let qty = o
@@ -2081,6 +2228,9 @@ fn complete_packet(state: &mut State, strategy: &mut dyn Strategy, events: &[Eve
         if let Some(mid) = state.view(symbol).and_then(|v| v.mid()) {
             state.assets.get_mut(symbol).unwrap().mark = Some(mid);
         }
+    }
+    if !is_full(&state.config.through_fill) {
+        state.cross_fills(events)?;
     }
     for symbol in &touched {
         state.markout_resolve(symbol, ts, true)?;

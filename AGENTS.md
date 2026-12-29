@@ -178,16 +178,18 @@ metrics `swap_carry_metrics`; validated days persist to
   rule: a day is dropped when ANY instrument fails quick_check. Local smoke:
   `QR_MM_DATES=2025-10-21,2025-10-22` (USDRUBF 10-22 fails quick_check
   bad_book_share -> only 10-21 is common).
-- rub_flow traps: `04_trap_final.ipynb` is the only trap notebook: frozen rules
-  at the full order (1000 Si contracts, same RUB notional in CNYRUBF, TOD,
-  USDRUBF), PnL against size, tails and stops, an 18-variant scan, gates.
-  Module `qr_pipe.alpha.rub_trap`: entry volume from `raw_events` strictly
-  beyond our price, exit through the 5-level book (`Ladder`), our impact is not
-  modelled. Always report `wbp` (per RUB traded) next to `net_bp`: big fills can
-  be the bad ones. Needs 00 and 01 with the same `QR_START`/`QR_END`; no
-  context, no frozen vol. Parts are fixed by date (dev 04-13..05-06, all of
-  2026-03-19..05-29 is seen, later days = new). Test at 1 mln RUB: 5e578a2;
-  old grid and path notebooks: 4a6248c.
+- rub_flow traps: `04_trap_final.ipynb` is the final strategy on the L3
+  simulator (`qr sim`, strategy `trap_unload`, module
+  `qr_pipe.alpha.trap_unload`): 50 mln RUB traps on both sides following the best
+  quotes, exit by 2 mln RUB limits on the best quote. Needs only `raw_events`
+  (no features, no 00/01). Results are cached per symbol-day, variant and
+  binary hash in `{QR_ALPHA_OUT}/strategies/trap_unload`; `QR_TRAP_WORKERS` (3,
+  about 3 GB each). Symbol-days with > 0.1% crossed books are dropped: they
+  give fake fills (USDRUBF 2025-10-22). Our impact is not modelled. Depths were
+  chosen on 2026-03-19..05-29.
+- `qr_pipe.alpha.rub_trap` (event-based traps with a book exit) stays for 07 and
+  08. Always report `wbp` (per RUB traded) next to `net_bp`. Old 04 on it:
+  16788e8; test at 1 mln RUB: 5e578a2; old grid and path notebooks: 4a6248c.
 - `05_twap_strategy.ipynb` (following detected meta-orders) uses the event-level
   simulator `qr_pipe.alpha.rub_sim` (book path from features, passive fills
   `through|touch`, taker exits, stops, greedy one-position, causal sigma =

@@ -1,4 +1,5 @@
 use super::*;
+mod trap_tests;
 const P: i64 = PRICE_SCALE;
 #[derive(Default)]
 struct Capture {
@@ -1374,6 +1375,7 @@ fn market_fill(s: &mut State, symbol: &str, side: Side, px: i64, qty: i64) {
         ioc: false,
         queue_position: 1.0,
         cancel_at: None,
+        moves: Vec::new(),
         ahead: Vec::new(),
     };
     s.next_id += 1;
