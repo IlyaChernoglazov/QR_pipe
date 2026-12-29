@@ -159,3 +159,17 @@ the full order loses in all four instruments; Si passes at 100 contracts only.
   remainder, hit within the same timestamp, were counted as sweep volume. Aggressor
   volume now equals the events table exactly. 04 on local days: the full CNYRUBF
   order earns 20% less, Si/USDRUBF/TOD move little, no verdict changes.
+
+## Amendment 2026-12-29 (schedule and depth at 50 mln RUB, notebook 08_trap_schedule)
+Exploration on seen days. Result of 07 (commit 7590431): no slot and no pre-sweep
+state passed (0 candidates, 0 confirmed features).
+- User schedules, chosen after seeing 07: no entries 11:45-12:15 and
+  15:00-15:45 MSK, plus either nothing before 10:15 (`from1015`) or nothing in
+  10:00-11:00 (`no10h`). Baseline = always on. A window blocks entries only.
+- Order 50 mln RUB, depths 3-15 bp, take 1t/pre, hold 300/900 s, volume-aware
+  exit and the pessimistic `once` exit. PnL counts every fill; fills >= 5 mln
+  RUB are only reported apart, since the size is unknown before the fill.
+- Candidate: RUB/day lower bound > 0, `once` > 0, both halves > 0, family-wise p
+  < 0.05 over all cells, >= 20 trades, best day < half of the profit. The choice
+  is cross-checked by picking on one half and reading the other.
+- One frozen rule per instrument at most, then days after 2026-05-29.
