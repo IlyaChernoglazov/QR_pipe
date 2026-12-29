@@ -330,7 +330,12 @@ impl TrapUnload {
                 ctx.record("lv", "trap_sell", sell as f64, "")?;
             }
             if position != 0 {
-                ctx.record("lv", "exit", (if position > 0 { ask } else { bid }) as f64, "")?;
+                ctx.record(
+                    "lv",
+                    "exit",
+                    (if position > 0 { ask } else { bid }) as f64,
+                    "",
+                )?;
             }
         }
         let (limit, chunk) = match self.size {
