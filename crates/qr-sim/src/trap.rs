@@ -424,21 +424,33 @@ impl TrapUnload {
         let second = now / SECOND;
         if position != 0 || second != self.q_second {
             self.q_second = second;
+            // the chart needs the price of the standing order, not the level
+            // we would send: they differ while the anchor holds the order
+            let live_px = |role: Role, side: Side| {
+                orders
+                    .iter()
+                    .find(|o| {
+                        o.side == side
+                            && o.cancel_at.is_none()
+                            && self.roles.get(&o.id) == Some(&role)
+                    })
+                    .and_then(|o| o.target_price())
+            };
             ctx.record("lv", "bid", bid as f64, "")?;
             ctx.record("lv", "ask", ask as f64, "")?;
             if asks[0].want > 0 {
-                ctx.record("lv", "trap_buy", buy as f64, "")?;
+                let px = live_px(Role::Trap, Side::Buy).unwrap_or(buy);
+                ctx.record("lv", "trap_buy", px as f64, "")?;
             }
             if asks[1].want > 0 {
-                ctx.record("lv", "trap_sell", sell as f64, "")?;
+                let px = live_px(Role::Trap, Side::Sell).unwrap_or(sell);
+                ctx.record("lv", "trap_sell", px as f64, "")?;
             }
             if position != 0 {
-                ctx.record(
-                    "lv",
-                    "exit",
-                    (if position > 0 { ask } else { bid }) as f64,
-                    "",
-                )?;
+                let exit_side = if position > 0 { Side::Sell } else { Side::Buy };
+                let anchor = if position > 0 { ask } else { bid };
+                let px = live_px(Role::Unload, exit_side).unwrap_or(anchor);
+                ctx.record("lv", "exit", px as f64, "")?;
             }
         }
         for req in asks {
