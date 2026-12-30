@@ -185,3 +185,23 @@ state passed (0 candidates, 0 confirmed features).
 - Falsifier: mean PnL per day <= 0 on fresh days. Not modelled: the market's reaction to our orders, exchange limits on order traffic.
 - Result on the 50 seen days (commit 9e094f1): +94 kRUB/day all-in; CNYRUBF +40, Si +20, CR +16, USDRUBF +10 PASS the gates on seen days, TOD +12 FAIL (one day = 53% of PnL, lower bound < 0). Median close 9-54 s, 75-94% closed by the passive exit; gap100 does not lose (less chasing, better queue place); TOD emits up to 3300 tx/s - a live rate limit is mandatory.
 - Episode charts (section 7) draw real sim state: the `lv` log rows (bid/ask, trap targets, exit target) are written on every re-evaluation while in position and once a second otherwise; fills and market prints on top. Variant cache: {name}-{sha256(params)[:8]} per symbol-day, so any parameter change re-runs automatically; the top dir keys on the binary hash, instrument set and LAST_TRADE.
+
+## Amendment 2026-12-30 (counter-side traps + bbo move threshold, user request)
+
+- `traps_in_position="counter"` replaces `both` in BASE: while a position is
+  open only the trap that would close it keeps quoting; the same-side trap is
+  pulled until flat. `both` (old same-side top-up to `order_rub - |position|`)
+  and `none` stay available. Net same-side exposure can no longer grow once a
+  position is open; a counter-trap fill can still flip the sign.
+- `move_anchor_bp` (default 2.0) replaces `move_gap_ms`: an order is re-priced
+  only when its anchor quote (best bid for a buy, best ask for a sell) moved
+  >= the threshold since the last price we sent. Size changes are always sent,
+  at the standing price when the anchor has not moved. Applies to traps and to
+  the passive exit, which is anchored the same way.
+- Variants: `sens0` (move_anchor_bp=0) measures the cost of the throttle;
+  `lat50` in the notebook was latency_ms=2.0 by mistake - the published
+  "lat50" column of commit 9e094f1 is 2 ms, not 50 ms (fixed to 50.0).
+- Rust tests: counter mode keeps only the closing trap; the anchor threshold
+  holds the order below 2 bp and follows at 3 bp.
+- Local smoke (Si 2025-10-21, one day): base counter+2bp +25.2 kRUB,
+  3 709 trap moves vs 158 518 for sens0 (+21.3 kRUB); both+2bp +18.9 kRUB.

@@ -114,6 +114,7 @@ fn trap_config(mode: &str) -> Config {
         ),
         ("trap_stop_s", toml::Value::Integer(100)),
         ("close_s", toml::Value::Integer(10)),
+        ("move_anchor_bp", toml::Value::Float(0.0)),
         ("traps_in_position", toml::Value::String(mode.into())),
     ]
     .into_iter()
@@ -186,6 +187,57 @@ fn traps_follow_the_best_quote_and_fill_by_volume() {
         live(&s),
         [('B', 9_987, 50), ('B', 9_999, 10), ('S', 10_016, 25)]
     );
+}
+#[test]
+fn counter_mode_quotes_only_the_closing_trap() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = state(root.path(), trap_config("counter"));
+    let mut t = crate::trap::TrapUnload::new(&s.config.clone()).unwrap();
+    let mut go = |s: &mut State, ev: &[Event]| complete_packet(s, &mut t, ev).unwrap();
+    go(&mut s, &trap_book());
+    go(&mut s, &tick(1, 6));
+    assert_eq!(live(&s), [('B', 9_987, 50), ('S', 10_014, 50)]);
+    // the sell trap fills: a short of 25 lots opens
+    go(
+        &mut s,
+        &sweep(3, 50, &[(2, 10_001, 30), (3, 10_015, 25)], 10_015, 0),
+    );
+    assert_eq!(s.assets["X"].position, -25);
+    go(&mut s, &[e(4, 7, 'S', 1, 10_003, 20)]);
+    go(&mut s, &tick(5, 8));
+    // the same-side sell trap is pulled until flat: the buy trap stands full
+    // and the exit buys back 10 lots at the best bid
+    assert_eq!(live(&s), [('B', 9_987, 50), ('B', 9_999, 10)]);
+}
+#[test]
+fn anchor_threshold_holds_the_order_until_the_quote_moves_enough() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = trap_config("counter");
+    c.params
+        .insert("move_anchor_bp".into(), toml::Value::Float(2.0));
+    let mut s = state(root.path(), c);
+    let mut t = crate::trap::TrapUnload::new(&s.config.clone()).unwrap();
+    let mut go = |s: &mut State, ev: &[Event]| complete_packet(s, &mut t, ev).unwrap();
+    // a wide book so that small bid moves cannot lock or cross it
+    go(
+        &mut s,
+        &[
+            e(0, 1, 'B', 1, 9_999, 30),
+            e(0, 2, 'S', 1, 10_050, 30),
+            e(0, 3, 'S', 1, 10_060, 40),
+            e(0, 4, 'S', 1, 10_070, 40),
+        ],
+    );
+    go(&mut s, &tick(1, 6));
+    assert_eq!(live(&s), [('B', 9_987, 50), ('S', 10_063, 50)]);
+    // +1 tick of the bid is 1 bp < 2 bp: the buy trap keeps its price
+    go(&mut s, &[e(2, 5, 'B', 1, 10_000, 5)]);
+    go(&mut s, &tick(3, 8));
+    assert_eq!(live(&s), [('B', 9_987, 50), ('S', 10_063, 50)]);
+    // +3 ticks in total is 3 bp: the trap follows to 10002 - 13 ticks
+    go(&mut s, &[e(4, 7, 'B', 1, 10_002, 5)]);
+    go(&mut s, &tick(5, 9));
+    assert_eq!(live(&s), [('B', 9_989, 50), ('S', 10_063, 50)]);
 }
 #[test]
 fn exit_is_topped_up_and_forced_at_the_block_end() {

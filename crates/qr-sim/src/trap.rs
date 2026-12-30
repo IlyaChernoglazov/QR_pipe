@@ -2,16 +2,20 @@
 //!
 //! * Traps: one limit of `order_rub` on each side, `depth_bp` beyond our own
 //!   best quote (sell = best ask + depth, buy = best bid - depth). They follow
-//!   the best quote on every change of it. The side that would increase the
-//!   position keeps only `order_rub - |position|`. `traps_in_position = "none"`
-//!   pulls both traps until the position is flat.
+//!   the best quote on every change of it. `traps_in_position`: `counter` —
+//!   while a position is open only the trap that would close it keeps quoting;
+//!   `both` — both traps stay, the position side tops up to
+//!   `order_rub - |position|`; `none` — both traps are pulled until flat.
 //! * Exit: limits of `chunk_rub` in total on the best quote (long sells at the
 //!   best ask). They follow the best quote and are topped up while a position
 //!   is open. There is no price or time stop.
 //! * `blocks` = absolute [start, end] ns ranges of uninterrupted trading.
 //!   Traps stop `trap_stop_s` before the end of a block and what is left goes
 //!   out by market orders `close_s` before it.
-//! * `move_gap_ms` limits how often one order may be moved (0 = every change).
+//! * `move_anchor_bp`: an order is re-priced only when its anchor quote (the
+//!   best bid for a buy, the best ask for a sell) has moved at least this many
+//!   bp since the last price we sent (0 = every change). Size adjustments are
+//!   always sent, at the standing price when the anchor has not moved.
 //!
 //! Log rows: `order` (value = order id, key = role), `trap_fill` (value =
 //! distance in bp from the best quote standing before the packet, text = order
@@ -32,8 +36,26 @@ const PARAMS: &[&str] = &[
     "trap_stop_s",
     "close_s",
     "traps_in_position",
-    "move_gap_ms",
+    "move_anchor_bp",
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Traps {
+    /// While in position only the closing trap keeps quoting.
+    Counter,
+    /// Both traps stay; the position side tops up to `order_rub - |position|`.
+    Both,
+    /// Both traps are pulled while in position.
+    None,
+}
+
+#[derive(Clone, Copy)]
+struct TrapAsk {
+    side: Side,
+    price: i64,
+    want: i64,
+    anchor: i64,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -62,14 +84,15 @@ pub(crate) struct TrapUnload {
     blocks: Vec<(i64, i64)>,
     trap_stop: i64,
     close: i64,
-    both: bool,
+    traps: Traps,
     roles: BTreeMap<u64, Role>,
     size: Option<(i64, i64)>,
     top: Option<(i64, i64)>,
     dirty: bool,
-    /// Minimum time between two moves of one order and the last move sent.
-    gap: i64,
-    moved: BTreeMap<u64, i64>,
+    /// Re-price an order only when its anchor quote moved this much (bp) since
+    /// the last sent price; anchor quote at that moment, per live order.
+    anchor_bp: f64,
+    anchors: BTreeMap<u64, i64>,
     /// (tradable packets with two quotes, crossed or locked ones).
     books: (u64, u64),
     second: i64,
@@ -109,10 +132,11 @@ impl TrapUnload {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let both = match c.params.get("traps_in_position").and_then(|v| v.as_str()) {
-            None | Some("both") => true,
-            Some("none") => false,
-            _ => anyhow::bail!("traps_in_position must be both or none"),
+        let traps = match c.params.get("traps_in_position").and_then(|v| v.as_str()) {
+            None | Some("counter") => Traps::Counter,
+            Some("both") => Traps::Both,
+            Some("none") => Traps::None,
+            _ => anyhow::bail!("traps_in_position must be counter, both or none"),
         };
         let s = Self {
             symbol: c.symbols[0].clone(),
@@ -125,13 +149,13 @@ impl TrapUnload {
             blocks,
             trap_stop: (number(c, "trap_stop_s", Some(300.0))? * SECOND as f64) as i64,
             close: (number(c, "close_s", Some(30.0))? * SECOND as f64) as i64,
-            both,
+            traps,
             roles: BTreeMap::new(),
             size: None,
             top: None,
             dirty: true,
-            gap: (number(c, "move_gap_ms", Some(0.0))? * 1e6) as i64,
-            moved: BTreeMap::new(),
+            anchor_bp: number(c, "move_anchor_bp", Some(2.0))?,
+            anchors: BTreeMap::new(),
             books: (0, 0),
             second: 0,
             q_second: -1,
@@ -146,7 +170,7 @@ impl TrapUnload {
                 && (0.0..=1.0).contains(&s.refill)
                 && s.trap_stop >= s.close
                 && s.close >= 0
-                && s.gap >= 0
+                && s.anchor_bp >= 0.0
                 && !s.blocks.is_empty()
                 && s.blocks.iter().all(|b| b.0 < b.1),
             "invalid trap_unload params"
@@ -172,16 +196,29 @@ impl TrapUnload {
     fn count(&mut self, kind: &'static str, role: Role) {
         *self.sent.entry((kind, role.name())).or_default() += 1;
     }
-    /// Sends a move unless the previous one of this order is too recent; the
-    /// next packet then tries again.
-    fn replace(&mut self, ctx: &mut Ctx<'_>, o: &Order, price: i64, add: i64) -> Result<()> {
-        let now = ctx.now();
-        if self.gap > 0 && self.moved.get(&o.id).is_some_and(|t| now < t + self.gap) {
-            self.dirty = true;
-            return Ok(());
-        }
+    /// The anchor quote (best bid for a buy, best ask for a sell) moved at
+    /// least `anchor_bp` since the price we last sent for this order.
+    fn anchor_moved(&self, id: u64, anchor: i64) -> bool {
+        let Some(&a) = self.anchors.get(&id) else {
+            return true;
+        };
+        self.anchor_bp <= 0.0
+            || (anchor - a).unsigned_abs() as f64 * 1e4 >= a as f64 * self.anchor_bp
+    }
+    /// Sends a price/size change and remembers the anchor quote when the
+    /// price actually moved.
+    fn replace(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        o: &Order,
+        price: i64,
+        add: i64,
+        anchor: i64,
+    ) -> Result<()> {
         ctx.replace(o.id, price, add)?;
-        self.moved.insert(o.id, now);
+        if o.target_price() != Some(price) {
+            self.anchors.insert(o.id, anchor);
+        }
         self.count("move", self.roles[&o.id]);
         Ok(())
     }
@@ -190,6 +227,7 @@ impl TrapUnload {
             ctx.cancel(o.id)?;
             self.count("cancel", self.roles[&o.id]);
         }
+        self.anchors.remove(&o.id);
         Ok(())
     }
     fn submit(
@@ -199,6 +237,7 @@ impl TrapUnload {
         side: Side,
         price: Option<i64>,
         qty: i64,
+        anchor: i64,
     ) -> Result<()> {
         let symbol = self.symbol.clone();
         let id = match price {
@@ -206,36 +245,55 @@ impl TrapUnload {
             None => ctx.submit_market(&symbol, side, qty)?,
         };
         self.roles.insert(id, role);
+        self.anchors.insert(id, anchor);
         self.count("new", role);
         ctx.record("order", role.name(), id as f64, "")
     }
+    /// What one trap side wants: limit `price`, total `want` and the `anchor`
+    /// quote that decides when a reprice is due.
     fn trap(
         &mut self,
         ctx: &mut Ctx<'_>,
         orders: &[Order],
-        side: Side,
-        price: i64,
-        want: i64,
+        ask: TrapAsk,
         chunk: i64,
     ) -> Result<()> {
         let mine = orders
             .iter()
-            .filter(|o| o.side == side && self.roles[&o.id] == Role::Trap)
+            .filter(|o| o.side == ask.side && self.roles[&o.id] == Role::Trap)
             .collect::<Vec<_>>();
         let Some(live) = mine.iter().find(|o| o.cancel_at.is_none()) else {
-            if mine.is_empty() && want > 0 && price > 0 {
-                self.submit(ctx, Role::Trap, side, Some(price), want)?;
+            if mine.is_empty() && ask.want > 0 && ask.price > 0 {
+                self.submit(
+                    ctx,
+                    Role::Trap,
+                    ask.side,
+                    Some(ask.price),
+                    ask.want,
+                    ask.anchor,
+                )?;
             }
             return Ok(());
         };
-        if want == 0 || price <= 0 {
+        if ask.want == 0 || ask.price <= 0 {
             return self.cancel(ctx, live);
         }
-        let add = want - live.projected();
-        if live.target_price() != Some(price) || add < 0 || add >= chunk {
-            self.replace(ctx, live, price, add)?;
+        let add = ask.want - live.projected();
+        let moved = self.anchor_moved(live.id, ask.anchor);
+        if add < 0 || add >= chunk {
+            // a size change is always sent; the price follows only when the
+            // anchor moved enough
+            let px = if moved {
+                ask.price
+            } else {
+                live.target_price().unwrap_or(ask.price)
+            };
+            self.replace(ctx, live, px, add, ask.anchor)
+        } else if live.target_price() != Some(ask.price) && moved {
+            self.replace(ctx, live, ask.price, add, ask.anchor)
+        } else {
+            Ok(())
         }
-        Ok(())
     }
     fn unload(
         &mut self,
@@ -269,14 +327,14 @@ impl TrapUnload {
             for o in live {
                 if o.id != keep {
                     self.cancel(ctx, o)?;
-                } else if o.target_price() != Some(price) {
-                    self.replace(ctx, o, price, 0)?;
+                } else if o.target_price() != Some(price) && self.anchor_moved(o.id, price) {
+                    self.replace(ctx, o, price, 0, price)?;
                 }
             }
         }
         let missing = want - resting;
         if missing > 0 && (resting == 0 || missing as f64 >= self.refill * chunk as f64) {
-            self.submit(ctx, Role::Unload, side, Some(price), missing)?;
+            self.submit(ctx, Role::Unload, side, Some(price), missing, price)?;
         }
         Ok(())
     }
@@ -307,7 +365,7 @@ impl TrapUnload {
             }
             if orders.is_empty() && position != 0 {
                 let side = if position > 0 { Side::Sell } else { Side::Buy };
-                self.submit(ctx, Role::Close, side, None, position.abs())?;
+                self.submit(ctx, Role::Close, side, None, position.abs(), 0)?;
             }
             return Ok(());
         }
@@ -318,26 +376,7 @@ impl TrapUnload {
         if bid >= ask {
             return Ok(());
         }
-        let traps = now >= start && now < end - self.trap_stop && (self.both || position == 0);
         let (buy, sell) = self.trap_prices(bid, ask);
-        let second = now / SECOND;
-        if position != 0 || second != self.q_second {
-            self.q_second = second;
-            ctx.record("lv", "bid", bid as f64, "")?;
-            ctx.record("lv", "ask", ask as f64, "")?;
-            if traps {
-                ctx.record("lv", "trap_buy", buy as f64, "")?;
-                ctx.record("lv", "trap_sell", sell as f64, "")?;
-            }
-            if position != 0 {
-                ctx.record(
-                    "lv",
-                    "exit",
-                    (if position > 0 { ask } else { bid }) as f64,
-                    "",
-                )?;
-            }
-        }
         let (limit, chunk) = match self.size {
             Some(size) => size,
             None => {
@@ -353,13 +392,57 @@ impl TrapUnload {
                 size
             }
         };
-        for (side, price) in [(Side::Buy, buy), (Side::Sell, sell)] {
-            let want = if traps {
-                (limit - (side.sign() * position).max(0)).max(0)
-            } else {
-                0
-            };
-            self.trap(ctx, &orders, side, price, want, chunk)?;
+        let traps_on = now >= start && now < end - self.trap_stop;
+        let mode = self.traps;
+        let want = |side: Side| {
+            if !traps_on {
+                return 0;
+            }
+            let same = side.sign() * position;
+            match mode {
+                Traps::None if position != 0 => 0,
+                Traps::None => limit,
+                Traps::Counter if same > 0 => 0,
+                Traps::Counter => limit,
+                Traps::Both => (limit - same.max(0)).max(0),
+            }
+        };
+        let asks = [
+            TrapAsk {
+                side: Side::Buy,
+                price: buy,
+                want: want(Side::Buy),
+                anchor: bid,
+            },
+            TrapAsk {
+                side: Side::Sell,
+                price: sell,
+                want: want(Side::Sell),
+                anchor: ask,
+            },
+        ];
+        let second = now / SECOND;
+        if position != 0 || second != self.q_second {
+            self.q_second = second;
+            ctx.record("lv", "bid", bid as f64, "")?;
+            ctx.record("lv", "ask", ask as f64, "")?;
+            if asks[0].want > 0 {
+                ctx.record("lv", "trap_buy", buy as f64, "")?;
+            }
+            if asks[1].want > 0 {
+                ctx.record("lv", "trap_sell", sell as f64, "")?;
+            }
+            if position != 0 {
+                ctx.record(
+                    "lv",
+                    "exit",
+                    (if position > 0 { ask } else { bid }) as f64,
+                    "",
+                )?;
+            }
+        }
+        for req in asks {
+            self.trap(ctx, &orders, req, chunk)?;
         }
         self.unload(ctx, &orders, position, (bid, ask), chunk)
     }
@@ -405,7 +488,7 @@ impl Strategy for TrapUnload {
         _reason: &str,
     ) -> Result<()> {
         self.roles.remove(&order_id);
-        self.moved.remove(&order_id);
+        self.anchors.remove(&order_id);
         self.dirty = true;
         Ok(())
     }
