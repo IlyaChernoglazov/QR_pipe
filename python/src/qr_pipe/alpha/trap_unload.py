@@ -205,7 +205,11 @@ def load_table(root: Path, days: pl.DataFrame, variants: dict, name: str) -> pl.
                 [json.loads((d / "done.json").read_text())])
             out.append(t.with_columns(pl.lit(v).alias("variant"), pl.lit(r["instrument"]).alias("instrument"),
                                       pl.lit(r["day"]).alias("date")))
-    return pl.concat(out, how="diagonal_relaxed")
+    t = pl.concat(out, how="diagonal_relaxed")
+    if name == "lv":  # older caches predate some lv columns
+        t = t.with_columns([pl.lit(None, dtype=pl.Float64).alias(c)
+                            for c in ("deep_buy", "deep_sell") if c not in t.columns])
+    return t
 
 
 # ------------------------------------------------------------------ episodes
