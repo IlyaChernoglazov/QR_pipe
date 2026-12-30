@@ -127,10 +127,11 @@ def _extract(run_dir: Path) -> dict[str, pl.DataFrame]:
         lv = lv.select(
             "ts_ns",
             *[(pl.col(c) if c in lv.columns else pl.lit(None, dtype=pl.Float64).alias(c)) / 1e8
-              for c in ("bid", "ask", "trap_buy", "trap_sell", "exit")])
+              for c in ("bid", "ask", "trap_buy", "trap_sell", "exit", "deep_buy", "deep_sell")])
     else:
         lv = pl.DataFrame(schema={"ts_ns": pl.Int64, "bid": pl.Float64, "ask": pl.Float64,
-                                  "trap_buy": pl.Float64, "trap_sell": pl.Float64, "exit": pl.Float64})
+                                  "trap_buy": pl.Float64, "trap_sell": pl.Float64, "exit": pl.Float64,
+                                  "deep_buy": pl.Float64, "deep_sell": pl.Float64})
     return {"fills": fills.with_columns(pl.Series("depth_bp", d)), "tx": tx, "pos": pos,
             "info": info, "lv": lv}
 

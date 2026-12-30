@@ -240,6 +240,88 @@ fn anchor_threshold_holds_the_order_until_the_quote_moves_enough() {
     assert_eq!(live(&s), [('B', 9_989, 50), ('S', 10_063, 50)]);
 }
 #[test]
+fn deep_trap_trails_the_quote_with_a_wide_anchor() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = trap_config("counter");
+    c.params.insert("deep_bp".into(), toml::Value::Float(60.0));
+    c.params
+        .insert("deep_anchor_bp".into(), toml::Value::Float(50.0));
+    c.params
+        .insert("deep_rub".into(), toml::Value::Float(200_000.0));
+    let mut s = state(root.path(), c);
+    let mut t = crate::trap::TrapUnload::new(&s.config.clone()).unwrap();
+    let mut go = |s: &mut State, ev: &[Event]| complete_packet(s, &mut t, ev).unwrap();
+    // a wide book so that big bid moves cannot lock or cross it
+    go(
+        &mut s,
+        &[
+            e(0, 1, 'B', 1, 9_999, 30),
+            e(0, 2, 'S', 1, 10_050, 30),
+            e(0, 3, 'S', 1, 10_060, 40),
+            e(0, 4, 'S', 1, 10_070, 40),
+        ],
+    );
+    go(&mut s, &tick(1, 6));
+    // deep levels: 9999 - 60 ticks and 10050 + 61 ticks, 20 lots (200k RUB)
+    assert_eq!(
+        live(&s),
+        [
+            ('B', 9_939, 20),
+            ('B', 9_987, 50),
+            ('S', 10_063, 50),
+            ('S', 10_111, 20)
+        ]
+    );
+    // bid +1 tick: the buy trap follows, the deep trap stands (< 50 bp)
+    go(&mut s, &[e(2, 5, 'B', 1, 10_000, 5)]);
+    go(&mut s, &tick(3, 8));
+    assert_eq!(
+        live(&s),
+        [
+            ('B', 9_939, 20),
+            ('B', 9_988, 50),
+            ('S', 10_063, 50),
+            ('S', 10_111, 20)
+        ]
+    );
+    // bid +50 ticks in total: the deep trap re-anchors to 10049 - 61 ticks
+    go(&mut s, &[e(4, 7, 'B', 1, 10_049, 5)]);
+    go(&mut s, &tick(5, 9));
+    assert_eq!(
+        live(&s),
+        [
+            ('B', 9_988, 20),
+            ('B', 10_036, 50),
+            ('S', 10_063, 50),
+            ('S', 10_111, 20)
+        ]
+    );
+    // a sweep to 10070 prints 25 lots through the sell trap at 10063: it is
+    // pulled (counter mode) but the deep sell trap stands through the position
+    go(
+        &mut s,
+        &sweep(
+            6,
+            50,
+            &[(2, 10_050, 30), (3, 10_060, 40), (4, 10_070, 25)],
+            10_070,
+            0,
+        ),
+    );
+    assert_eq!(s.assets["X"].position, -25);
+    go(&mut s, &tick(7, 10));
+    go(&mut s, &tick(8, 11));
+    assert_eq!(
+        live(&s),
+        [
+            ('B', 9_988, 20),
+            ('B', 10_036, 50),
+            ('B', 10_049, 10),
+            ('S', 10_111, 20)
+        ]
+    );
+}
+#[test]
 fn exit_is_topped_up_and_forced_at_the_block_end() {
     let root = tempfile::tempdir().unwrap();
     let mut s = state(root.path(), trap_config("none"));

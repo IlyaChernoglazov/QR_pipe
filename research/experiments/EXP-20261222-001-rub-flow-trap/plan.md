@@ -205,3 +205,14 @@ state passed (0 candidates, 0 confirmed features).
   holds the order below 2 bp and follows at 3 bp.
 - Local smoke (Si 2025-10-21, one day): base counter+2bp +25.2 kRUB,
   3 709 trap moves vs 158 518 for sens0 (+21.3 kRUB); both+2bp +18.9 kRUB.
+
+## Amendment 2026-12-30 (deep trailing traps, user request)
+- User asked for protection against 100+ bp spikes: a deep trap of 100 mln RUB
+  per side at deep_bp=200 from the anchor quote, repriced only when the anchor
+  moves >= deep_anchor_bp=50 (own anchor map, independent of move_anchor_bp).
+  Absolute levels deep_buy_px/deep_sell_px are kept for live (exchange price
+  limits; FORTS limits are ~450-860 bp, far beyond the observed spikes).
+- Notebook: deep params are in BASE; variant `nodeep` (deep_bp=0) measures the
+  contribution. lv log gained deep_buy/deep_sell columns (actual order price).
+- Rust test: deep trap trails the quote with a wide anchor (moves on a 50+ bp
+  anchor shift, holds below it, fills on a spike, then counter-mode applies).

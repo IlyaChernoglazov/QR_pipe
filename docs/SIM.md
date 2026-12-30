@@ -575,9 +575,13 @@ module docs in `crates/qr-sim/src/trap.rs`, Python side
 `qr_pipe.alpha.trap_unload`). Params: `depth_bp`, `order_rub`, `chunk_rub`,
 `tick_size`, `qty_step`, `refill_share` (0.1), `blocks` ([[start_ns, end_ns]]),
 `trap_stop_s` (300), `close_s` (30), `traps_in_position`
-(`counter`|`both`|`none`), `move_anchor_bp` (2). Run it with
-`through_fill = "volume"`, `flatten = "none"`.
-Its `lv` log rows (raw bid/ask, trap targets, exit target) feed the episode
+(`counter`|`both`|`none`), `move_anchor_bp` (2). Optional deep traps far
+from the quotes: `deep_bp` (offset from the anchor quote), `deep_anchor_bp`
+(50 = reprice only on anchor moves of 50 bp), `deep_rub`, or absolute
+`deep_buy_px`/`deep_sell_px` (e.g. the real exchange price limits in live).
+Run it with `through_fill = "volume"`, `flatten = "none"`.
+Its `lv` log rows (raw bid/ask, trap targets, deep-trap levels, exit target)
+feed the episode
 charts: every re-evaluation while in position, else once a second.
 
 `passive_mm`: size, inventory_limit, tick_size (fixed-point), skew_ticks.

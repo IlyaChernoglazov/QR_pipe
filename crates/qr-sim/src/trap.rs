@@ -16,6 +16,13 @@
 //!   best bid for a buy, the best ask for a sell) has moved at least this many
 //!   bp since the last price we sent (0 = every change). Size adjustments are
 //!   always sent, at the standing price when the anchor has not moved.
+//! * Deep traps: optional bigger orders further away, meant to catch extreme
+//!   reverting sweeps. They follow the quote at `deep_bp` but are re-priced
+//!   only when the anchor moved `deep_anchor_bp` (a wide hysteresis); absolute
+//!   `deep_buy_px` / `deep_sell_px` levels stand without moving instead (e.g.
+//!   just inside the exchange price limits). They stand through positions,
+//!   top up to `deep_rub` (default `order_rub`) and are pulled at the same
+//!   trap-stop window as normal traps.
 //!
 //! Log rows: `order` (value = order id, key = role), `trap_fill` (value =
 //! distance in bp from the best quote standing before the packet, text = order
@@ -37,6 +44,11 @@ const PARAMS: &[&str] = &[
     "close_s",
     "traps_in_position",
     "move_anchor_bp",
+    "deep_bp",
+    "deep_rub",
+    "deep_anchor_bp",
+    "deep_buy_px",
+    "deep_sell_px",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,14 +64,19 @@ enum Traps {
 #[derive(Clone, Copy)]
 struct TrapAsk {
     side: Side,
+    role: Role,
+    /// Limit price, wanted total size, the anchor quote and the anchor move
+    /// (bp) needed before a reprice is sent.
     price: i64,
     want: i64,
     anchor: i64,
+    move_bp: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Trap,
+    Deep,
     Unload,
     Close,
 }
@@ -67,6 +84,7 @@ impl Role {
     fn name(self) -> &'static str {
         match self {
             Self::Trap => "trap",
+            Self::Deep => "deep",
             Self::Unload => "unload",
             Self::Close => "close",
         }
@@ -86,13 +104,19 @@ pub(crate) struct TrapUnload {
     close: i64,
     traps: Traps,
     roles: BTreeMap<u64, Role>,
-    size: Option<(i64, i64)>,
+    size: Option<(i64, i64, i64)>,
     top: Option<(i64, i64)>,
     dirty: bool,
     /// Re-price an order only when its anchor quote moved this much (bp) since
     /// the last sent price; anchor quote at that moment, per live order.
     anchor_bp: f64,
     anchors: BTreeMap<u64, i64>,
+    /// Standing deep traps: depth and anchor threshold in bp (0 depth = off),
+    /// absolute overrides per side and the order size in RUB.
+    deep_bp: f64,
+    deep_px: (i64, i64),
+    deep_rub: f64,
+    deep_move_bp: f64,
     /// (tradable packets with two quotes, crossed or locked ones).
     books: (u64, u64),
     second: i64,
@@ -138,10 +162,11 @@ impl TrapUnload {
             Some("none") => Traps::None,
             _ => anyhow::bail!("traps_in_position must be counter, both or none"),
         };
+        let order_rub = number(c, "order_rub", None)?;
         let s = Self {
             symbol: c.symbols[0].clone(),
             depth: number(c, "depth_bp", None)?,
-            order_rub: number(c, "order_rub", None)?,
+            order_rub,
             chunk_rub: number(c, "chunk_rub", None)?,
             tick: strategies::parameter(c, "tick_size", 0)?,
             step: strategies::parameter(c, "qty_step", 1)?,
@@ -156,6 +181,13 @@ impl TrapUnload {
             dirty: true,
             anchor_bp: number(c, "move_anchor_bp", Some(2.0))?,
             anchors: BTreeMap::new(),
+            deep_bp: number(c, "deep_bp", Some(0.0))?,
+            deep_px: (
+                strategies::parameter(c, "deep_buy_px", 0)?,
+                strategies::parameter(c, "deep_sell_px", 0)?,
+            ),
+            deep_rub: number(c, "deep_rub", Some(order_rub))?,
+            deep_move_bp: number(c, "deep_anchor_bp", Some(0.0))?,
             books: (0, 0),
             second: 0,
             q_second: -1,
@@ -171,6 +203,11 @@ impl TrapUnload {
                 && s.trap_stop >= s.close
                 && s.close >= 0
                 && s.anchor_bp >= 0.0
+                && s.deep_bp >= 0.0
+                && s.deep_rub >= 0.0
+                && s.deep_px.0 >= 0
+                && s.deep_px.1 >= 0
+                && s.deep_move_bp >= 0.0
                 && !s.blocks.is_empty()
                 && s.blocks.iter().all(|b| b.0 < b.1),
             "invalid trap_unload params"
@@ -197,13 +234,12 @@ impl TrapUnload {
         *self.sent.entry((kind, role.name())).or_default() += 1;
     }
     /// The anchor quote (best bid for a buy, best ask for a sell) moved at
-    /// least `anchor_bp` since the price we last sent for this order.
-    fn anchor_moved(&self, id: u64, anchor: i64) -> bool {
+    /// least `bp` since the price we last sent for this order.
+    fn anchor_moved(&self, id: u64, anchor: i64, bp: f64) -> bool {
         let Some(&a) = self.anchors.get(&id) else {
             return true;
         };
-        self.anchor_bp <= 0.0
-            || (anchor - a).unsigned_abs() as f64 * 1e4 >= a as f64 * self.anchor_bp
+        bp <= 0.0 || (anchor - a).unsigned_abs() as f64 * 1e4 >= a as f64 * bp
     }
     /// Sends a price/size change and remembers the anchor quote when the
     /// price actually moved.
@@ -249,6 +285,35 @@ impl TrapUnload {
         self.count("new", role);
         ctx.record("order", role.name(), id as f64, "")
     }
+    /// Deep trap ask for a side: an absolute level stands without moving,
+    /// else `deep_bp` away from the anchor with the wide `deep_anchor_bp`
+    /// hysteresis; `deep_bp` = 0 gives no deep trap.
+    fn deep_ask(&self, side: Side, anchor: i64, qty: i64) -> TrapAsk {
+        let abs = if side == Side::Buy {
+            self.deep_px.0
+        } else {
+            self.deep_px.1
+        };
+        let ticks =
+            |p: i64| (p as f64 * self.deep_bp / 1e4 / self.tick as f64 - 1e-9).ceil() as i64;
+        let (price, move_bp) = if abs > 0 {
+            (abs, f64::INFINITY)
+        } else if self.deep_bp <= 0.0 {
+            (0, 0.0)
+        } else if side == Side::Buy {
+            (anchor - ticks(anchor) * self.tick, self.deep_move_bp)
+        } else {
+            (anchor + ticks(anchor) * self.tick, self.deep_move_bp)
+        };
+        TrapAsk {
+            side,
+            role: Role::Deep,
+            price,
+            want: qty,
+            anchor,
+            move_bp,
+        }
+    }
     /// What one trap side wants: limit `price`, total `want` and the `anchor`
     /// quote that decides when a reprice is due.
     fn trap(
@@ -260,13 +325,13 @@ impl TrapUnload {
     ) -> Result<()> {
         let mine = orders
             .iter()
-            .filter(|o| o.side == ask.side && self.roles[&o.id] == Role::Trap)
+            .filter(|o| o.side == ask.side && self.roles[&o.id] == ask.role)
             .collect::<Vec<_>>();
         let Some(live) = mine.iter().find(|o| o.cancel_at.is_none()) else {
             if mine.is_empty() && ask.want > 0 && ask.price > 0 {
                 self.submit(
                     ctx,
-                    Role::Trap,
+                    ask.role,
                     ask.side,
                     Some(ask.price),
                     ask.want,
@@ -279,7 +344,7 @@ impl TrapUnload {
             return self.cancel(ctx, live);
         }
         let add = ask.want - live.projected();
-        let moved = self.anchor_moved(live.id, ask.anchor);
+        let moved = self.anchor_moved(live.id, ask.anchor, ask.move_bp);
         if add < 0 || add >= chunk {
             // a size change is always sent; the price follows only when the
             // anchor moved enough
@@ -327,7 +392,9 @@ impl TrapUnload {
             for o in live {
                 if o.id != keep {
                     self.cancel(ctx, o)?;
-                } else if o.target_price() != Some(price) && self.anchor_moved(o.id, price) {
+                } else if o.target_price() != Some(price)
+                    && self.anchor_moved(o.id, price, self.anchor_bp)
+                {
                     self.replace(ctx, o, price, 0, price)?;
                 }
             }
@@ -377,7 +444,7 @@ impl TrapUnload {
             return Ok(());
         }
         let (buy, sell) = self.trap_prices(bid, ask);
-        let (limit, chunk) = match self.size {
+        let (limit, chunk, deep_lots) = match self.size {
             Some(size) => size,
             None => {
                 let lot_rub =
@@ -385,10 +452,15 @@ impl TrapUnload {
                 let lots = |rub: f64| {
                     ((rub / lot_rub / self.step as f64).round() as i64).max(1) * self.step
                 };
-                let size = (lots(self.order_rub), lots(self.chunk_rub));
+                let size = (
+                    lots(self.order_rub),
+                    lots(self.chunk_rub),
+                    lots(self.deep_rub),
+                );
                 self.size = Some(size);
                 ctx.record("size", "order", size.0 as f64, "")?;
                 ctx.record("size", "chunk", size.1 as f64, "")?;
+                ctx.record("size", "deep", size.2 as f64, "")?;
                 size
             }
         };
@@ -407,18 +479,23 @@ impl TrapUnload {
                 Traps::Both => (limit - same.max(0)).max(0),
             }
         };
+        let move_bp = self.anchor_bp;
         let asks = [
             TrapAsk {
                 side: Side::Buy,
+                role: Role::Trap,
                 price: buy,
                 want: want(Side::Buy),
                 anchor: bid,
+                move_bp,
             },
             TrapAsk {
                 side: Side::Sell,
+                role: Role::Trap,
                 price: sell,
                 want: want(Side::Sell),
                 anchor: ask,
+                move_bp,
             },
         ];
         let second = now / SECOND;
@@ -452,7 +529,17 @@ impl TrapUnload {
                 let px = live_px(Role::Unload, exit_side).unwrap_or(anchor);
                 ctx.record("lv", "exit", px as f64, "")?;
             }
+            for (key, side) in [("deep_buy", Side::Buy), ("deep_sell", Side::Sell)] {
+                if let Some(px) = live_px(Role::Deep, side) {
+                    ctx.record("lv", key, px as f64, "")?;
+                }
+            }
         }
+        let deep_qty = if traps_on { deep_lots } else { 0 };
+        let asks = asks.into_iter().chain([
+            self.deep_ask(Side::Buy, bid, deep_qty),
+            self.deep_ask(Side::Sell, ask, deep_qty),
+        ]);
         for req in asks {
             self.trap(ctx, &orders, req, chunk)?;
         }
