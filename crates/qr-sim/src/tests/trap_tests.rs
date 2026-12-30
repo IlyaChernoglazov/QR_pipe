@@ -259,6 +259,7 @@ fn deep_trap_trails_the_quote_with_a_wide_anchor() {
             e(0, 2, 'S', 1, 10_050, 30),
             e(0, 3, 'S', 1, 10_060, 40),
             e(0, 4, 'S', 1, 10_070, 40),
+            e(0, 8, 'S', 1, 10_120, 40),
         ],
     );
     go(&mut s, &tick(1, 6));
@@ -296,8 +297,9 @@ fn deep_trap_trails_the_quote_with_a_wide_anchor() {
             ('S', 10_111, 20)
         ]
     );
-    // a sweep to 10070 prints 25 lots through the sell trap at 10063: it is
-    // pulled (counter mode) but the deep sell trap stands through the position
+    // a sweep to 10070 prints 25 lots through the sell trap at 10063: counter
+    // mode pulls the regular same-side trap, but the deep one keeps standing -
+    // its own position is still flat, the layers are independent
     go(
         &mut s,
         &sweep(
@@ -319,6 +321,19 @@ fn deep_trap_trails_the_quote_with_a_wide_anchor() {
             ('B', 10_049, 10),
             ('S', 10_111, 20)
         ]
+    );
+    // a deeper sweep past the deep sell at 10111 fills it in full: its own
+    // side is now pulled too, while the deep buy on the counter side stays
+    go(
+        &mut s,
+        &sweep(9, 60, &[(4, 10_070, 15), (8, 10_120, 30)], 10_120, 0),
+    );
+    assert_eq!(s.assets["X"].position, -45);
+    go(&mut s, &tick(10, 12));
+    go(&mut s, &tick(11, 13));
+    assert_eq!(
+        live(&s),
+        [('B', 9_988, 20), ('B', 10_036, 50), ('B', 10_049, 10)]
     );
 }
 #[test]

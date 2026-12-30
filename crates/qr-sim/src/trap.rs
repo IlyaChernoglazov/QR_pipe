@@ -89,6 +89,14 @@ impl Role {
             Self::Close => "close",
         }
     }
+    fn idx(self) -> usize {
+        match self {
+            Self::Trap => 0,
+            Self::Deep => 1,
+            Self::Unload => 2,
+            Self::Close => 3,
+        }
+    }
 }
 
 pub(crate) struct TrapUnload {
@@ -117,6 +125,12 @@ pub(crate) struct TrapUnload {
     deep_px: (i64, i64),
     deep_rub: f64,
     deep_move_bp: f64,
+    /// Open fill lots per role, FIFO: a same-side fill extends the queue, an
+    /// opposite one closes the oldest lots. `role_pos` is the still-open
+    /// signed quantity per role - a trap layer re-arms only when ITS OWN
+    /// position is flat, independently of the other layer.
+    contrib: VecDeque<(Role, i64)>,
+    role_pos: [i64; 4],
     /// (tradable packets with two quotes, crossed or locked ones).
     books: (u64, u64),
     second: i64,
@@ -188,6 +202,8 @@ impl TrapUnload {
             ),
             deep_rub: number(c, "deep_rub", Some(order_rub))?,
             deep_move_bp: number(c, "deep_anchor_bp", Some(0.0))?,
+            contrib: VecDeque::new(),
+            role_pos: [0; 4],
             books: (0, 0),
             second: 0,
             q_second: -1,
@@ -466,17 +482,19 @@ impl TrapUnload {
         };
         let traps_on = now >= start && now < end - self.trap_stop;
         let mode = self.traps;
+        // each layer re-arms its side only when ITS OWN position is flat:
+        // a filled regular trap keeps the deep one standing and vice versa
+        let trap_open = self.role_pos[Role::Trap.idx()];
         let want = |side: Side| {
             if !traps_on {
                 return 0;
             }
-            let same = side.sign() * position;
             match mode {
                 Traps::None if position != 0 => 0,
                 Traps::None => limit,
-                Traps::Counter if same > 0 => 0,
+                Traps::Counter if side.sign() * trap_open > 0 => 0,
                 Traps::Counter => limit,
-                Traps::Both => (limit - same.max(0)).max(0),
+                Traps::Both => (limit - (side.sign() * position).max(0)).max(0),
             }
         };
         let move_bp = self.anchor_bp;
@@ -535,10 +553,21 @@ impl TrapUnload {
                 }
             }
         }
-        let deep_qty = if traps_on { deep_lots } else { 0 };
+        // deep layer is gated by the deep position alone (see `want`)
+        let deep_open = self.role_pos[Role::Deep.idx()];
+        let deep_want = |side: Side| {
+            if !traps_on || deep_lots == 0 {
+                return 0;
+            }
+            match mode {
+                Traps::None if position != 0 => 0,
+                Traps::Counter if side.sign() * deep_open > 0 => 0,
+                _ => deep_lots,
+            }
+        };
         let asks = asks.into_iter().chain([
-            self.deep_ask(Side::Buy, bid, deep_qty),
-            self.deep_ask(Side::Sell, ask, deep_qty),
+            self.deep_ask(Side::Buy, bid, deep_want(Side::Buy)),
+            self.deep_ask(Side::Sell, ask, deep_want(Side::Sell)),
         ]);
         for req in asks {
             self.trap(ctx, &orders, req, chunk)?;
@@ -553,6 +582,8 @@ impl Strategy for TrapUnload {
         self.top = None;
         self.dirty = true;
         self.q_second = -1;
+        self.contrib.clear();
+        self.role_pos = [0; 4];
         Ok(())
     }
     fn on_packet(&mut self, ctx: &mut Ctx<'_>, _symbol: &str, book: &BookView) -> Result<()> {
@@ -570,6 +601,27 @@ impl Strategy for TrapUnload {
     }
     fn on_fill(&mut self, ctx: &mut Ctx<'_>, fill: &Fill) -> Result<()> {
         self.dirty = true;
+        if let Some(&role) = self.roles.get(&fill.order_id) {
+            let mut rest = fill.qty * fill.side.sign();
+            while rest != 0 {
+                let (take, s, r) = match self.contrib.front() {
+                    Some((r, qty)) if qty.signum() == -rest.signum() => {
+                        (qty.abs().min(rest.abs()), qty.signum(), *r)
+                    }
+                    _ => break,
+                };
+                self.contrib.front_mut().unwrap().1 -= take * s;
+                self.role_pos[r.idx()] -= take * s;
+                if self.contrib.front().unwrap().1 == 0 {
+                    self.contrib.pop_front();
+                }
+                rest -= take * rest.signum();
+            }
+            if rest != 0 {
+                self.contrib.push_back((role, rest));
+                self.role_pos[role.idx()] += rest;
+            }
+        }
         if self.roles.get(&fill.order_id) == Some(&Role::Trap)
             && let Some((bid, ask)) = self.top
         {

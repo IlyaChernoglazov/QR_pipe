@@ -216,3 +216,12 @@ state passed (0 candidates, 0 confirmed features).
   contribution. lv log gained deep_buy/deep_sell columns (actual order price).
 - Rust test: deep trap trails the quote with a wide anchor (moves on a 50+ bp
   anchor shift, holds below it, fills on a spike, then counter-mode applies).
+
+## Amendment 2026-12-30 (deep traps obey the in-position side rule)
+- Bug found from the CNYRUBF chart: a 250 mln RUB position. Deep traps were
+  quoted on both sides regardless of traps_in_position, so the same-side deep
+  trap kept filling and refilling (50 trap + 100 deep + 100 refill).
+- Fix: deep wants go through the same side gate as regular traps - in
+  "counter" mode the same-side deep is pulled while the position is open;
+  "none" pulls both; "both" leaves both. The counter-side deep stays and can
+  close the position.
