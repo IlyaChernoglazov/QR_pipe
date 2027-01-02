@@ -154,12 +154,18 @@ def _vol_days(cfg: RubFlowConfig, vol_inst: str) -> set[str]:
 # ------------------------------------------------------------- build_universe
 
 
-def build_universe(cfg: RubFlowConfig, force: bool = False) -> dict:
+def build_universe(cfg: RubFlowConfig, force: bool = False, book_only: bool = False) -> dict:
     """Run all checks and write universe/{key}/symbol_days.parquet + manifest.
 
     This is the ONLY function that touches raw data quality; returns the
     check tables for display. ``common_days`` = days where every instrument
     passes quick_check on its resolved symbol.
+
+    ``book_only=True`` — lightweight mode: checks ONLY book validity from
+    ``top_of_book`` (no features/labels/frozen-vol), plus ts_grid and fees.
+    Used when the raw range is wider than the built features/labels. The
+    resulting ``symbol_days`` keeps the same schema (pass/n_trades/split) so
+    downstream notebooks 01-08 still load it.
     """
     day_list = days(cfg)
     key = universe_key(cfg, day_list)
@@ -177,14 +183,19 @@ def build_universe(cfg: RubFlowConfig, force: bool = False) -> dict:
             if sym:
                 by_market.setdefault(inst.market, set()).add(sym)
 
-    # 2) quick_check per market over the resolved symbol set
+    # 2) per-symbol-day quality (features path or lightweight book-only path)
     quality = {}
     for market, syms in by_market.items():
-        quality[market] = checks.quick_check(cfg.mcfg(market, sorted(syms)), day_list)
+        mcfg = cfg.mcfg(market, sorted(syms))
+        if book_only:
+            quality[market] = checks.quick_book_check(mcfg, day_list)
+        else:
+            quality[market] = checks.quick_check(mcfg, day_list)
 
-    # 3) per-day frozen-vol coverage (per instrument's vol_inst)
-    vol_days = {i.key: _vol_days(cfg, cfg.units()[i.name]["vol_inst"])
-                for i in cfg.instruments}
+    # 3) per-day frozen-vol coverage (per instrument's vol_inst); book_only skips it
+    vol_days = ({} if book_only else
+                {i.key: _vol_days(cfg, cfg.units()[i.name]["vol_inst"])
+                 for i in cfg.instruments})
 
     # 4) assemble symbol_days
     rows = []
@@ -211,7 +222,8 @@ def build_universe(cfg: RubFlowConfig, force: bool = False) -> dict:
                 "day": d, "market": inst.market, "instrument": inst.key,
                 "symbol": sym, "pass": ok, "reason": reason,
                 "n_trades": n_trades,
-                "vol_coverage": float(d in vol_days[inst.key]) if sym else 0.0,
+                "vol_coverage": (float(d in vol_days[inst.key]) if sym
+                                 and inst.key in vol_days else 0.0),
             })
     symbol_days = pl.DataFrame(rows).sort("day", "instrument")
 
@@ -226,13 +238,32 @@ def build_universe(cfg: RubFlowConfig, force: bool = False) -> dict:
     )
 
     # 5) check tables (displayed by 00, verdicts stored in the manifest)
-    checks_out = {
-        "aggressor": check_aggressor(cfg, symbol_days),
-        "ts_grid": check_ts_grid(cfg, symbol_days),
-        "vol_coverage": check_vol_coverage(cfg, symbol_days),
-        "price_scale": check_price_scale(cfg, symbol_days),
-        "fees": check_fees(cfg),
-    }
+    if book_only:
+        book_parts = []
+        for m, q in quality.items():
+            if not q.height:
+                continue
+            book_parts.append(q.with_columns(
+                pl.lit(m).alias("market"),
+                pl.when(pl.col("pass")).then(pl.lit("PASS"))
+                .otherwise(pl.lit("FAIL")).alias("verdict"),
+            ))
+        checks_out = {
+            "book": (pl.concat(book_parts, how="diagonal_relaxed")
+                     if book_parts else pl.DataFrame(
+                         schema={"market": pl.String, "symbol": pl.String,
+                                 "verdict": pl.String})),
+            "ts_grid": check_ts_grid(cfg, symbol_days),
+            "fees": check_fees(cfg),
+        }
+    else:
+        checks_out = {
+            "aggressor": check_aggressor(cfg, symbol_days),
+            "ts_grid": check_ts_grid(cfg, symbol_days),
+            "vol_coverage": check_vol_coverage(cfg, symbol_days),
+            "price_scale": check_price_scale(cfg, symbol_days),
+            "fees": check_fees(cfg),
+        }
     verdicts = [
         {"check": name, "verdict": _table_verdict(df)}
         for name, df in checks_out.items()
@@ -250,6 +281,7 @@ def build_universe(cfg: RubFlowConfig, force: bool = False) -> dict:
         "min_trades": cfg.min_trades,
         "vol_frozen": str(cfg.vol_frozen),
         "vol_version": meta.get("version"),
+        "book_only": book_only,
         "qr_bin": str(cfg.qr_bin),
         "qr_bin_mtime": cfg.qr_bin.stat().st_mtime if cfg.qr_bin.exists() else None,
         "git_sha": _git_sha(),

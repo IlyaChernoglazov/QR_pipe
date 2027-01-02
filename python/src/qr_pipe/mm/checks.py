@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -163,8 +164,9 @@ def _verdict(m: dict, cfg: MMConfig) -> tuple[bool, str]:
         reasons.append(f"offgrid={off:.6f}")
     if not m.get("ts_strictly_increasing", True):
         reasons.append("ts_not_increasing")
-    if (m.get("n_trades") or 0) < cfg.min_trades:
-        reasons.append(f"n_trades={m.get('n_trades')}")
+    nt = m.get("n_trades")
+    if nt is not None and nt < cfg.min_trades:
+        reasons.append(f"n_trades={nt}")
     return (len(reasons) == 0, "; ".join(reasons))
 
 
@@ -239,6 +241,78 @@ def quick_check(cfg: MMConfig, days: list[str], force: bool = False) -> pl.DataF
         (pl.col("max_gap_s") > 600).fill_null(False).alias("gap_warn"),
     )
     return sel
+
+
+BOOK_COLS = ["ts_ns", "tradable", "phase", "bid_px", "ask_px", "crossed"]
+
+
+def quick_book_check(cfg: MMConfig, days: list[str]) -> pl.DataFrame:
+    """Lightweight book-validity check keyed by (date, symbol).
+
+    Reads ONLY ``top_of_book`` (no features/labels): per symbol-day counts the
+    share of tradable packets with a crossed / locked / negative / one-sided
+    book and whether timestamps are strictly increasing. ``n_trades`` comes
+    from the raw ``day_index``. Used by the rub_flow "book-only" mode (00) so
+    the universe can be checked on the raw range without building features.
+    """
+    import pyarrow.compute as pc
+    import pyarrow.dataset as ds
+    from . import sample
+
+    rows = []
+    for day in days:
+        p = Path(cfg.store) / "top_of_book" / f"market={cfg.market}" / f"date={day}" / "part-0.parquet"
+        if not p.exists():
+            for s in cfg.symbols:
+                rows.append({"date": day, "symbol": s, "missing": "tob"})
+            continue
+        t = ds.dataset(str(p), format="parquet").to_table(
+            columns=["symbol", "ts_ns", "tradable", "phase", "bid_px", "ask_px", "crossed"],
+            filter=pc.field("symbol").isin(cfg.symbols),
+        )
+        df = pl.from_arrow(t).sort("symbol", "ts_ns")
+        idx = sample.day_index(cfg, day, names=cfg.symbols)
+        ntr = dict(zip(idx["symbol"], idx["n_trades"])) if idx.height else {}
+        for s in cfg.symbols:
+            g = df.filter(pl.col("symbol") == s)
+            if g.height == 0:
+                rows.append({"date": day, "symbol": s, "missing": "no packets"})
+                continue
+            n = g.height
+            ts = g["ts_ns"].cast(pl.Int64).to_numpy()
+            trad = g["tradable"].to_numpy()
+            bid = g["bid_px"].cast(pl.Float64).to_numpy()
+            ask = g["ask_px"].cast(pl.Float64).to_numpy()
+            crossed = g["crossed"].fill_null(False).to_numpy()
+            t_idx = np.flatnonzero(trad)
+            if t_idx.size == 0:
+                rows.append({"date": day, "symbol": s, "n_packets": n,
+                             "n_tradable": 0, "n_trades": ntr.get(s, 0),
+                             "ts_strictly_increasing": bool((np.diff(ts) > 0).all()),
+                             "crossed_share": np.nan, "locked_share": np.nan,
+                             "neg_spread_share": np.nan, "one_sided_share": np.nan,
+                             "max_gap_s": 0.0})
+                continue
+            sp = ask[t_idx] - bid[t_idx]
+            one_sided = np.isnan(bid[t_idx]) | np.isnan(ask[t_idx])
+            crossed_share = float(np.nanmean(crossed[t_idx].astype("float64")))
+            locked_share = float(np.nanmean(sp == 0))
+            neg_share = float(np.nanmean(sp < 0))
+            rows.append({"date": day, "symbol": s, "n_packets": n,
+                         "n_tradable": int(t_idx.size), "n_trades": ntr.get(s, 0),
+                         "ts_strictly_increasing": bool((np.diff(ts) > 0).all()),
+                         "crossed_share": crossed_share, "locked_share": locked_share,
+                         "neg_spread_share": neg_share,
+                         "one_sided_share": float(one_sided.mean()),
+                         "max_gap_s": 0.0})
+    if not rows:
+        return pl.DataFrame(schema={"date": pl.String, "symbol": pl.String})
+    q = pl.DataFrame(rows)
+    verdicts = [_verdict(r, cfg) for r in q.iter_rows(named=True)]
+    return q.with_columns(
+        pl.Series("pass", [v[0] for v in verdicts]),
+        pl.Series("reason", [v[1] for v in verdicts]),
+    )
 
 
 VAL_PACKET_COLS = ["ts_ns", "tradable", "phase", "bid_px", "ask_px", "mid"]

@@ -131,3 +131,41 @@ def test_load_universe_missing(cfg, monkeypatch, tmp_path):
     cfg = rf.RubFlowConfig()
     with pytest.raises(FileNotFoundError, match="00_data_check"):
         rf.load_universe(cfg)
+
+
+def test_quick_book_check_verdict(tmp_path, monkeypatch):
+    """book-only quality: crossed books fail, clean books pass."""
+    from qr_pipe.mm import checks
+
+    day = "2026-04-13"
+    d = tmp_path / "top_of_book" / "market=futures" / f"date={day}"
+    d.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["GOOD", "GOOD", "BAD", "BAD"],
+        "ts_ns": [1, 2, 1, 2],
+        "tradable": [True, True, True, True],
+        "phase": ["tradable"] * 4,
+        "bid_px": [1000, 1000, 2000, 2000],
+        "ask_px": [1001, 1001, 1500, 1500],  # BAD is crossed (bid > ask)
+        "crossed": [False, False, True, True],
+    }).write_parquet(d / "part-0.parquet")
+
+    from qr_pipe.mm import sample as _sample
+    monkeypatch.setattr(_sample, "day_index",
+                        lambda c, dd, names=(): pl.DataFrame(
+                            {"symbol": ["GOOD", "BAD"], "msk_date": [day, day],
+                             "n_events": [5, 5], "n_trades": [3, 3]}))
+
+    class FakeCfg:
+        market = "futures"
+        symbols = ["GOOD", "BAD"]
+        min_trades = 1
+        store = tmp_path
+        def tick_scaled(self, symbol):
+            return 1
+
+    out = checks.quick_book_check(FakeCfg(), [day])
+    r = {row["symbol"]: row for row in out.iter_rows(named=True)}
+    assert r["GOOD"]["pass"] is True
+    assert r["BAD"]["pass"] is False
+    assert "bad_book" in r["BAD"]["reason"]
